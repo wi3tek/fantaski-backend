@@ -7,7 +7,7 @@ import os
 
 # Importujemy nasze moduły z poprzednich kroków
 from app.services.scrapers.scraper import fetch_fis_calendar
-from app.services.scrapers.event_scraper import fetch_event_details
+from app.services.scrapers.event_scraper import fetch_event_details, is_session_in_future_warsaw
 from app.services.scrapers.results_scraper_ind import fetch_race_results as fetch_ind_results
 from app.services.scrapers.results_scraper_team import fetch_race_results as fetch_team_results
 from app.services.scrapers.http_client import clear_last_http_error, get_last_http_error
@@ -58,7 +58,11 @@ def process_single_race(race, stop_check: Optional[Callable[[], bool]] = None):
             race["hill_size_unit"] = race_results.pop("hill_size_unit", None)
             race["hillType"] = race_results.pop("hill_type", None)
             has_athletes = bool(race_results.get("results") and len(race_results.get("results")) > 0)
-            race["is_cancelled"] = bool(race_results.get("is_cancelled", False) and not has_athletes)
+            if not has_athletes and is_session_in_future_warsaw(race.get("date"), race.get("time")):
+                race_results["is_cancelled"] = False
+                race["is_cancelled"] = False
+            else:
+                race["is_cancelled"] = bool(race_results.get("is_cancelled", False) and not has_athletes)
             race["_scrape_error"] = None
         else:
             race["is_cancelled"] = False

@@ -11,6 +11,7 @@ from pymongo import UpdateOne
 
 from app.services.draft_service import notify_season_started_for_session
 from app.services.hill_service import bulk_record_hill_versions, resolve_event_hill_data
+from app.services.scrapers.event_scraper import is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race, run_scraper_pipeline
 from app.services.weather.weather_service import get_weather_service
 
@@ -51,7 +52,7 @@ def _has_complete_results(doc: Optional[Dict[str, Any]]) -> bool:
     if isinstance(res, list) and len(res) > 0:
         return True
     if doc.get("is_cancelled") is True or (doc.get("results_data") or {}).get("is_cancelled") is True:
-        return True
+        return not is_session_in_future_warsaw(doc.get("date"), doc.get("time"))
     return False
 
 
@@ -194,10 +195,16 @@ async def save_scraped_events_to_db(
                 session["event_id"] = event_id
 
             has_athletes = bool(session.get("results_data") and session["results_data"].get("results"))
-            is_canc = bool(
-                (session.get("is_cancelled") or (session.get("results_data") or {}).get("is_cancelled"))
-                and not has_athletes
-            )
+            in_future = is_session_in_future_warsaw(session.get("date"), session.get("time"))
+            if not has_athletes and in_future:
+                is_canc = False
+                if isinstance(session.get("results_data"), dict):
+                    session["results_data"]["is_cancelled"] = False
+            else:
+                is_canc = bool(
+                    (session.get("is_cancelled") or (session.get("results_data") or {}).get("is_cancelled"))
+                    and not has_athletes
+                )
             session["is_cancelled"] = is_canc
 
             # Oznaczenie statusu 429 / błędu w bazie dla późniejszego wznowienia
@@ -224,9 +231,25 @@ async def save_scraped_events_to_db(
             session["last_checked"] = now_utc
 
             existing_session = await sessions_col.find_one({"_id": session_composite_id})
+            if not existing_session and race_id:
+                existing_session = await sessions_col.find_one({
+                    "raceId": str(race_id),
+                    "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                })
+            if not existing_session and session.get("date") and session.get("session_type"):
+                existing_session = await sessions_col.find_one({
+                    "date": session.get("date"),
+                    "event_place": place,
+                    "session_type": session.get("session_type"),
+                    "category_code": category,
+                    "gender": session.get("gender"),
+                    "title": session.get("title"),
+                    "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                })
+            target_id = existing_session["_id"] if existing_session else session_composite_id
 
             if not existing_session:
-                session["_id"] = session_composite_id
+                session["_id"] = target_id
                 await sessions_col.insert_one(session)
                 stats["inserted"] += 1
                 await notify_season_started_for_session(sessions_col.database, session)
@@ -236,7 +259,7 @@ async def save_scraped_events_to_db(
                 # Nigdy nie nadpisuj kompletnych wyników błędem 429/sieci!
                 if scrape_error and existing_complete:
                     await sessions_col.update_one(
-                        {"_id": session_composite_id},
+                        {"_id": target_id},
                         {"$set": {"last_checked": now_utc}},
                     )
                     stats["unchanged"] += 1
@@ -244,10 +267,10 @@ async def save_scraped_events_to_db(
 
                 # Jeśli sesja była niekompletna / 429 w bazie, uzupełnij ją bezpośrednio
                 if not existing_complete:
-                    session["_id"] = session_composite_id
+                    session["_id"] = target_id
                     if scrape_error:
                         await sessions_col.update_one(
-                            {"_id": session_composite_id},
+                            {"_id": target_id},
                             {
                                 "$set": {
                                     "scrape_status": session["scrape_status"],
@@ -259,12 +282,12 @@ async def save_scraped_events_to_db(
                             },
                         )
                     else:
-                        await sessions_col.replace_one({"_id": session_composite_id}, session, upsert=True)
+                        await sessions_col.replace_one({"_id": target_id}, session, upsert=True)
                         await sessions_col.update_one(
-                            {"_id": session_composite_id},
+                            {"_id": target_id},
                             {"$unset": {"scrape_error": "", "scrape_error_at": ""}},
                         )
-                        await review_col.delete_one({"_id": session_composite_id})
+                        await review_col.delete_one({"_id": target_id})
                         stats["recovered_missing"] += 1
                         await notify_season_started_for_session(sessions_col.database, session)
                     continue
@@ -274,12 +297,12 @@ async def save_scraped_events_to_db(
                     update_set: Dict[str, Any] = {"last_checked": now_utc, "scrape_status": "OK"}
                     if event_id and not existing_session.get("event_id"):
                         update_set["event_id"] = event_id
-                    await sessions_col.update_one({"_id": session_composite_id}, {"$set": update_set})
+                    await sessions_col.update_one({"_id": target_id}, {"$set": update_set})
                     stats["unchanged"] += 1
                 else:
-                    session["_id"] = session_composite_id
+                    session["_id"] = target_id
                     session["original_checksum"] = existing_hash
-                    await review_col.update_one({"_id": session_composite_id}, {"$set": session}, upsert=True)
+                    await review_col.update_one({"_id": target_id}, {"$set": session}, upsert=True)
                     stats["sent_to_review"] += 1
 
     if event_id_backfill_ops:

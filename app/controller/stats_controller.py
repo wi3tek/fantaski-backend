@@ -14,14 +14,23 @@ from app.model.StandingsRequest import StandingsRequest
 from app.services.stats.search_results import search_athlete_results
 from app.services.stats.generate_standings import generate_standings_from_db
 from app.services.dictionaries.dictionary_service import DictionaryService, get_dictionary_service
-from app.infrastructure.cache import get_cached_value, set_cached_value
+from app.infrastructure.cache import clear_cache, get_cached_value, set_cached_value
+from app.services.scrapers.event_scraper import fetch_event_details, is_session_in_future_warsaw
+from app.services.scrapers.generate_results import process_single_race
+from app.services.scrapers.results_job_manager import save_scraped_events_to_db
 from app.services.scrapers.scraper import fetch_fis_calendar
 from app.services.prediction.calendar_service import (
     get_next_upcoming_competition,
     parse_date_range_start,
     parse_date_range_end,
 )
-from app.services.draft_service import TCS_VENUES, RAW_AIR_VENUES, PLANICA_7_VENUES, _tournament_default_bounds
+from app.services.draft_service import (
+    TCS_VENUES,
+    RAW_AIR_VENUES,
+    PLANICA_7_VENUES,
+    _tournament_default_bounds,
+    notify_season_started_for_session,
+)
 
 router = APIRouter(
     prefix="/stats",
@@ -82,10 +91,42 @@ async def get_standings(
 
 
 # --- NOWE ENDPOINTY BAZY SESJI ---
+def _dedup_session_key(doc: dict) -> tuple:
+    sid = str(doc.get("_id") or "")
+    s_type = str(doc.get("session_type") or "").upper()
+    if sid.endswith("_TRAINING") or sid.endswith("_TRIAL") or s_type in {"TRAINING", "TRIAL"}:
+        return ("PDF", str(doc.get("raceId") or sid), str(doc.get("date") or "")[:10], s_type, str(doc.get("title") or ""))
+    race_id = str(doc.get("raceId") or "").strip()
+    if race_id:
+        return ("RACE", race_id)
+    return (
+        "META",
+        str(doc.get("date") or "")[:10],
+        str(doc.get("event_place") or "").strip().lower(),
+        s_type,
+        str(doc.get("gender") or ""),
+        str(doc.get("title") or ""),
+    )
+
+
+def _apply_effective_cancellation(doc: dict, has_results: bool) -> bool:
+    raw_canc = bool(
+        doc.get("is_cancelled") is True
+        or (doc.get("results_data") or {}).get("is_cancelled") is True
+    )
+    if not has_results and is_session_in_future_warsaw(doc.get("date"), doc.get("time")):
+        doc["is_cancelled"] = False
+        if isinstance(doc.get("results_data"), dict):
+            doc["results_data"]["is_cancelled"] = False
+        return False
+    doc["is_cancelled"] = bool(raw_canc and not has_results)
+    return doc["is_cancelled"]
+
+
 @router.post("/sessions")
 @limiter.limit("120/minute")
 async def get_sessions_list(request: Request, filters: SessionSearchFilter):
-    """Pobiera przefiltrowaną listę sesji z MongoDB."""
+    """Pobiera przefiltrowaną listę sesji z MongoDB (bez duplikatów i z poprawnym statusem odwołania)."""
     db = request.app.database
     query = {}
 
@@ -105,20 +146,59 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
     if filters.season and filters.season.strip():
         query["season"] = filters.season.strip()
 
-    # Pobieramy podstawowe dane, pomijając ciężki obiekt wyników dla optymalizacji listy
-    projection = {"results_data": 0}
+    projection = {
+        "_id": 1,
+        "title": 1,
+        "date": 1,
+        "time": 1,
+        "event_place": 1,
+        "event_country": 1,
+        "category_code": 1,
+        "session_type": 1,
+        "hillType": 1,
+        "hillSize": 1,
+        "season": 1,
+        "event_id": 1,
+        "raceId": 1,
+        "gender": 1,
+        "is_cancelled": 1,
+        "last_checked": 1,
+        "documents": 1,
+        "results_data.is_cancelled": 1,
+        "results_data.results": {"$slice": 1},
+    }
 
-    # Sortujemy malejąco po dacie i czasie
-    cursor = db["sessions"].find(query, projection).sort([("date", -1), ("time", -1)]).skip(filters.skip).limit(
-        filters.limit)
-    sessions = await cursor.to_list(length=filters.limit)
+    fetch_limit = min(filters.limit * 2 + 20, 250)
+    cursor = db["sessions"].find(query, projection).sort([("date", -1), ("time", -1)]).skip(filters.skip).limit(fetch_limit)
+    raw_sessions = await cursor.to_list(length=fetch_limit)
 
-    # Rzutowanie ObjectId na string, na wypadek gdyby trafiło się systemowe ID
-    for session in sessions:
-        if "_id" in session:
-            session["_id"] = str(session["_id"])
+    deduped: dict = {}
+    ordered_keys = []
+    for session in raw_sessions:
+        session["_id"] = str(session["_id"])
+        res_preview = (session.get("results_data") or {}).get("results")
+        has_results = bool(isinstance(res_preview, list) and len(res_preview) > 0)
+        eff_canc = _apply_effective_cancellation(session, has_results)
+        session["has_results"] = has_results
+        session["awaiting_results"] = (not has_results) and (not eff_canc)
+        session["documents_count"] = len(session.get("documents") or [])
+        session.pop("results_data", None)
+        session.pop("documents", None)
 
-    return sessions
+        dkey = _dedup_session_key(session)
+        prev = deduped.get(dkey)
+        if prev is None:
+            deduped[dkey] = session
+            ordered_keys.append(dkey)
+        else:
+            # Preferuj rekord posiadający wyniki lub nowszy czas sprawdzenia
+            prev_score = (1 if prev.get("has_results") else 0, str(prev.get("last_checked") or ""))
+            curr_score = (1 if has_results else 0, str(session.get("last_checked") or ""))
+            if curr_score > prev_score:
+                deduped[dkey] = session
+
+    out = [deduped[k] for k in ordered_keys[: filters.limit]]
+    return out
 
 
 @router.get("/sessions/{session_id}")
@@ -137,8 +217,154 @@ async def get_session_details(request: Request, session_id: str):
         raise HTTPException(status_code=404, detail="Nie znaleziono sesji")
 
     session["_id"] = str(session["_id"])
+    has_results = bool((session.get("results_data") or {}).get("results"))
+    _apply_effective_cancellation(session, has_results)
     set_cached_value("medium", cache_key, session)
     return session
+
+
+@router.post("/sessions/{session_id}/refresh")
+@limiter.limit("12/minute")
+async def refresh_single_session(
+    request: Request,
+    session_id: str,
+    admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """Odświeża dane pojedynczej sesji bezpośrednio z FIS (wyniki, dokumenty PDF, czas polski)."""
+    db = request.app.database
+    session = await db["sessions"].find_one({"_id": session_id})
+    if not session:
+        raise HTTPException(status_code=404, detail="Nie znaleziono sesji")
+
+    event_id = str(session.get("event_id") or "").strip()
+    season = str(session.get("season") or "").strip()
+    category = str(session.get("category_code") or "WC").strip().upper()
+    gender = str(session.get("gender") or "M").strip().upper()
+    race_id = str(session.get("raceId") or "").strip()
+    mode = "TEAM" if str(session.get("type") or "").upper() == "TEAM" else "IND"
+
+    # Jeśli sesja należy do eventu na FIS, pobierz świeże metadane (czas polski, linki PDF, raceUrl)
+    if event_id and season:
+        details = await asyncio.to_thread(
+            fetch_event_details,
+            sectorcode="JP",
+            eventid=event_id,
+            seasoncode=season,
+            filter_gender=gender if gender in {"M", "W"} else "M",
+            mode=mode,
+            categorycode=category,
+        )
+        matched = next((d for d in (details or []) if race_id and str(d.get("raceId") or "") == race_id), None)
+        if matched:
+            for fld in ("date", "time", "documents", "raceUrl", "codex", "title"):
+                if matched.get(fld):
+                    session[fld] = matched[fld]
+
+    race_payload = {
+        "title": session.get("title") or "",
+        "raceUrl": session.get("raceUrl"),
+        "date": session.get("date"),
+        "time": session.get("time"),
+    }
+    scraped_race = await asyncio.to_thread(process_single_race, race_payload)
+
+    if scraped_race.get("_scrape_error") == "FETCH_FAILED":
+        raise HTTPException(status_code=502, detail="Nie udało się pobrać aktualnych danych z serwisu FIS.")
+
+    if scraped_race.get("results_data") is not None:
+        new_results = (scraped_race.get("results_data") or {}).get("results") or []
+        old_results = (session.get("results_data") or {}).get("results") or []
+        if new_results or not old_results:
+            session["results_data"] = scraped_race["results_data"]
+        if scraped_race.get("hillSize"):
+            session["hillSize"] = scraped_race["hillSize"]
+        if scraped_race.get("hill_size_unit"):
+            session["hill_size_unit"] = scraped_race["hill_size_unit"]
+        if scraped_race.get("hillType"):
+            session["hillType"] = scraped_race["hillType"]
+
+    has_results = bool((session.get("results_data") or {}).get("results"))
+    _apply_effective_cancellation(session, has_results)
+    session["last_checked"] = datetime.datetime.utcnow()
+    session["scrape_status"] = "OK"
+
+    await db["sessions"].replace_one({"_id": session_id}, session, upsert=True)
+    if has_results:
+        await notify_season_started_for_session(db, session)
+
+    clear_cache("medium")
+    session["_id"] = str(session["_id"])
+    return session
+
+
+class EventRefreshRequest(BaseModel):
+    season: str = "2027"
+    category_code: str = "WC"
+    place: Optional[str] = None
+    country: Optional[str] = None
+
+
+@router.post("/weekend/{event_id}/refresh")
+@limiter.limit("6/minute")
+async def refresh_weekend_event(
+    request: Request,
+    event_id: str,
+    payload: EventRefreshRequest,
+    admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """Pobiera lub odświeża wszystkie sesje całego weekendu skoków (event_id) z FIS bez duplikatów."""
+    db = request.app.database
+    clean_season = str(payload.season or "2027").strip()
+    clean_cat = str(payload.category_code or "WC").strip().upper()
+
+    ind_list, team_list = await asyncio.gather(
+        asyncio.to_thread(
+            fetch_event_details,
+            sectorcode="JP",
+            eventid=event_id,
+            seasoncode=clean_season,
+            filter_gender="M",
+            mode="IND",
+            categorycode=clean_cat,
+        ),
+        asyncio.to_thread(
+            fetch_event_details,
+            sectorcode="JP",
+            eventid=event_id,
+            seasoncode=clean_season,
+            filter_gender="M",
+            mode="TEAM",
+            categorycode=clean_cat,
+        ),
+    )
+
+    combined = (ind_list or []) + (team_list or [])
+    if not combined:
+        raise HTTPException(status_code=404, detail="Nie znaleziono sesji dla tego weekendu na FIS.")
+
+    processed_sessions = []
+    for race in combined:
+        processed_sessions.append(await asyncio.to_thread(process_single_race, race))
+
+    event_obj = {
+        "id": event_id,
+        "place": payload.place or "UNKNOWN",
+        "country": payload.country or "UNKNOWN",
+        "sessions": processed_sessions,
+    }
+    stats = await save_scraped_events_to_db(
+        db=db,
+        scraped_events=[event_obj],
+        season=clean_season,
+        category=clean_cat,
+        only_missing=False,
+    )
+    clear_cache("medium")
+    return {
+        "message": f"Zaktualizowano weekend (event {event_id}).",
+        "stats": stats,
+        "sessions_count": len(processed_sessions),
+    }
 
 
 # Dodaj na górze pliku, jeśli brakuje
@@ -249,29 +475,43 @@ async def get_fis_season_calendar(
             "session_type": 1,
             "hillSize": 1,
             "hillType": 1,
+            "raceId": 1,
+            "gender": 1,
             "is_cancelled": 1,
+            "last_checked": 1,
             "results_data.is_cancelled": 1,
+            "results_data.results": {"$slice": 1},
         },
     ).to_list(length=1000)
 
     sessions_by_place: dict = {}
+    dedup_cal: dict = {}
     for s in existing_sessions:
-        p_norm = str(s.get("event_place") or "").strip().lower()
-        if p_norm:
-            sess_cancelled = bool(
-                s.get("is_cancelled") is True
-                or (s.get("results_data") or {}).get("is_cancelled") is True
-            )
-            sessions_by_place.setdefault(p_norm, []).append({
-                "id": str(s["_id"]),
+        s["_id"] = str(s["_id"])
+        res_prev = (s.get("results_data") or {}).get("results")
+        has_res = bool(isinstance(res_prev, list) and len(res_prev) > 0)
+        sess_cancelled = _apply_effective_cancellation(s, has_res)
+        dkey = _dedup_session_key(s)
+        prev = dedup_cal.get(dkey)
+        if prev is None or (has_res and not prev["has_results"]) or (str(s.get("last_checked") or "") > str(prev.get("last_checked") or "")):
+            dedup_cal[dkey] = {
+                "id": s["_id"],
                 "title": s.get("title") or "",
+                "event_place": s.get("event_place") or "",
                 "date": str(s.get("date") or "")[:10],
                 "time": s.get("time") or "",
                 "session_type": s.get("session_type") or "",
                 "hillSize": s.get("hillSize"),
                 "hillType": s.get("hillType") or "",
                 "is_cancelled": sess_cancelled,
-            })
+                "has_results": has_res,
+                "last_checked": s.get("last_checked"),
+            }
+
+    for item in dedup_cal.values():
+        p_norm = str(item.get("event_place") or "").strip().lower()
+        if p_norm:
+            sessions_by_place.setdefault(p_norm, []).append(item)
 
     today = datetime.date.today()
     tcs_from, tcs_to = _tournament_default_bounds(clean_season, "TCS")
@@ -324,15 +564,16 @@ async def get_fis_season_calendar(
         near_sessions.sort(key=lambda x: (x.get("date") or "", x.get("time") or "", x.get("session_type") or ""))
 
         active_sessions = [ms for ms in near_sessions if not ms.get("is_cancelled")]
-        has_comp_in_db = any(ms.get("session_type") == "COMPETITION" for ms in active_sessions)
+        has_comp_in_db = any(ms.get("session_type") == "COMPETITION" and ms.get("has_results") for ms in active_sessions)
+        has_any_res_in_db = any(ms.get("has_results") for ms in active_sessions)
         all_db_cancelled = len(near_sessions) > 0 and len(active_sessions) == 0
         fis_cancelled = bool(ev.get("is_cancelled")) and not bool(ev.get("has_results_on_fis"))
 
         if has_comp_in_db:
             status_str = "COMPLETED"
-        elif len(active_sessions) > 0:
+        elif has_any_res_in_db:
             status_str = "IN_PROGRESS"
-        elif fis_cancelled or all_db_cancelled:
+        elif fis_cancelled or (all_db_cancelled and end_dt < today):
             status_str = "CANCELLED"
         elif end_dt < today:
             status_str = "AWAITING_RESULTS"
