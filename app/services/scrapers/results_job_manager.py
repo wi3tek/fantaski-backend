@@ -11,6 +11,7 @@ from pymongo import UpdateOne
 
 from app.services.draft_service import notify_season_started_for_session
 from app.services.hill_service import bulk_record_hill_versions, resolve_event_hill_data
+from app.services.prediction.retrain_state import mark_model_needs_retrain
 from app.services.scrapers.event_scraper import is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race, run_scraper_pipeline
 from app.services.weather.weather_service import get_weather_service
@@ -253,6 +254,8 @@ async def save_scraped_events_to_db(
                 await sessions_col.insert_one(session)
                 stats["inserted"] += 1
                 await notify_season_started_for_session(sessions_col.database, session)
+                if has_athletes:
+                    await mark_model_needs_retrain(sessions_col.database, f"{place} ({session.get('date') or ''})".strip())
             else:
                 existing_complete = _has_complete_results(existing_session)
 
@@ -290,6 +293,8 @@ async def save_scraped_events_to_db(
                         await review_col.delete_one({"_id": target_id})
                         stats["recovered_missing"] += 1
                         await notify_season_started_for_session(sessions_col.database, session)
+                        if has_athletes:
+                            await mark_model_needs_retrain(sessions_col.database, f"{place} ({session.get('date') or ''})".strip())
                     continue
 
                 existing_hash = generate_full_checksum(existing_session)

@@ -187,7 +187,22 @@ async def lifespan(app: FastAPI):
 
     print("Wszystkie słowniki aplikacyjne zostały pomyślnie załadowane do RAM.")
 
+    auto_refresh_task = None
+    if settings.ENVIRONMENT.lower() not in {"test", "testing"}:
+        import asyncio
+        from app.services.scrapers.session_auto_refresher import session_auto_refresh_loop
+
+        auto_refresh_task = asyncio.create_task(session_auto_refresh_loop(app))
+        print("Uruchomiono automatyczny scheduler odświeżania sesji i treningów (co 5 min).")
+
     yield  # Tu aplikacja działa i obsługuje żądania
+
+    if auto_refresh_task is not None:
+        auto_refresh_task.cancel()
+        try:
+            await auto_refresh_task
+        except Exception:
+            pass
 
     # Uruchamiane przy wyłączaniu aplikacji
     app.mongodb_client.close()

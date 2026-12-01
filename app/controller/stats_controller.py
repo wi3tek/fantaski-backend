@@ -15,8 +15,10 @@ from app.services.stats.search_results import search_athlete_results
 from app.services.stats.generate_standings import generate_standings_from_db
 from app.services.dictionaries.dictionary_service import DictionaryService, get_dictionary_service
 from app.infrastructure.cache import clear_cache, get_cached_value, set_cached_value
+from app.services.prediction.retrain_state import mark_model_needs_retrain
 from app.services.scrapers.event_scraper import fetch_event_details, is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race
+from app.services.scrapers.live_results_service import get_live_results_snapshot
 from app.services.scrapers.results_job_manager import save_scraped_events_to_db
 from app.services.scrapers.scraper import fetch_fis_calendar
 from app.services.prediction.calendar_service import (
@@ -287,10 +289,13 @@ async def refresh_single_session(
     _apply_effective_cancellation(session, has_results)
     session["last_checked"] = datetime.datetime.utcnow()
     session["scrape_status"] = "OK"
+    if has_results:
+        session["auto_refresh_exhausted"] = True
 
     await db["sessions"].replace_one({"_id": session_id}, session, upsert=True)
     if has_results:
         await notify_season_started_for_session(db, session)
+        await mark_model_needs_retrain(db, f"{session.get('event_place') or ''} ({session.get('date') or ''})".strip())
 
     clear_cache("medium")
     session["_id"] = str(session["_id"])
@@ -359,12 +364,26 @@ async def refresh_weekend_event(
         category=clean_cat,
         only_missing=False,
     )
+    if stats.get("inserted", 0) > 0 or stats.get("recovered_missing", 0) > 0 or stats.get("sent_to_review", 0) > 0:
+        await mark_model_needs_retrain(db, f"Weekend {payload.place or event_id}")
     clear_cache("medium")
     return {
         "message": f"Zaktualizowano weekend (event {event_id}).",
         "stats": stats,
         "sessions_count": len(processed_sessions),
     }
+
+
+@router.get("/live-results")
+@limiter.limit("30/minute")
+async def get_live_results_endpoint(
+    request: Request,
+    session_id: Optional[str] = Query(default=None),
+    live_url: Optional[str] = Query(default=None),
+):
+    """Punkt wejścia dla wyników LIVE z dedykowanego URL FIS (gotowy na podpięcie korelacji)."""
+    db = request.app.database
+    return await get_live_results_snapshot(db, live_url=live_url, session_id=session_id)
 
 
 # Dodaj na górze pliku, jeśli brakuje

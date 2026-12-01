@@ -20,6 +20,8 @@ from app.services.prediction.hyperparams_service import (
 )
 from app.services.prediction.prediction_config import WEEKEND_LOOKBACK_DAYS
 from app.services.prediction.calendar_service import get_next_upcoming_competition
+from app.services.prediction.retrain_state import clear_model_needs_retrain, get_model_retrain_state
+from app.services.prediction.start_list_service import detect_start_list_fis_codes_for_event
 from app.auth import require_role
 from app.services.auth_service import Role
 
@@ -232,14 +234,29 @@ async def predict_competition(
     except Exception as e:
         logger.warning(f"Błąd podczas wyszukiwania sesji weekendowych: {e}")
 
-    # 4. Pobierz skoczków z bazy
+    # 4. Pobierz skoczków z bazy (z uwzględnieniem oficjalnej listy startowej PDF, jeśli została opublikowana)
     athletes_col = db["athletes"]
     athletes = []
+    start_list_applied = False
+    start_list_source = ""
 
-    if payload.fis_codes and len(payload.fis_codes) > 0:
+    effective_fis_codes = list(payload.fis_codes) if payload.fis_codes else []
+    if not effective_fis_codes:
+        detected_codes, detected_src = await detect_start_list_fis_codes_for_event(
+            db,
+            hill_place=payload.hill_place,
+            target_date_str=target_date_str,
+            competition_type=payload.competition_type or "WC",
+        )
+        if detected_codes:
+            effective_fis_codes = detected_codes
+            start_list_applied = True
+            start_list_source = detected_src
+
+    if effective_fis_codes and len(effective_fis_codes) > 0:
         int_codes = []
         str_codes = []
-        for c in payload.fis_codes:
+        for c in effective_fis_codes:
             try:
                 int_codes.append(int(c))
             except ValueError:
@@ -255,7 +272,7 @@ async def predict_competition(
         raw_athletes = await athletes_col.find(query).to_list(1000)
         # Zachowaj dokładną kolejność wyjścia na belkę podaną przez użytkownika / listę startową
         code_to_ath = {str(a.get("fis_code")): a for a in raw_athletes}
-        for c in payload.fis_codes:
+        for c in effective_fis_codes:
             str_c = str(c).strip()
             if str_c in code_to_ath:
                 athletes.append(code_to_ath[str_c])
@@ -315,6 +332,9 @@ async def predict_competition(
             "direction_shift": float(weather_dict.get("direction_shift", 0.0)),
         },
         "weekend_sessions_detected": weekend_sessions_info,
+        "start_list_applied": start_list_applied,
+        "start_list_count": len(athletes) if start_list_applied else 0,
+        "start_list_source": start_list_source,
         "total_athletes": len(predictions),
         "predictions": predictions,
         "model_meta": manager.metadata
@@ -326,13 +346,15 @@ async def predict_competition(
 async def get_model_info(request: Request):
     """Zwraca aktualny stan, postęp treningu i metryki sieci neuronowej."""
     manager = get_prediction_manager()
+    retrain_state = await get_model_retrain_state(getattr(request.app, "database", None))
     return {
         "is_trained": manager.is_trained,
         "model_path": str(manager.model is not None),
         "metadata": manager.metadata,
         "training_status": manager.get_training_status(),
         "tracked_athletes_count": len(manager.feature_extractor.athlete_history),
-        "wc_athletes_count": len(manager.feature_extractor.wc_athletes_fis)
+        "wc_athletes_count": len(manager.feature_extractor.wc_athletes_fis),
+        **retrain_state,
     }
 
 
@@ -367,6 +389,7 @@ async def _run_retraining_task(db):
         await asyncio.to_thread(manager.train, sessions)
         from app.services.prediction.ml_storage import save_nn_artifacts_to_db
         await save_nn_artifacts_to_db(db, manager)
+        await clear_model_needs_retrain(db)
     except Exception as e:
         manager.mark_training_failed(str(e))
         logger.error(f"Błąd zadania w tle trenowania modelu: {e}")

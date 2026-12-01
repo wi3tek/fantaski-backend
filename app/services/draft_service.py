@@ -856,6 +856,7 @@ async def calculate_league_standings(db, league: Dict[str, Any]) -> Dict[str, An
                 "points": int(ath_pts) if ath_pts.is_integer() else round(ath_pts, 1),
                 "events": events_by_fis.get(fk, []),
             })
+        enriched_picks.sort(key=lambda x: (-float(x.get("points") or 0), int(x.get("pick_number") or 0)))
         standings.append({
             "user_id": p["user_id"],
             "name": p["name"],
