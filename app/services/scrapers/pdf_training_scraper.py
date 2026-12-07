@@ -88,6 +88,14 @@ def parse_hill_data_from_pdf_text(text: str) -> dict:
     return data
 
 
+def _shrink_mupdf_store() -> None:
+    try:
+        if hasattr(pymupdf, "TOOLS") and hasattr(pymupdf.TOOLS, "store_shrink"):
+            pymupdf.TOOLS.store_shrink(100)
+    except Exception:
+        pass
+
+
 def parse_pdf_content_standard(content: bytes) -> str:
     """Silnik standardowy PyMuPDF get_text('text')."""
     pdf_stream = io.BytesIO(content)
@@ -99,6 +107,7 @@ def parse_pdf_content_standard(content: bytes) -> str:
             pdf_doc.close()
         except Exception:
             pass
+        _shrink_mupdf_store()
         del pdf_stream
 
 
@@ -130,6 +139,7 @@ def parse_pdf_content_optical(content: bytes) -> str:
             pdf_doc.close()
         except Exception:
             pass
+        _shrink_mupdf_store()
         del pdf_stream
     return full_text
 
@@ -418,115 +428,118 @@ def extract_athletes_via_table_engine(doc: pymupdf.Document, round_names: list) 
 
     for page_idx, page in enumerate(doc):
         tabs = page.find_tables()
-        if not tabs.tables:
-            continue
-
-        for t in tabs.tables:
-            raw_rows = t.extract()
-            if not raw_rows or len(raw_rows) < 2:
+        try:
+            if not tabs.tables:
                 continue
 
-            # Sprawdź czy to tabela z wynikami zawodników
-            header_text = " ".join([str(c) for r in raw_rows[:3] for c in r if c])
-            is_athlete_table = any(k in header_text.upper() for k in ["BIB", "NAME", "NSA"])
-            
-            # Dla starszych formatów (np. 2010), gdzie nagłówek był poza tabelą
-            if not is_athlete_table and len(raw_rows) > 5:
-                # Sprawdź czy komórki pierwszych wierszy wyglądają jak dane zawodnika
-                sample_cell = str(raw_rows[0][0]) if raw_rows[0] and raw_rows[0][0] else ""
-                if re.search(r'\b[A-Z]{3}\b', sample_cell) and any(l.strip().isdigit() for l in sample_cell.split('\n')):
-                    is_athlete_table = True
+            for t in tabs.tables:
+                raw_rows = t.extract()
+                if not raw_rows or len(raw_rows) < 2:
+                    continue
 
-            if not is_athlete_table:
-                continue
+                # Sprawdź czy to tabela z wynikami zawodników
+                header_text = " ".join([str(c) for r in raw_rows[:3] for c in r if c])
+                is_athlete_table = any(k in header_text.upper() for k in ["BIB", "NAME", "NSA"])
 
-            # Ustal indeksy kolumn poszczególnych serii
-            round_cols = []
-            row0 = raw_rows[0]
-            for col_idx, col_val in enumerate(row0):
-                if col_val:
-                    c_up = str(col_val).upper()
-                    if "1ST" in c_up or "ROUND 1" in c_up or "TRIAL" in c_up:
-                        round_cols.append((1, col_idx))
-                    elif "2ND" in c_up or "ROUND 2" in c_up:
-                        round_cols.append((2, col_idx))
-                    elif "3RD" in c_up or "ROUND 3" in c_up:
-                        round_cols.append((3, col_idx))
+                # Dla starszych formatów (np. 2010), gdzie nagłówek był poza tabelą
+                if not is_athlete_table and len(raw_rows) > 5:
+                    sample_cell = str(raw_rows[0][0]) if raw_rows[0] and raw_rows[0][0] else ""
+                    if re.search(r'\b[A-Z]{3}\b', sample_cell) and any(l.strip().isdigit() for l in sample_cell.split('\n')):
+                        is_athlete_table = True
 
-            if not round_cols and len(raw_rows) > 1:
-                row1 = raw_rows[1]
-                for col_idx, col_val in enumerate(row1):
+                if not is_athlete_table:
+                    continue
+
+                # Ustal indeksy kolumn poszczególnych serii
+                round_cols = []
+                row0 = raw_rows[0]
+                for col_idx, col_val in enumerate(row0):
                     if col_val:
                         c_up = str(col_val).upper()
-                        if "SPEED" in c_up or "DIST" in c_up:
-                            round_cols.append((len(round_cols) + 1, col_idx))
+                        if "1ST" in c_up or "ROUND 1" in c_up or "TRIAL" in c_up:
+                            round_cols.append((1, col_idx))
+                        elif "2ND" in c_up or "ROUND 2" in c_up:
+                            round_cols.append((2, col_idx))
+                        elif "3RD" in c_up or "ROUND 3" in c_up:
+                            round_cols.append((3, col_idx))
 
-            if not round_cols:
-                round_cols = [(1, 1)]
+                if not round_cols and len(raw_rows) > 1:
+                    row1 = raw_rows[1]
+                    for col_idx, col_val in enumerate(row1):
+                        if col_val:
+                            c_up = str(col_val).upper()
+                            if "SPEED" in c_up or "DIST" in c_up:
+                                round_cols.append((len(round_cols) + 1, col_idx))
 
-            # Parsuj wiersze zawodników
-            for r in raw_rows:
-                col0 = str(r[0]).strip() if r[0] is not None else ""
+                if not round_cols:
+                    round_cols = [(1, 1)]
 
-                # Format A: r[0] zawiera numer BIB (np. '1', '47')
-                if col0.isdigit():
-                    bib = int(col0)
-                    name_cell = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
-                    name_lines = [l.strip() for l in name_cell.split('\n') if l.strip()]
-                    full_name_raw = name_lines[0] if name_lines else ""
+                # Parsuj wiersze zawodników
+                for r in raw_rows:
+                    col0 = str(r[0]).strip() if r[0] is not None else ""
 
-                    nsa_match = re.search(r'(?:^|\s)([A-Z]{3})\s*$', full_name_raw)
-                    nsa = nsa_match.group(1) if nsa_match else ""
-                    clean_name = full_name_raw[:nsa_match.start()].strip() if nsa_match else full_name_raw.strip()
+                    # Format A: r[0] zawiera numer BIB (np. '1', '47')
+                    if col0.isdigit():
+                        bib = int(col0)
+                        name_cell = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
+                        name_lines = [l.strip() for l in name_cell.split('\n') if l.strip()]
+                        full_name_raw = name_lines[0] if name_lines else ""
 
-                    jumps = []
-                    for r_num, c_idx in round_cols:
-                        c_val = str(r[c_idx]) if c_idx < len(r) and r[c_idx] is not None else ""
-                        jump_data = parse_round_cell(c_val)
-                        r_name = round_names[r_num - 1] if r_num - 1 < len(round_names) else f"T{r_num}"
-                        jump_data['round'] = r_name
-                        jumps.append(jump_data)
+                        nsa_match = re.search(r'(?:^|\s)([A-Z]{3})\s*$', full_name_raw)
+                        nsa = nsa_match.group(1) if nsa_match else ""
+                        clean_name = full_name_raw[:nsa_match.start()].strip() if nsa_match else full_name_raw.strip()
 
-                    athletes_parsed.append({
-                        'bib': bib,
-                        'name': clean_name,
-                        'country': nsa,
-                        'jumps': jumps,
-                        'raw_text': f"{bib} {clean_name} {nsa}"
-                    })
+                        jumps = []
+                        for r_num, c_idx in round_cols:
+                            c_val = str(r[c_idx]) if c_idx < len(r) and r[c_idx] is not None else ""
+                            jump_data = parse_round_cell(c_val)
+                            r_name = round_names[r_num - 1] if r_num - 1 < len(round_names) else f"T{r_num}"
+                            jump_data['round'] = r_name
+                            jumps.append(jump_data)
 
-                # Format B (starszy COC): r[0] łączy '1\nLOGINOV Aleksandr RUS\n...'
-                elif '\n' in col0:
-                    lines0 = [l.strip() for l in col0.split('\n') if l.strip()]
-                    b_int = None
-                    n_str = None
-                    c_str = ""
-                    for l in lines0:
-                        if l.isdigit() and b_int is None:
-                            b_int = int(l)
-                        elif not b_int and re.match(r'^\d+\s+[A-Za-z]', l):
-                            parts = l.split(maxsplit=1)
-                            b_int = int(parts[0])
-                            n_str = parts[1]
-                        elif any(c.isupper() for c in l) and not n_str and not any(k in l.upper() for k in ["JURY", "JUDGES", "SKICLUB", "DATE"]):
-                            n_str = l
-
-                    if b_int and n_str:
-                        nsa_m = re.search(r'(?:^|\s)([A-Z]{3})\s*$', n_str)
-                        if nsa_m:
-                            c_str = nsa_m.group(1)
-                            n_str = n_str[:nsa_m.start()].strip()
-
-                        col1 = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
-                        jump_data = parse_round_cell(col1)
-                        jump_data['round'] = round_names[0] if round_names else "T1"
                         athletes_parsed.append({
-                            'bib': b_int,
-                            'name': n_str,
-                            'country': c_str,
-                            'jumps': [jump_data],
-                            'raw_text': f"{b_int} {n_str} {c_str}"
+                            'bib': bib,
+                            'name': clean_name,
+                            'country': nsa,
+                            'jumps': jumps,
+                            'raw_text': f"{bib} {clean_name} {nsa}"
                         })
+
+                    # Format B (starszy COC): r[0] łączy '1\nLOGINOV Aleksandr RUS\n...'
+                    elif '\n' in col0:
+                        lines0 = [l.strip() for l in col0.split('\n') if l.strip()]
+                        b_int = None
+                        n_str = None
+                        c_str = ""
+                        for l in lines0:
+                            if l.isdigit() and b_int is None:
+                                b_int = int(l)
+                            elif not b_int and re.match(r'^\d+\s+[A-Za-z]', l):
+                                parts = l.split(maxsplit=1)
+                                b_int = int(parts[0])
+                                n_str = parts[1]
+                            elif any(c.isupper() for c in l) and not n_str and not any(k in l.upper() for k in ["JURY", "JUDGES", "SKICLUB", "DATE"]):
+                                n_str = l
+
+                        if b_int and n_str:
+                            nsa_m = re.search(r'(?:^|\s)([A-Z]{3})\s*$', n_str)
+                            if nsa_m:
+                                c_str = nsa_m.group(1)
+                                n_str = n_str[:nsa_m.start()].strip()
+
+                            col1 = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
+                            jump_data = parse_round_cell(col1)
+                            jump_data['round'] = round_names[0] if round_names else "T1"
+                            athletes_parsed.append({
+                                'bib': b_int,
+                                'name': n_str,
+                                'country': c_str,
+                                'jumps': [jump_data],
+                                'raw_text': f"{b_int} {n_str} {c_str}"
+                            })
+        finally:
+            del tabs
+            _shrink_mupdf_store()
 
     return athletes_parsed
 
@@ -762,7 +775,9 @@ def _parse_pdf_bytes_sync(
             pdf_doc.close()
         except Exception:
             pass
+        _shrink_mupdf_store()
         del pdf_stream
+        gc.collect()
 
     ret_text = full_text if include_full_text else ""
     if not include_full_text:
@@ -916,16 +931,6 @@ class PDFTrainingJobManager:
             self.mark_started()
 
         try:
-            print("▶ Inicjalizacja: Pobieranie lekkiego indeksu skoczków do zakotwiczenia parsera...")
-            anchor_set, global_athletes_map = await build_global_anchors_and_athletes(db)
-            print(f"▶ Sukces: Załadowano {len(anchor_set)} wzorców skoczków z głównej bazy.")
-
-            if len(anchor_set) == 0:
-                msg = "BŁĄD: Załadowano 0 skoczków. Sprawdź czy kolekcja 'athletes' zawiera pole 'full_name'."
-                self.last_message = msg
-                self.last_result = {"message": msg}
-                return self.last_result
-
             query = {
                 "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)", "$options": "i"}},
                 "documents.type": {"$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training", "$options": "i"},
@@ -1046,6 +1051,16 @@ class PDFTrainingJobManager:
                     "errors": [],
                     "marked_as_processed": len(parent_ops_initial),
                 }
+                return self.last_result
+
+            print("▶ Inicjalizacja: Pobieranie lekkiego indeksu skoczków do zakotwiczenia parsera...")
+            anchor_set, global_athletes_map = await build_global_anchors_and_athletes(db)
+            print(f"▶ Sukces: Załadowano {len(anchor_set)} wzorców skoczków z głównej bazy.")
+
+            if len(anchor_set) == 0:
+                msg = "BŁĄD: Załadowano 0 skoczków. Sprawdź czy kolekcja 'athletes' zawiera pole 'full_name'."
+                self.last_message = msg
+                self.last_result = {"message": msg}
                 return self.last_result
 
             print(f"⏳ Rozpoczynam kulturalne pobieranie i analizę {self.total_files} plików PDF z {len(sessions)} sesji (Semaphore=1, pula SCRAPER_EXECUTOR)...")

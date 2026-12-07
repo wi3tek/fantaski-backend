@@ -2,7 +2,7 @@
 import asyncio
 import datetime
 import re
-from fastapi import APIRouter, Depends, Request, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from typing import Optional
 
@@ -19,6 +19,8 @@ from app.services.prediction.retrain_state import mark_model_needs_retrain
 from app.services.scrapers.event_scraper import fetch_event_details, is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race
 from app.services.scrapers.live_results_service import get_live_results_snapshot
+from app.config import settings
+from app.services.scrapers.github_dispatch import trigger_github_sync_worker
 from app.services.scrapers.results_job_manager import save_scraped_events_to_db
 from app.services.scrapers.scraper import fetch_fis_calendar
 from app.services.scrapers.sync_coordinator import get_sync_coordinator, run_in_scraper_executor
@@ -232,11 +234,16 @@ async def get_session_details(request: Request, session_id: str):
 async def refresh_single_session(
     request: Request,
     session_id: str,
+    background_tasks: BackgroundTasks,
     admin: dict = Depends(require_role(Role.ADMIN)),
 ):
     """Odświeża dane pojedynczej sesji bezpośrednio z FIS (wyniki, dokumenty PDF, czas polski)."""
     coordinator = get_sync_coordinator()
     await coordinator.acquire_or_raise_409("single_refresh")
+    pending_pdf_count = 0
+    s_season = ""
+    s_cat = "WC"
+    s_date = None
     try:
         db = request.app.database
         session = await db["sessions"].find_one({"_id": session_id})
@@ -302,11 +309,30 @@ async def refresh_single_session(
             await notify_season_started_for_session(db, session)
             await mark_model_needs_retrain(db, f"{session.get('event_place') or ''} ({session.get('date') or ''})".strip())
 
+        has_training_pdfs = any(
+            ("training" in str(d.get("type") or "").lower() or "trial" in str(d.get("type") or "").lower())
+            and "start list" not in str(d.get("type") or "").lower()
+            and d.get("url")
+            for d in (session.get("documents") or [])
+        )
+        if has_training_pdfs and session.get("trainings_processed") is not True:
+            pending_pdf_count = 1
+            s_season = season
+            s_cat = category
+            s_date = str(session.get("date") or "")[:10] or None
+
         clear_cache("medium")
         session["_id"] = str(session["_id"])
-        return session
     finally:
         coordinator.release()
+
+    if pending_pdf_count > 0:
+        if settings.ALLOW_IN_PROCESS_PDF_PARSING and s_season:
+            background_tasks.add_task(_run_weekend_pdfs_background, db, s_season, s_cat, s_date)
+        else:
+            await trigger_github_sync_worker(f"session_{session_id}")
+
+    return session
 
 
 class EventRefreshRequest(BaseModel):
@@ -316,17 +342,38 @@ class EventRefreshRequest(BaseModel):
     country: Optional[str] = None
 
 
+async def _run_weekend_pdfs_background(db, season: str, category: str, min_date: Optional[str]) -> None:
+    coordinator = get_sync_coordinator()
+    if not await coordinator.try_acquire("trainings_pdf"):
+        return
+    try:
+        res = await get_pdf_training_job_manager().run_job(
+            db=db,
+            season=season,
+            categories=[category],
+            max_sessions=15,
+            date_from=min_date,
+        )
+        if (res.get("saved_to_review") or 0) > 0:
+            await mark_model_needs_retrain(db, f"Treningi PDF ({season} {category})")
+    finally:
+        coordinator.release()
+
+
 @router.post("/weekend/{event_id}/refresh")
 @limiter.limit("6/minute")
 async def refresh_weekend_event(
     request: Request,
     event_id: str,
     payload: EventRefreshRequest,
+    background_tasks: BackgroundTasks,
     admin: dict = Depends(require_role(Role.ADMIN)),
 ):
     """Pobiera lub odświeża wszystkie sesje całego weekendu skoków (event_id) z FIS bez duplikatów."""
     coordinator = get_sync_coordinator()
     await coordinator.acquire_or_raise_409("single_refresh")
+    dispatched_pdf_worker = False
+    pending_pdf_count = 0
     try:
         db = request.app.database
         clean_season = str(payload.season or "2027").strip()
@@ -375,32 +422,44 @@ async def refresh_weekend_event(
             only_missing=False,
         )
 
-        # Dociągnij ewentualne nowe PDF treningowe / serie próbne z tego weekendu
+        # Sprawdź nieprzetworzone PDF treningowe (nigdy nie parsuj synchronicznie przez PyMuPDF w żądaniu HTTP)
         dates = [str(s.get("date") or "")[:10] for s in processed_sessions if s.get("date")]
         min_date = min(dates) if dates else None
-        pdf_res = await get_pdf_training_job_manager().run_job(
-            db=db,
-            season=clean_season,
-            categories=[clean_cat],
-            max_sessions=15,
-            date_from=min_date,
-        )
+        pdf_query: dict = {
+            "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+            "season": clean_season,
+            "category_code": clean_cat,
+            "trainings_processed": {"$ne": True},
+            "documents.type": {"$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training", "$options": "i"},
+        }
+        if min_date:
+            pdf_query["date"] = {"$gte": min_date}
+        pending_pdf_count = int(await db["sessions"].count_documents(pdf_query))
+
         if (
             stats.get("inserted", 0) > 0
             or stats.get("recovered_missing", 0) > 0
             or stats.get("sent_to_review", 0) > 0
-            or (pdf_res.get("saved_to_review") or 0) > 0
         ):
             await mark_model_needs_retrain(db, f"Weekend {payload.place or event_id}")
         clear_cache("medium")
-        return {
-            "message": f"Zaktualizowano weekend (event {event_id}).",
-            "stats": stats,
-            "sessions_count": len(processed_sessions),
-            "trainings_saved_to_review": int(pdf_res.get("saved_to_review") or 0),
-        }
     finally:
         coordinator.release()
+
+    if pending_pdf_count > 0:
+        if settings.ALLOW_IN_PROCESS_PDF_PARSING:
+            background_tasks.add_task(_run_weekend_pdfs_background, db, clean_season, clean_cat, min_date)
+        else:
+            dispatched_pdf_worker = await trigger_github_sync_worker(f"weekend_{event_id}")
+
+    return {
+        "message": f"Zaktualizowano weekend (event {event_id}).",
+        "stats": stats,
+        "sessions_count": len(processed_sessions),
+        "trainings_saved_to_review": 0,
+        "trainings_pending": pending_pdf_count,
+        "trainings_dispatched": dispatched_pdf_worker,
+    }
 
 
 @router.get("/live-results")

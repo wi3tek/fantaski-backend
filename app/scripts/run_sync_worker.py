@@ -92,11 +92,11 @@ def run_check_only(force: bool = False) -> bool:
             .limit(100)
         )
 
-        two_days_ago = (now_pl.date() - datetime.timedelta(days=2)).isoformat()
+        seven_days_ago = (now_pl.date() - datetime.timedelta(days=7)).isoformat()
         pending_trainings = db["sessions"].count_documents(
             {
                 "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
-                "date": {"$gte": two_days_ago},
+                "date": {"$gte": seven_days_ago},
                 "trainings_processed": {"$ne": True},
                 "documents.type": {
                     "$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training",
@@ -162,7 +162,8 @@ async def run_worker_async(force: bool = False) -> int:
         db = client[settings.MONGO_DB_NAME]
         now_pl = datetime.datetime.now(WARSAW_TZ)
 
-        if not force and os.getenv("FORCE_SYNC", "").lower() not in {"1", "true", "yes"}:
+        is_forced = force or os.getenv("FORCE_SYNC", "").lower() in {"1", "true", "yes"}
+        if not is_forced:
             pending_sessions, pending_trainings = await _fetch_schedule_snapshot(db, now_pl)
             decision = evaluate_schedule_window(
                 now_pl=now_pl,
@@ -178,8 +179,8 @@ async def run_worker_async(force: bool = False) -> int:
                 logger.info(f"[Worker] Poza oknem sesji/treningów ({decision['mode']}): {decision['reason']}")
                 return 0
 
-        logger.info(f"[Worker] Start synchronizacji w bazie: {settings.MONGO_DB_NAME}")
-        sync_summary = await run_auto_refresh_cycle(db)
+        logger.info(f"[Worker] Start synchronizacji w bazie: {settings.MONGO_DB_NAME} (forced={is_forced})")
+        sync_summary = await run_auto_refresh_cycle(db, include_all_season_trainings=is_forced)
         logger.info(f"[Worker] Zakończono sync: {sync_summary}")
 
         auto_retrain = os.getenv("AUTO_RETRAIN_IN_WORKER", "true").lower() in {"1", "true", "yes"}

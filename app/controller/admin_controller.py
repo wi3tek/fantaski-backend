@@ -33,6 +33,7 @@ from app.services.scrapers.pdf_training_scraper import (
 from app.services.weather.weather_enricher import get_weather_enricher
 from app.services.scrapers.nightly_batch_scraper import get_nightly_batch_scraper
 from app.services.scrapers.session_sync_service import run_unified_session_sync
+from app.services.scrapers.github_dispatch import trigger_github_sync_worker
 from app.services.scrapers.sync_coordinator import get_sync_coordinator, run_in_scraper_executor
 
 router = APIRouter(
@@ -49,13 +50,13 @@ class RefreshRequest(BaseModel):
     categories: List[str]
     mode: str = "IND"
     only_missing: bool = True
-    include_trainings: bool = False
+    include_trainings: bool = True
 
 
 class RetryMissingRequest(BaseModel):
     season: Optional[str] = None
     only_429: bool = False
-    include_trainings: bool = False
+    include_trainings: bool = True
 
 
 # --- ENDPOINTY ---
@@ -899,6 +900,15 @@ async def start_refresh_trainings(
     payload: RefreshTrainingsRequest = None,
 ):
     """Uruchamia pobieranie i analizę plików PDF treningów w tle z bezpiecznym zatrzymywaniem."""
+    if not config.settings.ALLOW_IN_PROCESS_PDF_PARSING:
+        dispatched = await trigger_github_sync_worker("admin_refresh_trainings")
+        if dispatched:
+            return {"message": "Przekazano ekstrakcję PDF do zewnętrznego workera GitHub Actions (7 GB RAM).", "dispatched": True}
+        raise HTTPException(
+            status_code=409,
+            detail="Parsowanie PDF w procesie API jest wyłączone (ochrona przed OOM na 512 MB RAM). Uruchom workflow GitHub Actions lub ustaw ALLOW_IN_PROCESS_PDF_PARSING=true.",
+        )
+
     manager = get_pdf_training_job_manager()
     if manager.is_running:
         raise HTTPException(status_code=409, detail="Ekstrakcja plików PDF treningów jest już w toku.")
@@ -936,6 +946,15 @@ async def stop_refresh_trainings(request: Request):
 @limiter.limit("5/minute")
 async def extract_trainings_pdf(request: Request, payload: RefreshTrainingsRequest = None):
     """Przeszukuje bazę, pobiera pliki PDF z treningami i tworzy nowe sesje w MongoDB."""
+    if not config.settings.ALLOW_IN_PROCESS_PDF_PARSING:
+        dispatched = await trigger_github_sync_worker("admin_refresh_trainings_sync")
+        if dispatched:
+            return {"message": "Przekazano ekstrakcję PDF do zewnętrznego workera GitHub Actions (7 GB RAM).", "dispatched": True}
+        raise HTTPException(
+            status_code=409,
+            detail="Parsowanie PDF w procesie API jest wyłączone (ochrona przed OOM na 512 MB RAM). Uruchom workflow GitHub Actions lub ustaw ALLOW_IN_PROCESS_PDF_PARSING=true.",
+        )
+
     coordinator = get_sync_coordinator()
     await coordinator.acquire_or_raise_409("trainings_pdf")
     try:
@@ -1095,7 +1114,7 @@ async def _run_nightly_scrape_background(db, seasons: List[str], categories: Lis
     scraper = get_nightly_batch_scraper()
     try:
         await scraper.run_nightly_scrape(db, seasons, categories, delay_seconds=delay_seconds, mode=mode)
-        if not scraper.stop_requested and not coordinator.stop_requested:
+        if config.settings.ALLOW_IN_PROCESS_PDF_PARSING and not scraper.stop_requested and not coordinator.stop_requested:
             pdf_mgr = get_pdf_training_job_manager()
             for s in seasons[:2]:
                 if coordinator.stop_requested:

@@ -54,10 +54,18 @@ class Settings(BaseSettings):
     # In-process scheduler & dynamic session-window settings
     # (ustaw ENABLE_IN_PROCESS_SCHEDULER=false przy zewnętrznym workerze GitHub Actions)
     ENABLE_IN_PROCESS_SCHEDULER: bool = True
+    # Na produkcji (Render 512 MB RAM) ciężkie parsowanie PDF (PyMuPDF find_tables) powinno działać w workerze GitHub Actions
+    ALLOW_IN_PROCESS_PDF_PARSING: bool = default_env != "production"
     SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: int = 20
     SCHEDULER_TRAINING_LOOKBACK_HOURS: int = 28
     SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES: int = 60
     SCHEDULER_IDLE_MAX_SLEEP_MINUTES: int = 720
+
+    # Opcjonalny trigger GitHub Actions workflow_dispatch z poziomu API
+    GITHUB_DISPATCH_TOKEN: str = ""
+    GITHUB_REPO: str = ""
+    GITHUB_WORKFLOW_FILE: str = "sync-worker.yml"
+    GITHUB_WORKFLOW_REF: str = "main"
 
     # Legacy basic auth users
     API_USERS_RAW: str = '{}'

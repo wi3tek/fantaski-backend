@@ -309,6 +309,28 @@ async def save_scraped_events_to_db(
                     await sessions_col.update_one({"_id": target_id}, {"$set": update_set})
                     stats["unchanged"] += 1
                 else:
+                    # Jeśli zmieniły się załączniki PDF (np. pojawił się nowy trening/seria próbna),
+                    # zaktualizuj documents w głównej sesji od razu, aby worker PDF wykrył nowe pliki.
+                    old_docs = existing_session.get("documents") or []
+                    new_docs = session.get("documents") or []
+                    if new_docs and new_docs != old_docs:
+                        old_training_urls = {
+                            str(d.get("url") or "")
+                            for d in old_docs
+                            if any(k in str(d.get("type") or "").lower() for k in ("training", "trial"))
+                            and "start list" not in str(d.get("type") or "").lower()
+                        }
+                        new_training_urls = {
+                            str(d.get("url") or "")
+                            for d in new_docs
+                            if any(k in str(d.get("type") or "").lower() for k in ("training", "trial"))
+                            and "start list" not in str(d.get("type") or "").lower()
+                        }
+                        doc_sync: Dict[str, Any] = {"documents": new_docs, "last_checked": now_utc}
+                        if new_training_urls - old_training_urls:
+                            doc_sync["trainings_processed"] = False
+                        await sessions_col.update_one({"_id": target_id}, {"$set": doc_sync})
+
                     session["_id"] = target_id
                     session["original_checksum"] = existing_hash
                     await review_col.update_one({"_id": target_id}, {"$set": session}, upsert=True)

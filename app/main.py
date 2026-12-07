@@ -253,7 +253,7 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 # Healthcheck
-@app.get("/health", tags=["Health"])
+@app.api_route("/health", methods=["GET", "HEAD"], tags=["Health"])
 async def healthcheck():
     return {"status": "ok", "service": "FantaSKI API"}
 

@@ -84,7 +84,7 @@ def evaluate_session_auto_refresh_state(
     return "due"
 
 
-async def run_auto_refresh_cycle(db) -> Dict[str, int]:
+async def run_auto_refresh_cycle(db, include_all_season_trainings: bool = False) -> Dict[str, int]:
     """
     Pojedynczy cykl automatycznego odświeżania:
     1. Sprawdza sesje z dzisiaj/wczoraj, dla których minęło >= 1,5h od startu (co 5 minut do 5h od startu).
@@ -236,30 +236,34 @@ async def run_auto_refresh_cycle(db) -> Dict[str, int]:
             except Exception as e:
                 logger.warning(f"Auto-refresh sesji {session.get('_id')} nie powiódł się: {e}")
 
-        # Automatyczne dociąganie nowych PDF treningowych / serii próbnych (z ostatnich 2 dni, limit 25 sesji)
+        # Automatyczne dociąganie nowych PDF treningowych / serii próbnych (limit 25-50 sesji)
         try:
             from app.services.scrapers.pdf_training_scraper import get_pdf_training_job_manager
 
             pdf_mgr = get_pdf_training_job_manager()
             if not pdf_mgr.is_running:
-                two_days_ago = (now_pl.date() - datetime.timedelta(days=2)).isoformat()
-                pending_trainings = await db["sessions"].count_documents(
-                    {
-                        "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
-                        "date": {"$gte": two_days_ago},
-                        "trainings_processed": {"$ne": True},
-                        "documents.type": {
-                            "$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training",
-                            "$options": "i",
-                        },
-                    }
-                )
+                cur_season = get_current_fis_season_code()
+                date_cutoff = None if include_all_season_trainings else (now_pl.date() - datetime.timedelta(days=7)).isoformat()
+                pending_q: Dict[str, Any] = {
+                    "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                    "trainings_processed": {"$ne": True},
+                    "documents.type": {
+                        "$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training",
+                        "$options": "i",
+                    },
+                }
+                if date_cutoff:
+                    pending_q["date"] = {"$gte": date_cutoff}
+                else:
+                    pending_q["season"] = cur_season
+
+                pending_trainings = await db["sessions"].count_documents(pending_q)
                 if pending_trainings > 0:
                     res = await pdf_mgr.run_job(
                         db,
-                        season=get_current_fis_season_code(),
-                        max_sessions=25,
-                        date_from=two_days_ago,
+                        season=cur_season,
+                        max_sessions=50 if include_all_season_trainings else 25,
+                        date_from=date_cutoff,
                     )
                     summary["trainings_triggered"] = int(res.get("processed_sessions_in_batch") or 0)
                     if (res.get("saved_to_review") or 0) > 0:
@@ -289,11 +293,11 @@ async def _fetch_schedule_snapshot(db, now_pl: datetime.datetime) -> Tuple[List[
             {"_id": 0, "date": 1, "time": 1, "session_type": 1, "title": 1},
         ).to_list(length=100)
 
-        two_days_ago = (now_pl.date() - datetime.timedelta(days=2)).isoformat()
+        seven_days_ago = (now_pl.date() - datetime.timedelta(days=7)).isoformat()
         pending_trainings = await db["sessions"].count_documents(
             {
                 "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
-                "date": {"$gte": two_days_ago},
+                "date": {"$gte": seven_days_ago},
                 "trainings_processed": {"$ne": True},
                 "documents.type": {
                     "$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training",

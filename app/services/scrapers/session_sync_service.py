@@ -62,22 +62,28 @@ async def run_unified_session_sync(
             await mark_model_needs_retrain(db, session_label="Uzupełnione wyniki konkursów (HTML)")
 
     # --- ETAP B: PDF (Treningi i Serie Próbne) ---
+    from app.config import settings
+    from app.services.scrapers.github_dispatch import trigger_github_sync_worker
+
     run_pdf = (job_mode == "pdf_only") or (include_trainings and not results_mgr.stop_requested)
     if run_pdf:
-        target_season = season or (seasons[0] if seasons and len(seasons) == 1 else None)
-        pdf_res = await pdf_mgr.run_job(
-            db=db,
-            season=target_season,
-            season_from=season_from,
-            season_to=season_to,
-            categories=categories,
-            force_reprocess=force_reprocess,
-            max_sessions=max_pdf_sessions,
-            date_from=pdf_date_from,
-        )
-        summary["pdf_result"] = pdf_res
-        if (pdf_res.get("saved_to_review") or 0) > 0:
-            await mark_model_needs_retrain(db, session_label="Nowe treningi / serie próbne (PDF)")
+        if job_mode != "pdf_only" and not settings.ALLOW_IN_PROCESS_PDF_PARSING:
+            await trigger_github_sync_worker("unified_sync_etap_b")
+        else:
+            target_season = season or (seasons[0] if seasons and len(seasons) == 1 else None)
+            pdf_res = await pdf_mgr.run_job(
+                db=db,
+                season=target_season,
+                season_from=season_from,
+                season_to=season_to,
+                categories=categories,
+                force_reprocess=force_reprocess,
+                max_sessions=max_pdf_sessions,
+                date_from=pdf_date_from,
+            )
+            summary["pdf_result"] = pdf_res
+            if (pdf_res.get("saved_to_review") or 0) > 0:
+                await mark_model_needs_retrain(db, session_label="Nowe treningi / serie próbne (PDF)")
 
     # --- ETAP C: Czyszczenie i Cache ---
     clear_cache("medium")
