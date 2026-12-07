@@ -330,7 +330,7 @@ async def refresh_single_session(
         if settings.ALLOW_IN_PROCESS_PDF_PARSING and s_season:
             background_tasks.add_task(_run_weekend_pdfs_background, db, s_season, s_cat, s_date)
         else:
-            await trigger_github_sync_worker(f"session_{session_id}")
+            await trigger_github_sync_worker(f"session_{session_id}", db=db)
 
     return session
 
@@ -450,7 +450,7 @@ async def refresh_weekend_event(
         if settings.ALLOW_IN_PROCESS_PDF_PARSING:
             background_tasks.add_task(_run_weekend_pdfs_background, db, clean_season, clean_cat, min_date)
         else:
-            dispatched_pdf_worker = await trigger_github_sync_worker(f"weekend_{event_id}")
+            dispatched_pdf_worker = await trigger_github_sync_worker(f"weekend_{event_id}", db=db)
 
     return {
         "message": f"Zaktualizowano weekend (event {event_id}).",

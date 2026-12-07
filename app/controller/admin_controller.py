@@ -34,6 +34,10 @@ from app.services.weather.weather_enricher import get_weather_enricher
 from app.services.scrapers.nightly_batch_scraper import get_nightly_batch_scraper
 from app.services.scrapers.session_sync_service import run_unified_session_sync
 from app.services.scrapers.github_dispatch import trigger_github_sync_worker
+from app.services.scrapers.worker_status_store import (
+    read_worker_training_status,
+    request_worker_stop,
+)
 from app.services.scrapers.sync_coordinator import get_sync_coordinator, run_in_scraper_executor
 
 router = APIRouter(
@@ -888,8 +892,34 @@ async def _run_refresh_trainings_background(
 @router.get("/refresh-trainings/status")
 @limiter.limit("120/minute")
 async def get_refresh_trainings_status(request: Request):
-    """Zwraca bieżący postęp asynchronicznej ekstrakcji PDF treningów."""
-    return get_pdf_training_job_manager().get_status()
+    """Zwraca bieżący postęp ekstrakcji PDF treningów (lokalnej lub zewnętrznego workera GitHub Actions)."""
+    local_status = get_pdf_training_job_manager().get_status()
+    if local_status.get("is_running"):
+        return local_status
+
+    ext_status = await read_worker_training_status(request.app.database)
+    if ext_status:
+        if ext_status.get("is_running"):
+            return ext_status
+        local_ts = float(get_pdf_training_job_manager().started_at or 0.0)
+        ext_ts = float(ext_status.get("updated_at_ts") or 0.0)
+        if local_status.get("last_result") is None or ext_ts > local_ts:
+            return ext_status
+    return local_status
+
+
+@router.get("/worker-status")
+@limiter.limit("60/minute")
+async def get_external_worker_status(request: Request):
+    """Zwraca ostatni zapisany status zewnętrznego workera GitHub Actions z MongoDB."""
+    ext_status = await read_worker_training_status(request.app.database)
+    return ext_status or {
+        "is_running": False,
+        "stage": "idle",
+        "percent_complete": 0.0,
+        "current_item": None,
+        "last_message": "Brak zarejestrowanych uruchomień zewnętrznego workera.",
+    }
 
 
 @router.post("/refresh-trainings/start")
@@ -901,7 +931,7 @@ async def start_refresh_trainings(
 ):
     """Uruchamia pobieranie i analizę plików PDF treningów w tle z bezpiecznym zatrzymywaniem."""
     if not config.settings.ALLOW_IN_PROCESS_PDF_PARSING:
-        dispatched = await trigger_github_sync_worker("admin_refresh_trainings")
+        dispatched = await trigger_github_sync_worker("admin_refresh_trainings", db=request.app.database)
         if dispatched:
             return {"message": "Przekazano ekstrakcję PDF do zewnętrznego workera GitHub Actions (7 GB RAM).", "dispatched": True}
         raise HTTPException(
@@ -933,13 +963,19 @@ async def start_refresh_trainings(
 @router.post("/refresh-trainings/stop")
 @limiter.limit("30/minute")
 async def stop_refresh_trainings(request: Request):
-    """Bezpiecznie zatrzymuje aktywną ekstrakcję plików PDF treningów."""
+    """Bezpiecznie zatrzymuje aktywną ekstrakcję plików PDF treningów (lokalną lub w workerze)."""
     manager = get_pdf_training_job_manager()
     get_sync_coordinator().request_stop()
-    if not manager.is_running:
-        return {"message": "Żadne zadanie ekstrakcji PDF nie jest obecnie aktywne."}
-    manager.stop()
-    return {"message": "Wysłano sygnał bezpiecznego zatrzymania ekstrakcji PDF."}
+    if manager.is_running:
+        manager.stop()
+        return {"message": "Wysłano sygnał bezpiecznego zatrzymania ekstrakcji PDF."}
+
+    ext_status = await read_worker_training_status(request.app.database)
+    if ext_status and ext_status.get("is_running"):
+        await request_worker_stop(request.app.database)
+        return {"message": "Wysłano sygnał zatrzymania do zewnętrznego workera GitHub Actions."}
+
+    return {"message": "Żadne zadanie ekstrakcji PDF nie jest obecnie aktywne."}
 
 
 @router.post("/refresh-trainings")
@@ -947,7 +983,7 @@ async def stop_refresh_trainings(request: Request):
 async def extract_trainings_pdf(request: Request, payload: RefreshTrainingsRequest = None):
     """Przeszukuje bazę, pobiera pliki PDF z treningami i tworzy nowe sesje w MongoDB."""
     if not config.settings.ALLOW_IN_PROCESS_PDF_PARSING:
-        dispatched = await trigger_github_sync_worker("admin_refresh_trainings_sync")
+        dispatched = await trigger_github_sync_worker("admin_refresh_trainings_sync", db=request.app.database)
         if dispatched:
             return {"message": "Przekazano ekstrakcję PDF do zewnętrznego workera GitHub Actions (7 GB RAM).", "dispatched": True}
         raise HTTPException(

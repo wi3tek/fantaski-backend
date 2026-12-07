@@ -84,7 +84,11 @@ def evaluate_session_auto_refresh_state(
     return "due"
 
 
-async def run_auto_refresh_cycle(db, include_all_season_trainings: bool = False) -> Dict[str, int]:
+async def run_auto_refresh_cycle(
+    db,
+    include_all_season_trainings: bool = False,
+    persist_worker_status: bool = False,
+) -> Dict[str, int]:
     """
     Pojedynczy cykl automatycznego odświeżania:
     1. Sprawdza sesje z dzisiaj/wczoraj, dla których minęło >= 1,5h od startu (co 5 minut do 5h od startu).
@@ -264,6 +268,7 @@ async def run_auto_refresh_cycle(db, include_all_season_trainings: bool = False)
                         season=cur_season,
                         max_sessions=50 if include_all_season_trainings else 25,
                         date_from=date_cutoff,
+                        persist_status_to_db=persist_worker_status,
                     )
                     summary["trainings_triggered"] = int(res.get("processed_sessions_in_batch") or 0)
                     if (res.get("saved_to_review") or 0) > 0:

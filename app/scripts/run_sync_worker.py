@@ -152,15 +152,18 @@ async def run_worker_async(force: bool = False) -> int:
     from app.services.prediction.ml_storage import save_nn_artifacts_to_db
     from app.services.prediction.neural_network import get_prediction_manager
     from app.services.prediction.retrain_state import clear_model_needs_retrain, get_model_retrain_state
+    from app.services.scrapers.pdf_training_scraper import get_pdf_training_job_manager
     from app.services.scrapers.session_auto_refresher import (
         _fetch_schedule_snapshot,
         run_auto_refresh_cycle,
     )
+    from app.services.scrapers.worker_status_store import write_worker_training_status
 
     client = AsyncIOMotorClient(settings.MONGO_URL, serverSelectionTimeoutMS=10000)
     try:
         db = client[settings.MONGO_DB_NAME]
         now_pl = datetime.datetime.now(WARSAW_TZ)
+        pdf_mgr = get_pdf_training_job_manager()
 
         is_forced = force or os.getenv("FORCE_SYNC", "").lower() in {"1", "true", "yes"}
         if not is_forced:
@@ -179,8 +182,24 @@ async def run_worker_async(force: bool = False) -> int:
                 logger.info(f"[Worker] Poza oknem sesji/treningów ({decision['mode']}): {decision['reason']}")
                 return 0
 
+        await write_worker_training_status(
+            db,
+            {
+                **pdf_mgr.get_status(),
+                "is_running": True,
+                "percent_complete": 10.0,
+                "current_item": "Synchronizacja wyników HTML i metadanych z FIS...",
+                "last_message": "Worker GitHub Actions rozpoczął cykl synchronizacji.",
+            },
+            stage="html_sync",
+        )
+
         logger.info(f"[Worker] Start synchronizacji w bazie: {settings.MONGO_DB_NAME} (forced={is_forced})")
-        sync_summary = await run_auto_refresh_cycle(db, include_all_season_trainings=is_forced)
+        sync_summary = await run_auto_refresh_cycle(
+            db,
+            include_all_season_trainings=is_forced,
+            persist_worker_status=True,
+        )
         logger.info(f"[Worker] Zakończono sync: {sync_summary}")
 
         auto_retrain = os.getenv("AUTO_RETRAIN_IN_WORKER", "true").lower() in {"1", "true", "yes"}
@@ -189,6 +208,17 @@ async def run_worker_async(force: bool = False) -> int:
             logger.info(
                 f"[Worker] Wykryto needs_retrain=True ({retrain_state.get('last_new_session_label')}). "
                 f"Rozpoczynam trening SkiJumpingNN..."
+            )
+            await write_worker_training_status(
+                db,
+                {
+                    **pdf_mgr.get_status(),
+                    "is_running": True,
+                    "percent_complete": 90.0,
+                    "current_item": "Dotrenowywanie modelu SkiJumpingNN...",
+                    "last_message": "Trwa aktualizacja wag sieci neuronowej w MongoDB.",
+                },
+                stage="ml_retrain",
             )
             await load_active_hyperparams_from_db(db)
             sessions = await (
@@ -208,7 +238,33 @@ async def run_worker_async(force: bool = False) -> int:
         else:
             logger.info("[Worker] Model NN aktualny (needs_retrain=False) — pomijam trening.")
 
+        final_status = pdf_mgr.get_status()
+        final_status["is_running"] = False
+        final_status["percent_complete"] = 100.0
+        final_status["current_item"] = None
+        if not final_status.get("last_message"):
+            final_status["last_message"] = (
+                f"Zakończono cykl workera (sprawdzono HTML: {sync_summary.get('checked', 0)}, "
+                f"zaktualizowano: {sync_summary.get('updated', 0)}, "
+                f"sesje PDF: {sync_summary.get('trainings_triggered', 0)})."
+            )
+        await write_worker_training_status(db, final_status, stage="completed")
         return 0
+    except Exception as exc:
+        try:
+            await write_worker_training_status(
+                client[settings.MONGO_DB_NAME],
+                {
+                    **get_pdf_training_job_manager().get_status(),
+                    "is_running": False,
+                    "current_item": None,
+                    "last_message": f"Błąd workera: {exc}",
+                },
+                stage="error",
+            )
+        except Exception:
+            pass
+        raise
     finally:
         client.close()
 

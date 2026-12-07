@@ -68,7 +68,7 @@ async def run_unified_session_sync(
     run_pdf = (job_mode == "pdf_only") or (include_trainings and not results_mgr.stop_requested)
     if run_pdf:
         if job_mode != "pdf_only" and not settings.ALLOW_IN_PROCESS_PDF_PARSING:
-            await trigger_github_sync_worker("unified_sync_etap_b")
+            await trigger_github_sync_worker("unified_sync_etap_b", db=db)
         else:
             target_season = season or (seasons[0] if seasons and len(seasons) == 1 else None)
             pdf_res = await pdf_mgr.run_job(

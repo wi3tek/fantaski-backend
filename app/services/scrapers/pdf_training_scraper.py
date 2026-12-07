@@ -926,9 +926,17 @@ class PDFTrainingJobManager:
         force_reprocess: bool = False,
         max_sessions: int = 2000,
         date_from: Optional[str] = None,
+        persist_status_to_db: bool = False,
     ) -> Dict[str, Any]:
         if not self.is_running:
             self.mark_started()
+
+        if persist_status_to_db:
+            from app.services.scrapers.worker_status_store import (
+                is_worker_stop_requested,
+                write_worker_training_status,
+            )
+            await write_worker_training_status(db, self.get_status(), stage="trainings_pdf")
 
         try:
             query = {
@@ -1064,6 +1072,8 @@ class PDFTrainingJobManager:
                 return self.last_result
 
             print(f"⏳ Rozpoczynam kulturalne pobieranie i analizę {self.total_files} plików PDF z {len(sessions)} sesji (Semaphore=1, pula SCRAPER_EXECUTOR)...")
+            if persist_status_to_db:
+                await write_worker_training_status(db, self.get_status(), stage="trainings_pdf")
 
             semaphore = asyncio.Semaphore(1)
             parent_completed_counts: Dict[Any, int] = {}
@@ -1253,6 +1263,9 @@ class PDFTrainingJobManager:
                 for start_idx in range(0, len(sessions_to_process), chunk_size):
                     if self.stop_requested:
                         break
+                    if persist_status_to_db and await is_worker_stop_requested(db):
+                        self.stop()
+                        break
 
                     chunk = sessions_to_process[start_idx:start_idx + chunk_size]
                     chunk_tasks = [asyncio.create_task(process_single_pdf(s, d, client)) for s, d in chunk]
@@ -1326,6 +1339,9 @@ class PDFTrainingJobManager:
                     if chunk_parent_ops:
                         await db["sessions"].bulk_write(chunk_parent_ops)
 
+                    if persist_status_to_db:
+                        await write_worker_training_status(db, self.get_status(), stage="trainings_pdf")
+
                     gc.collect()
 
             if self.stop_requested:
@@ -1373,6 +1389,9 @@ class PDFTrainingJobManager:
                 self.finished_elapsed_seconds = max(0, int(time.time() - self.started_at))
             self.is_running = False
             self.current_item = None
+            if persist_status_to_db:
+                from app.services.scrapers.worker_status_store import write_worker_training_status
+                await write_worker_training_status(db, self.get_status(), stage="trainings_pdf")
             gc.collect()
 
 
