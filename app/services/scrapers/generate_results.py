@@ -13,9 +13,9 @@ from app.services.scrapers.results_scraper_team import fetch_race_results as fet
 from app.services.scrapers.http_client import clear_last_http_error, get_last_http_error
 
 # Zabezpieczenie przed limitami Nginx na serwerach FIS (1-2 zapytania/sekundę)
-# Zmniejszenie puli wątków do 2 zapobiega burstom, a globalny rate limiter synchronizuje zapytania
-MAX_EVENT_WORKERS = 2
-MAX_RACE_WORKERS = 2
+# http_client.py i tak serializuje żądania globalnym _rate_lock, więc 1 worker eliminuje duplikację drzew BeautifulSoup w RAM
+MAX_EVENT_WORKERS = 1
+MAX_RACE_WORKERS = 1
 
 
 def process_single_race(race, stop_check: Optional[Callable[[], bool]] = None):
@@ -128,35 +128,25 @@ def process_single_event(
 
     event["sessions"] = []
 
-    # 2. Uruchamiamy drugą pulę wątków dla konkretnych wyścigów w ramach tego eventu
-    with ThreadPoolExecutor(max_workers=MAX_RACE_WORKERS) as executor:
-        future_to_race = {}
-        for race in event_details:
-            if stop_check and stop_check():
-                break
+    # 2. Przetwarzamy wyścigi sekwencyjnie w ramach wątku roboczego (bez zagnieżdżonego ThreadPoolExecutor)
+    for race in event_details:
+        if stop_check and stop_check():
+            break
 
-            race["event_id"] = event_id
-            r_id = race.get("raceId")
-            codex = race.get("codex")
-            race_composite_id = f"{r_id}_{codex}"
+        race["event_id"] = event_id
+        r_id = race.get("raceId")
+        codex = race.get("codex")
+        race_composite_id = f"{r_id}_{codex}"
 
-            if existing_complete_ids and r_id and codex and race_composite_id in existing_complete_ids:
-                print(f"    [Scraper] -> Pomijam już kompletną sesję w bazie: {race.get('title')} ({race_composite_id})")
-                race["_skipped_already_complete"] = True
-                event["sessions"].append(race)
-                if progress_callback:
-                    progress_callback({"type": "race_skipped", "place": place, "title": race.get("title")})
-            else:
-                future_to_race[executor.submit(process_single_race, race, stop_check)] = race
-
-        # as_completed zwraca wyniki w takiej kolejności, w jakiej wątki kończą pracę
-        for future in as_completed(future_to_race):
-            if stop_check and stop_check():
-                for f in future_to_race:
-                    f.cancel()
-                break
+        if existing_complete_ids and r_id and codex and race_composite_id in existing_complete_ids:
+            print(f"    [Scraper] -> Pomijam już kompletną sesję w bazie: {race.get('title')} ({race_composite_id})")
+            race["_skipped_already_complete"] = True
+            event["sessions"].append(race)
+            if progress_callback:
+                progress_callback({"type": "race_skipped", "place": place, "title": race.get("title")})
+        else:
             try:
-                completed_race = future.result()
+                completed_race = process_single_race(race, stop_check)
                 event["sessions"].append(completed_race)
                 if progress_callback:
                     if completed_race.get("_scrape_error") == "HTTP_429":

@@ -24,6 +24,11 @@ from app.services.prediction.retrain_state import clear_model_needs_retrain, get
 from app.services.prediction.start_list_service import detect_start_list_fis_codes_for_event
 from app.auth import require_role
 from app.services.auth_service import Role
+from app.services.scrapers.sync_coordinator import (
+    get_sync_coordinator,
+    run_in_ml_executor,
+    run_in_scraper_executor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +93,7 @@ async def _get_weather_cached_async(place: str, date_str: Optional[str], time_st
     if cached is not None:
         return cached
     ws = get_weather_service()
-    res = await asyncio.to_thread(ws.get_weather, place, date_str=date_str, time_str=time_str)
+    res = await run_in_scraper_executor(ws.get_weather, place, date_str=date_str, time_str=time_str)
     set_cached_value("short", cache_key, res)
     return res
 
@@ -292,7 +297,7 @@ async def predict_competition(
     # 5. Uruchom inferencję sieci neuronowej w wątku roboczym (nie blokuje pętli asyncio)
     target_tier = (payload.competition_type or "WC").upper().strip()
     try:
-        predictions = await asyncio.to_thread(
+        predictions = await run_in_ml_executor(
             manager.predict,
             athletes=athletes,
             hill_size=payload.hill_size,
@@ -377,6 +382,7 @@ _SESSION_PROJECTION = {
 
 async def _run_retraining_task(db):
     manager = get_prediction_manager()
+    coordinator = get_sync_coordinator()
     try:
         manager.training_message = "Wczytywanie aktywnych hiperparametrów z MongoDB..."
         await load_active_hyperparams_from_db(db)
@@ -386,13 +392,15 @@ async def _run_retraining_task(db):
             _SESSION_PROJECTION,
         )
         sessions = await cursor.to_list(length=10000)
-        await asyncio.to_thread(manager.train, sessions)
+        await run_in_ml_executor(manager.train, sessions)
         from app.services.prediction.ml_storage import save_nn_artifacts_to_db
         await save_nn_artifacts_to_db(db, manager)
         await clear_model_needs_retrain(db)
     except Exception as e:
         manager.mark_training_failed(str(e))
         logger.error(f"Błąd zadania w tle trenowania modelu: {e}")
+    finally:
+        coordinator.release_ml()
 
 
 @router.post("/retrain")
@@ -405,7 +413,10 @@ async def trigger_retrain(
     """Uruchamia ponowny trening sieci neuronowej w tle (wymaga uprawnień ADMIN)."""
     manager = get_prediction_manager()
     if manager.is_training:
-        raise HTTPException(status_code=400, detail="Trening sieci neuronowej jest już w toku.")
+        raise HTTPException(status_code=409, detail="Trening sieci neuronowej jest już w toku.")
+
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_ml_or_raise_409("retrain")
 
     db = request.app.database
     manager.mark_training_started()
@@ -415,6 +426,7 @@ async def trigger_retrain(
 
 async def _run_backtest_task(db):
     backtester = get_walk_forward_backtester()
+    coordinator = get_sync_coordinator()
     try:
         await load_active_hyperparams_from_db(db)
         backtester.message = "Pobieranie sesji historycznych do walidacji Walk-Forward..."
@@ -423,7 +435,7 @@ async def _run_backtest_task(db):
             _SESSION_PROJECTION,
         )
         sessions = await cursor.to_list(length=10000)
-        report = await asyncio.to_thread(backtester.run_backtest, sessions)
+        report = await run_in_ml_executor(backtester.run_backtest, sessions)
         from app.services.prediction.ml_storage import save_json_artifact_to_db
         await save_json_artifact_to_db(db, "backtest_results", report)
     except Exception as e:
@@ -432,6 +444,8 @@ async def _run_backtest_task(db):
         backtester.current_stage = "error"
         backtester.message = f"Błąd backtestu: {e}"
         logger.error(f"Błąd zadania w tle Walk-Forward Backtest: {e}")
+    finally:
+        coordinator.release_ml()
 
 
 @router.get("/backtest/status")
@@ -451,7 +465,10 @@ async def trigger_backtest(
     """Uruchamia kroczącą walidację historyczną Walk-Forward po sezonach (wymaga uprawnień ADMIN)."""
     backtester = get_walk_forward_backtester()
     if backtester.is_running:
-        raise HTTPException(status_code=400, detail="Backtest Walk-Forward jest już w toku.")
+        raise HTTPException(status_code=409, detail="Backtest Walk-Forward jest już w toku.")
+
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_ml_or_raise_409("backtest")
 
     db = request.app.database
     backtester.mark_started()
@@ -487,6 +504,7 @@ async def reset_prediction_hyperparams(
 
 async def _run_autotune_task(db):
     tuner = get_auto_tuner_manager()
+    coordinator = get_sync_coordinator()
     try:
         tuner.message = "Pobieranie sesji z MongoDB do 2-etapowego Auto-Tuningu..."
         cursor = db["sessions"].find(
@@ -501,6 +519,8 @@ async def _run_autotune_task(db):
         tuner.stage = "error"
         tuner.message = f"Błąd Auto-Tunera: {e}"
         logger.error(f"Błąd zadania w tle Auto-Tunera: {e}")
+    finally:
+        coordinator.release_ml()
 
 
 @router.get("/autotune/status")
@@ -520,9 +540,15 @@ async def trigger_autotune(
     """Uruchamia automatyczne 2-etapowe strojenie parametrów z walidacją holdout i zapisem w MongoDB."""
     tuner = get_auto_tuner_manager()
     if tuner.is_running:
-        raise HTTPException(status_code=400, detail="Auto-Tuning sieci neuronowej jest już w toku.")
-    if get_prediction_manager().is_training or get_walk_forward_backtester().is_running:
-        raise HTTPException(status_code=400, detail="Poczekaj na zakończenie aktywnego treningu lub backtestu.")
+        raise HTTPException(status_code=409, detail="Auto-Tuning sieci neuronowej jest już w toku.")
+
+    coordinator = get_sync_coordinator()
+    if coordinator.is_locked:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Trwa zadanie synchronizacji ({coordinator.active_job_name or 'scraping'}). Poczekaj przed uruchomieniem Auto-Tunera.",
+        )
+    await coordinator.acquire_ml_or_raise_409("autotune")
 
     db = request.app.database
     tuner.mark_started()

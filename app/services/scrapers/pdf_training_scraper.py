@@ -1,6 +1,7 @@
 # app/services/scrapers/pdf_training_scraper.py
+import gc
 import httpx
-import fitz  # PyMuPDF
+import pymupdf
 import io
 import traceback
 import re
@@ -11,12 +12,14 @@ import asyncio
 import json
 import hashlib
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
+from cachetools import TTLCache
 from pymongo import ReplaceOne, UpdateOne
 from app.config import DEFAULT_HEADERS
+from app.services.scrapers.sync_coordinator import run_in_scraper_executor
 
-if hasattr(fitz, "no_recommend_layout") and callable(fitz.no_recommend_layout):
-    fitz.no_recommend_layout()
+if hasattr(pymupdf, "no_recommend_layout") and callable(pymupdf.no_recommend_layout):
+    pymupdf.no_recommend_layout()
 
 
 # ==========================================
@@ -88,15 +91,23 @@ def parse_hill_data_from_pdf_text(text: str) -> dict:
 def parse_pdf_content_standard(content: bytes) -> str:
     """Silnik standardowy PyMuPDF get_text('text')."""
     pdf_stream = io.BytesIO(content)
-    with fitz.open(stream=pdf_stream, filetype="pdf") as pdf_doc:
+    pdf_doc = pymupdf.open(stream=pdf_stream, filetype="pdf")
+    try:
         return "\n".join([page.get_text("text") for page in pdf_doc])
+    finally:
+        try:
+            pdf_doc.close()
+        except Exception:
+            pass
+        del pdf_stream
 
 
 def parse_pdf_content_optical(content: bytes) -> str:
     """Silnik optyczny sortujący słowa po współrzędnych pionowych."""
     pdf_stream = io.BytesIO(content)
     full_text = ""
-    with fitz.open(stream=pdf_stream, filetype="pdf") as pdf_doc:
+    pdf_doc = pymupdf.open(stream=pdf_stream, filetype="pdf")
+    try:
         for page in pdf_doc:
             words = page.get_text("words")
             words_sorted = sorted(words, key=lambda w: (round(w[1] / 5) * 5, w[0]))
@@ -114,6 +125,12 @@ def parse_pdf_content_optical(content: bytes) -> str:
                     line_words.append(w[4])
             if line_words:
                 full_text += " ".join(line_words) + "\n"
+    finally:
+        try:
+            pdf_doc.close()
+        except Exception:
+            pass
+        del pdf_stream
     return full_text
 
 
@@ -243,13 +260,20 @@ def match_athlete_identity(name: str, country: str, session_athletes: list, glob
         for key in lookup_keys:
             if key in global_athletes_map:
                 a_info = global_athletes_map[key]
-                fc_val = str(a_info.get("fis_code") or "").strip()
+                if isinstance(a_info, tuple):
+                    fc_raw, a_name, a_country, a_gender = a_info
+                else:
+                    fc_raw = a_info.get("fis_code")
+                    a_name = a_info.get("name", name)
+                    a_country = a_info.get("country", country_up)
+                    a_gender = a_info.get("gender", "M")
+                fc_val = str(fc_raw or "").strip()
                 if fc_val:
                     return {
                         "fis_code": fc_val,
-                        "name": a_info.get("name", name),
-                        "country": a_info.get("country", country_up),
-                        "gender": a_info.get("gender", "M")
+                        "name": a_name or name,
+                        "country": a_country or country_up,
+                        "gender": a_gender or "M"
                     }
 
     return {
@@ -333,42 +357,55 @@ def assign_training_ranks_and_points(athletes_list: list) -> list:
     return sorted_classified + unclassified
 
 
-async def build_global_anchors_and_athletes(db) -> tuple[list, dict]:
-    """Pobiera skoczków z bazy opierając się na kolekcji athletes."""
-    athletes_cursor = db["athletes"].find({}, {"full_name": 1, "fis_code": 1, "country_code": 1, "gender": 1})
-    global_known_names = set()
-    athletes_map = {}
+_ATHLETE_ANCHORS_CACHE: TTLCache = TTLCache(maxsize=1, ttl=21600)
+
+
+def invalidate_athlete_anchors_cache() -> None:
+    """Czyści cache kotwic skoczków (wywoływane po zatwierdzeniu/odświeżeniu zawodników)."""
+    _ATHLETE_ANCHORS_CACHE.clear()
+
+
+async def build_global_anchors_and_athletes(db) -> Tuple[set, dict]:
+    """Pobiera skoczków z bazy opierając się na kolekcji athletes (z lekkim cache TTL 6h)."""
+    cached = _ATHLETE_ANCHORS_CACHE.get("anchors")
+    if cached is not None:
+        return cached
+
+    athletes_cursor = db["athletes"].find(
+        {},
+        {"_id": 0, "full_name": 1, "fis_code": 1, "country_code": 1, "gender": 1},
+    ).batch_size(500)
+    anchor_set = set()
+    athletes_map: Dict[Any, tuple] = {}
     async for a in athletes_cursor:
         name = a.get("full_name")
-        if name:
-            clean_name = re.sub(r'\s+', ' ', name.strip().upper())
-            global_known_names.add(clean_name)
-            norm = normalize_athlete_name(name)
-            tokens = frozenset(norm.split())
-            country = (a.get("country_code", "") or "").strip().upper()
-            info = {
-                "fis_code": a.get("fis_code"),
-                "name": name.strip(),
-                "country": country,
-                "gender": a.get("gender", "M")
-            }
-            if country:
-                athletes_map[(norm, country)] = info
-                if len(tokens) >= 2:
-                    athletes_map[(tokens, country)] = info
-            if norm not in athletes_map:
-                athletes_map[norm] = info
-            if len(tokens) >= 2 and tokens not in athletes_map:
-                athletes_map[tokens] = info
+        if not name:
+            continue
+        clean_name = re.sub(r'\s+', ' ', name.strip().upper())
+        anchor_set.add(clean_name)
+        norm = normalize_athlete_name(name)
+        tokens = frozenset(norm.split())
+        country = (a.get("country_code", "") or "").strip().upper()
+        info = (a.get("fis_code"), name.strip(), country, a.get("gender", "M"))
+        if country:
+            athletes_map[(norm, country)] = info
+            if len(tokens) >= 2:
+                athletes_map[(tokens, country)] = info
+        if norm not in athletes_map:
+            athletes_map[norm] = info
+        if len(tokens) >= 2 and tokens not in athletes_map:
+            athletes_map[tokens] = info
 
-    sorted_anchors = sorted(list(global_known_names), key=len, reverse=True)
-    return sorted_anchors, athletes_map
+    result = (anchor_set, athletes_map)
+    if anchor_set:
+        _ATHLETE_ANCHORS_CACHE["anchors"] = result
+    return result
 
 
 # ==========================================
 # TRZYPOZIOMOWY SILNIK PARSERA PDF
 # ==========================================
-def extract_athletes_via_table_engine(doc: fitz.Document, round_names: list) -> list:
+def extract_athletes_via_table_engine(doc: pymupdf.Document, round_names: list) -> list:
     """
     SILNIK 1: Ekstrakcja tabelaryczna za pomocą PyMuPDF find_tables().
     Najbardziej precyzyjny silnik dla oficjalnych plików FIS (Swiss Timing).
@@ -494,7 +531,7 @@ def extract_athletes_via_table_engine(doc: fitz.Document, round_names: list) -> 
     return athletes_parsed
 
 
-def extract_athletes_via_2column_engine(doc: fitz.Document, round_names: list) -> list:
+def extract_athletes_via_2column_engine(doc: pymupdf.Document, round_names: list) -> list:
     """
     SILNIK 2: Ekstrakcja z dokumentów dwukolumnowych (np. Trial Round format _73C1).
     Dzieli stronę na kolumnę lewą (x < 300) i prawą (x >= 300) i rekonstruuje wiersze.
@@ -551,7 +588,7 @@ def extract_athletes_via_2column_engine(doc: fitz.Document, round_names: list) -
     return athletes_parsed
 
 
-def extract_athletes_via_fallback_anchors(full_text: str, num_rounds: int, round_names: list, sorted_anchors: list, anchor_set: Optional[set] = None) -> list:
+def extract_athletes_via_fallback_anchors(full_text: str, num_rounds: int, round_names: list, sorted_anchors: Optional[list] = None, anchor_set: Optional[set] = None) -> list:
     """
     SILNIK 3 (Ratunkowy): Klasyczny parser z kotwicami, z restrykcyjnym odcięciem
     sekcji Jury/Weather i szybkim wyszukiwaniem prefiksów w O(1) zamiast O(5000) na linię.
@@ -562,7 +599,7 @@ def extract_athletes_via_fallback_anchors(full_text: str, num_rounds: int, round
 
     lines = [line.strip() for line in cleaned_text.split('\n') if line.strip()]
     if anchor_set is None:
-        anchor_set = set(sorted_anchors)
+        anchor_set = set(sorted_anchors or [])
 
     start_indices = []
     for i, line in enumerate(lines):
@@ -649,16 +686,19 @@ def _parse_pdf_bytes_sync(
     is_trial: bool,
     file_idx: str,
     fallback_date: str,
-    sorted_anchors: List[str],
+    sorted_anchors: Optional[List[str]] = None,
     anchor_set: Optional[set] = None,
+    include_full_text: bool = False,
 ) -> Dict[str, Any]:
     """
     Synchroniczne (CPU-bound) parsowanie bajtów PDF przez PyMuPDF.
-    Wykonywane przez asyncio.to_thread(), aby nie blokować pętli zdarzeń FastAPI.
+    Wykonywane w puli SCRAPER_EXECUTOR, aby nie blokować pętli zdarzeń FastAPI.
     """
     engine_logs: List[str] = []
     pdf_stream = io.BytesIO(pdf_bytes)
-    with fitz.open(stream=pdf_stream, filetype="pdf") as pdf_doc:
+    pdf_doc = pymupdf.open(stream=pdf_stream, filetype="pdf")
+    full_text = ""
+    try:
         full_text = "\n".join([page.get_text("text") for page in pdf_doc])
         hill_data = parse_hill_data_from_pdf_text(full_text)
 
@@ -717,9 +757,19 @@ def _parse_pdf_bytes_sync(
                 athletes_results = fallback_results
                 used_engine = "ANCHOR_FALLBACK"
                 engine_logs.append(f"✅ Sukces Silnika 3! Znaleziono {len(athletes_results)} zawodników.")
+    finally:
+        try:
+            pdf_doc.close()
+        except Exception:
+            pass
+        del pdf_stream
+
+    ret_text = full_text if include_full_text else ""
+    if not include_full_text:
+        del full_text
 
     return {
-        "full_text": full_text,
+        "full_text": ret_text,
         "hill_data": hill_data,
         "start_time": start_time,
         "date_str": date_str,
@@ -859,17 +909,18 @@ class PDFTrainingJobManager:
         season_to: int = None,
         categories: list = None,
         force_reprocess: bool = False,
+        max_sessions: int = 2000,
+        date_from: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not self.is_running:
             self.mark_started()
 
         try:
-            print("▶ Inicjalizacja: Pobieranie pełnej bazy skoczków do zakotwiczenia parsera...")
-            sorted_anchors, global_athletes_map = await build_global_anchors_and_athletes(db)
-            anchor_set = set(sorted_anchors)
-            print(f"▶ Sukces: Załadowano {len(sorted_anchors)} wzorców skoczków z głównej bazy.")
+            print("▶ Inicjalizacja: Pobieranie lekkiego indeksu skoczków do zakotwiczenia parsera...")
+            anchor_set, global_athletes_map = await build_global_anchors_and_athletes(db)
+            print(f"▶ Sukces: Załadowano {len(anchor_set)} wzorców skoczków z głównej bazy.")
 
-            if len(sorted_anchors) == 0:
+            if len(anchor_set) == 0:
                 msg = "BŁĄD: Załadowano 0 skoczków. Sprawdź czy kolekcja 'athletes' zawiera pole 'full_name'."
                 self.last_message = msg
                 self.last_result = {"message": msg}
@@ -882,6 +933,9 @@ class PDFTrainingJobManager:
             if not force_reprocess:
                 query["trainings_processed"] = {"$ne": True}
 
+            if date_from:
+                query["date"] = {"$gte": date_from}
+
             if season_from is not None and season_to is not None:
                 lo, hi = min(season_from, season_to), max(season_from, season_to)
                 query["season"] = {"$in": [str(y) for y in range(lo, hi + 1)]}
@@ -891,7 +945,25 @@ class PDFTrainingJobManager:
             if categories and len(categories) > 0:
                 query["category_code"] = {"$in": [str(c).upper().strip() for c in categories]}
 
-            sessions_cursor = db["sessions"].find(query).limit(2000)
+            sessions_projection = {
+                "_id": 1,
+                "raceId": 1,
+                "codex": 1,
+                "event_place": 1,
+                "event_country": 1,
+                "season": 1,
+                "category_code": 1,
+                "date": 1,
+                "hillSize": 1,
+                "hill_size_unit": 1,
+                "hillType": 1,
+                "documents": 1,
+                "results_data.results.name": 1,
+                "results_data.results.country": 1,
+                "results_data.results.fis_code": 1,
+                "results_data.results.gender": 1,
+            }
+            sessions_cursor = db["sessions"].find(query, sessions_projection).limit(max_sessions)
             sessions = await sessions_cursor.to_list(None)
             if not sessions:
                 msg = "Brak nowych sesji treningowych do przetworzenia dla wybranych filtrów."
@@ -976,9 +1048,9 @@ class PDFTrainingJobManager:
                 }
                 return self.last_result
 
-            print(f"⏳ Rozpoczynam kulturalne pobieranie i analizę {self.total_files} plików PDF z {len(sessions)} sesji (Semaphore=2, wątek roboczy PyMuPDF)...")
+            print(f"⏳ Rozpoczynam kulturalne pobieranie i analizę {self.total_files} plików PDF z {len(sessions)} sesji (Semaphore=1, pula SCRAPER_EXECUTOR)...")
 
-            semaphore = asyncio.Semaphore(2)
+            semaphore = asyncio.Semaphore(1)
             parent_completed_counts: Dict[Any, int] = {}
             parent_failed_errors: Dict[Any, str] = {}
             total_marked_parents = len(parent_ops_initial)
@@ -1011,28 +1083,35 @@ class PDFTrainingJobManager:
 
                     self.current_item = f"{place_label} • {doc_type} (Codex {codex})"
 
+                    response = None
+                    parsed = None
                     try:
                         response = await self._download_pdf_polite(client, pdf_url)
 
                         if b"%PDF" not in response.content[:10]:
                             return {"success": False, "ignored": True, "reason": "EMPTY", "parent_id": parent_id, "label": place_label}
 
-                        # Parsowanie PyMuPDF w osobnym wątku, aby nie zamrażać pętli FastAPI
-                        parsed = await asyncio.to_thread(
+                        # Parsowanie PyMuPDF w dedykowanej puli SCRAPER_EXECUTOR
+                        parsed = await run_in_scraper_executor(
                             _parse_pdf_bytes_sync,
                             response.content,
                             is_trial,
                             file_idx,
                             session.get("date", "9999-99-99"),
-                            sorted_anchors,
+                            None,
                             anchor_set,
+                            False,
                         )
+                        del response
+                        response = None
 
                         athletes_results = parsed["athletes_results"]
                         used_engine = parsed["used_engine"]
                         hill_data = parsed["hill_data"]
                         start_time = parsed["start_time"]
                         date_str = parsed["date_str"]
+                        del parsed
+                        parsed = None
 
                         if athletes_results:
                             parent_athletes = (
@@ -1107,14 +1186,11 @@ class PDFTrainingJobManager:
 
                             doc_to_hash = {k: v for k, v in new_session_doc.items() if k != "_id"}
                             new_checksum = hashlib.md5(json.dumps(doc_to_hash, sort_keys=True).encode('utf-8')).hexdigest()
-                            existing_session = await db["sessions"].find_one({"_id": new_session_id})
+                            existing_session = await db["sessions"].find_one({"_id": new_session_id}, {"original_checksum": 1})
 
                             if existing_session:
                                 old_checksum = existing_session.get("original_checksum")
-                                if not old_checksum:
-                                    old_doc_to_hash = {k: v for k, v in existing_session.items() if k not in ["_id", "original_checksum"]}
-                                    old_checksum = hashlib.md5(json.dumps(old_doc_to_hash, sort_keys=True).encode('utf-8')).hexdigest()
-                                if old_checksum == new_checksum:
+                                if old_checksum and old_checksum == new_checksum:
                                     return {"success": False, "ignored": True, "reason": "UNCHANGED", "parent_id": parent_id}
 
                             new_session_doc["original_checksum"] = new_checksum
@@ -1143,11 +1219,15 @@ class PDFTrainingJobManager:
                             "pdf_url": pdf_url,
                             "parent_id": parent_id,
                         }
+                    finally:
+                        del response
+                        del parsed
+                        gc.collect()
 
-            # Kulturalna pula połączeń (max 4 połączenia zamiast 15, timeout 45s read / 15s connect)
+            # Kulturalna pula połączeń (max 2 połączenia, timeout 45s read / 15s connect)
             timeout_cfg = httpx.Timeout(45.0, connect=15.0)
-            limits_cfg = httpx.Limits(max_connections=4, max_keepalive_connections=2)
-            chunk_size = 12
+            limits_cfg = httpx.Limits(max_connections=2, max_keepalive_connections=1)
+            chunk_size = 4
 
             async with httpx.AsyncClient(
                 timeout=timeout_cfg,
@@ -1231,6 +1311,8 @@ class PDFTrainingJobManager:
                     if chunk_parent_ops:
                         await db["sessions"].bulk_write(chunk_parent_ops)
 
+                    gc.collect()
+
             if self.stop_requested:
                 msg = f"Zatrzymano bezpiecznie przez administratora ({self.files_done}/{self.total_files} plików)."
             else:
@@ -1276,6 +1358,7 @@ class PDFTrainingJobManager:
                 self.finished_elapsed_seconds = max(0, int(time.time() - self.started_at))
             self.is_running = False
             self.current_item = None
+            gc.collect()
 
 
 _pdf_training_job_manager = PDFTrainingJobManager()
@@ -1314,9 +1397,8 @@ async def process_all_trainings_pdf(
 async def process_single_pdf_debug(db, pdf_url: str, codex: str, race_id: str):
     debug_log = []
     debug_log.append("1. Budowanie bazy kotwic i indeksu skoczków...")
-    sorted_anchors, global_athletes_map = await build_global_anchors_and_athletes(db)
-    anchor_set = set(sorted_anchors)
-    debug_log.append(f"Załadowano {len(sorted_anchors)} nazwisk z kolekcji athletes.")
+    anchor_set, global_athletes_map = await build_global_anchors_and_athletes(db)
+    debug_log.append(f"Załadowano {len(anchor_set)} nazwisk z kolekcji athletes.")
 
     if pdf_url and "/competition-attachment/" in pdf_url and not pdf_url.lower().endswith(".pdf"):
         pdf_url = f"{pdf_url}.pdf"
@@ -1330,14 +1412,15 @@ async def process_single_pdf_debug(db, pdf_url: str, codex: str, race_id: str):
             if b"%PDF" not in response.content[:10]:
                 return {"error": "Pobrany plik nie jest dokumentem PDF.", "debug_log": debug_log}
 
-            parsed = await asyncio.to_thread(
+            parsed = await run_in_scraper_executor(
                 _parse_pdf_bytes_sync,
                 response.content,
                 False,
                 "",
                 "9999-99-99",
-                sorted_anchors,
+                None,
                 anchor_set,
+                True,
             )
             full_text = parsed["full_text"]
             raw_preview = full_text[:1000]

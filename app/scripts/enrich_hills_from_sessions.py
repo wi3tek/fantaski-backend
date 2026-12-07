@@ -21,8 +21,9 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
+import gc
 import httpx
-import fitz
+import pymupdf
 from motor.motor_asyncio import AsyncIOMotorClient
 from app.config import settings, DEFAULT_HEADERS
 from app.services.scrapers.pdf_training_scraper import parse_hill_data_from_pdf_text
@@ -99,8 +100,15 @@ async def enrich_hills(apply: bool = False):
                             r = await http_client.get(url)
 
                         if b"%PDF" in r.content[:10]:
-                            doc = fitz.open(stream=r.content, filetype="pdf")
-                            txt = doc[0].get_text("text")
+                            doc = pymupdf.open(stream=r.content, filetype="pdf")
+                            try:
+                                txt = doc[0].get_text("text") if len(doc) > 0 else ""
+                            finally:
+                                try:
+                                    doc.close()
+                                except Exception:
+                                    pass
+                                gc.collect()
                             extracted = parse_hill_data_from_pdf_text(txt)
                             if extracted.get("k_point") or extracted.get("size"):
                                 hill_data = extracted

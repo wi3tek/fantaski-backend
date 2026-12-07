@@ -15,6 +15,7 @@ from app.services.prediction.retrain_state import mark_model_needs_retrain
 from app.services.scrapers.event_scraper import is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race, run_scraper_pipeline
 from app.services.weather.weather_service import get_weather_service
+from app.services.scrapers.sync_coordinator import run_in_scraper_executor
 
 logger = logging.getLogger(__name__)
 
@@ -220,8 +221,11 @@ async def save_scraped_events_to_db(
             # Automatyczne dołączenie pogody tylko jeśli sesja nie zwróciła błędu HTTP
             if not scrape_error and not session.get("weather") and session.get("date") and place != "UNKNOWN":
                 try:
+                    from app.services.scrapers.sync_coordinator import run_in_scraper_executor
                     ws = get_weather_service()
-                    w_data = ws.get_weather(place, session.get("date"), session.get("time", "16:00"))
+                    w_data = await run_in_scraper_executor(
+                        ws.get_weather, place, session.get("date"), session.get("time", "16:00")
+                    )
                     if w_data:
                         session["weather"] = w_data
                 except Exception:
@@ -583,7 +587,7 @@ class ResultsScraperJobManager:
                     self.current_item = f"Pobieranie kalendarza {season} ({category})..."
 
                 try:
-                    scraped_events = await asyncio.to_thread(
+                    scraped_events = await run_in_scraper_executor(
                         run_scraper_pipeline,
                         seasoncode=season,
                         categorycode=category,
@@ -722,7 +726,7 @@ class ResultsScraperJobManager:
                 }
 
                 # Odpytujemy pojedynczy wyścig w wątku (z globalnym rate limiterem w http_client)
-                completed = await asyncio.to_thread(process_single_race, race_payload, lambda: self.stop_requested)
+                completed = await run_in_scraper_executor(process_single_race, race_payload, lambda: self.stop_requested)
                 scrape_error = completed.get("_scrape_error")
                 now_utc = datetime.datetime.utcnow()
 
@@ -783,7 +787,7 @@ class ResultsScraperJobManager:
 
                 if not doc.get("weather") and doc.get("date") and s_place != "UNKNOWN":
                     try:
-                        w_data = await asyncio.to_thread(
+                        w_data = await run_in_scraper_executor(
                             ws.get_weather, s_place, doc.get("date"), doc.get("time", "16:00")
                         )
                         if w_data:

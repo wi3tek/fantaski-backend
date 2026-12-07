@@ -1,6 +1,7 @@
+import gc
 import time
 
-import fitz
+import pymupdf
 import requests
 import io
 from app import config
@@ -52,8 +53,15 @@ def pdf_z_url_do_tekstu(url: str) -> Optional[str]:
     try:
         response = requests.get(url, headers=naglowki, timeout=15)
         response.raise_for_status()
-        with fitz.open(stream=io.BytesIO(response.content), filetype="pdf") as doc:
+        doc = pymupdf.open(stream=io.BytesIO(response.content), filetype="pdf")
+        try:
             return "".join(strona.get_text("text") for strona in doc)
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+            gc.collect()
     except Exception as e:
         print(f"❌ Błąd pobierania PDF: {e}")
         return None

@@ -188,12 +188,14 @@ async def lifespan(app: FastAPI):
     print("Wszystkie słowniki aplikacyjne zostały pomyślnie załadowane do RAM.")
 
     auto_refresh_task = None
-    if settings.ENVIRONMENT.lower() not in {"test", "testing"}:
+    if settings.ENVIRONMENT.lower() not in {"test", "testing"} and settings.ENABLE_IN_PROCESS_SCHEDULER:
         import asyncio
         from app.services.scrapers.session_auto_refresher import session_auto_refresh_loop
 
         auto_refresh_task = asyncio.create_task(session_auto_refresh_loop(app))
-        print("Uruchomiono automatyczny scheduler odświeżania sesji i treningów (co 5 min).")
+        print("Uruchomiono dynamiczny scheduler odświeżania sesji i treningów (ENABLE_IN_PROCESS_SCHEDULER=True).")
+    else:
+        print("Scheduler in-process wyłączony (ENABLE_IN_PROCESS_SCHEDULER=False lub środowisko testowe).")
 
     yield  # Tu aplikacja działa i obsługuje żądania
 

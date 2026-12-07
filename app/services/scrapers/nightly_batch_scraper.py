@@ -8,6 +8,7 @@ from pymongo import UpdateOne
 
 from app.services.scrapers.generate_results import run_scraper_pipeline
 from app.services.weather.weather_service import get_weather_service
+from app.services.scrapers.sync_coordinator import run_in_scraper_executor
 from app.services.draft_service import notify_season_started_for_session
 from app.services.hill_service import resolve_event_hill_data, bulk_record_hill_versions
 import hashlib
@@ -157,7 +158,7 @@ class NightlyBatchScraper:
 
                 try:
                     # Wywołanie potoku scrapowania w osobnym wątku
-                    scraped_events = await asyncio.to_thread(
+                    scraped_events = await run_in_scraper_executor(
                         run_scraper_pipeline,
                         seasoncode=season,
                         categorycode=category,
@@ -267,7 +268,7 @@ class NightlyBatchScraper:
                         # WZBOGACENIE O WARUNKI POGODOWE JEŚLI BRAK
                         if not scrape_error and not session.get("weather") and session.get("date") and place != "UNKNOWN":
                             try:
-                                w_data = await asyncio.to_thread(
+                                w_data = await run_in_scraper_executor(
                                     weather_service.get_weather,
                                     place=place,
                                     date_str=session.get("date"),

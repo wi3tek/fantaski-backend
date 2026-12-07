@@ -21,7 +21,18 @@ async def generate_standings_from_db(db, season: str, category: str, dictionarie
         "session_type": {"$regex": "COMPETITION$", "$options": "i"}
     }
 
-    cursor = db["sessions"].find(query)
+    projection = {
+        "_id": 0,
+        "race_id": 1,
+        "raceId": 1,
+        "results_data.results.status": 1,
+        "results_data.results.fis_code": 1,
+        "results_data.results.name": 1,
+        "results_data.results.country": 1,
+        "results_data.results.competition_points": 1,
+        "results_data.results.world_cup_points": 1,
+    }
+    cursor = db["sessions"].find(query, projection)
     sessions = await cursor.to_list(length=None)
 
     if not sessions:

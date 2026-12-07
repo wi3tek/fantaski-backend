@@ -14,6 +14,7 @@ from app.services.prediction.neural_network import (
     get_prediction_manager,
 )
 from app.services.prediction.backtester import get_walk_forward_backtester
+from app.services.scrapers.sync_coordinator import run_in_ml_executor
 from app.services.prediction.prediction_config import (
     SESSION_STAGE_ORDER,
     resolve_session_category,
@@ -295,7 +296,7 @@ class AutoTunerJobManager:
             tune_seasons, holdout_seasons, season_elite_counts, all_seasons = _split_tune_and_holdout_seasons(sorted_sessions)
 
             fe = SkiFeatureExtractor()
-            await asyncio.to_thread(fe.fit_from_sessions, sorted_sessions)
+            await run_in_ml_executor(fe.fit_from_sessions, sorted_sessions)
 
             bt = get_walk_forward_backtester()
             stage1_cands = _build_stage1_candidates(baseline_hp)
@@ -307,11 +308,11 @@ class AutoTunerJobManager:
             # --- BASELINE ---
             self.stage = "baseline"
             self.message = f"Ocena obecnej konfiguracji bazowej na sezonach {tune_seasons[0]}–{tune_seasons[-1]}..."
-            base_bundle = await asyncio.to_thread(
+            base_bundle = await run_in_ml_executor(
                 self._precompute_feature_bundle,
                 sorted_sessions, fe, baseline_hp, all_seasons, season_elite_counts,
             )
-            base_tune_rep = await asyncio.to_thread(
+            base_tune_rep = await run_in_ml_executor(
                 bt.run_backtest,
                 sorted_sessions,
                 test_seasons=tune_seasons,
@@ -320,7 +321,7 @@ class AutoTunerJobManager:
                 save_results=False,
                 precomputed_data=base_bundle,
             )
-            base_holdout_rep = await asyncio.to_thread(
+            base_holdout_rep = await run_in_ml_executor(
                 bt.run_backtest,
                 sorted_sessions,
                 test_seasons=holdout_seasons,
@@ -353,11 +354,11 @@ class AutoTunerJobManager:
                 if self.stop_requested:
                     break
                 self.message = f"Etap 1/2 (Cechy i pamięć czasu {idx}/{len(stage1_cands)}): {label}..."
-                cand_bundle = await asyncio.to_thread(
+                cand_bundle = await run_in_ml_executor(
                     self._precompute_feature_bundle,
                     sorted_sessions, fe, cand_hp, all_seasons, season_elite_counts,
                 )
-                rep = await asyncio.to_thread(
+                rep = await run_in_ml_executor(
                     bt.run_backtest,
                     sorted_sessions,
                     test_seasons=tune_seasons,
@@ -386,7 +387,7 @@ class AutoTunerJobManager:
                     if self.stop_requested:
                         break
                     self.message = f"Etap 2/2 (Sieć i punktacja {idx}/{len(stage2_cands)}): {label}..."
-                    rep = await asyncio.to_thread(
+                    rep = await run_in_ml_executor(
                         bt.run_backtest,
                         sorted_sessions,
                         test_seasons=tune_seasons,
@@ -412,7 +413,7 @@ class AutoTunerJobManager:
             self.message = f"Weryfikacja najlepszej konfiguracji ({best_label}) na holdout {holdout_seasons}..."
 
             if best_hp != baseline_hp:
-                best_holdout_rep = await asyncio.to_thread(
+                best_holdout_rep = await run_in_ml_executor(
                     bt.run_backtest,
                     sorted_sessions,
                     test_seasons=holdout_seasons,
@@ -449,7 +450,7 @@ class AutoTunerJobManager:
                 )
 
                 # Zaktualizuj pełny raport Walk-Forward Backtest (2021-2027) dla nowej konfiguracji
-                new_bt_report = await asyncio.to_thread(
+                new_bt_report = await run_in_ml_executor(
                     bt.run_backtest,
                     sorted_sessions,
                     hyperparams=best_hp,
@@ -459,7 +460,7 @@ class AutoTunerJobManager:
 
                 # Automatycznie przetrenowuj model produkcyjny (zgodnie z wyborem użytkownika)
                 pm = get_prediction_manager()
-                retrained_meta = await asyncio.to_thread(pm.train, sorted_sessions, None, best_hp)
+                retrained_meta = await run_in_ml_executor(pm.train, sorted_sessions, None, best_hp)
                 from app.services.prediction.ml_storage import (
                     save_json_artifact_to_db,
                     save_nn_artifacts_to_db,

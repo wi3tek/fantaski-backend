@@ -1,12 +1,64 @@
 import datetime
+import gc
 import io
 import re
 from typing import Any, Dict, List, Tuple
 
-import fitz
+import pymupdf
 
 from app.infrastructure.cache import get_cached_value, set_cached_value
 from app.services.scrapers.http_client import safe_get
+from app.services.scrapers.sync_coordinator import run_in_scraper_executor
+
+
+def _extract_and_match_start_list_sync(pdf_bytes: bytes, active_athletes: List[Dict[str, Any]]) -> List[int]:
+    """Synchroniczna ekstrakcja tekstu z PDF listy startowej i dopasowanie kodów FIS (w SCRAPER_EXECUTOR)."""
+    pdf_doc = pymupdf.open(stream=io.BytesIO(pdf_bytes), filetype="pdf")
+    try:
+        pdf_text = "\n".join(page.get_text("text") for page in pdf_doc)
+    finally:
+        try:
+            pdf_doc.close()
+        except Exception:
+            pass
+        gc.collect()
+
+    if not pdf_text.strip():
+        return []
+
+    positions: List[Tuple[int, int]] = []
+    seen_codes = set()
+    pdf_upper = pdf_text.upper()
+
+    for ath in active_athletes:
+        raw_fc = ath.get("fis_code")
+        if raw_fc is None:
+            continue
+        try:
+            fc_int = int(raw_fc)
+        except (ValueError, TypeError):
+            continue
+        if fc_int in seen_codes:
+            continue
+
+        m = re.search(rf"(?<!\d){fc_int}(?!\d)", pdf_text)
+        if m:
+            seen_codes.add(fc_int)
+            positions.append((m.start(), fc_int))
+            continue
+
+        full_name = str(ath.get("full_name") or "").strip().upper()
+        if len(full_name) >= 5:
+            idx = pdf_upper.find(full_name)
+            if idx != -1:
+                seen_codes.add(fc_int)
+                positions.append((idx, fc_int))
+
+    if len(positions) < 10:
+        return []
+
+    positions.sort(key=lambda pair: pair[0])
+    return [fc for _, fc in positions]
 
 
 async def detect_start_list_fis_codes_for_event(
@@ -79,67 +131,30 @@ async def detect_start_list_fis_codes_for_event(
     if not resp:
         return [], ""
 
+    active_athletes = await db["athletes"].find(
+        {"status": "Active"},
+        {"_id": 0, "fis_code": 1, "full_name": 1},
+    ).to_list(length=2000)
+
     try:
-        with fitz.open(stream=io.BytesIO(resp), filetype="pdf") as pdf_doc:
-            pdf_text = "\n".join(page.get_text("text") for page in pdf_doc)
+        ordered_codes = await run_in_scraper_executor(_extract_and_match_start_list_sync, resp, active_athletes)
     except Exception:
         return [], ""
 
-    if not pdf_text.strip():
+    if not ordered_codes:
         return [], ""
 
-    active_athletes = await db["athletes"].find(
-        {"status": "Active"},
-        {"fis_code": 1, "full_name": 1},
-    ).to_list(length=2000)
-
-    # Dopasowanie po fis_code w tekście PDF (zachowujemy kolejność z listy startowej)
-    positions: List[Tuple[int, int]] = []
-    seen_codes = set()
-    pdf_upper = pdf_text.upper()
-
-    for ath in active_athletes:
-        raw_fc = ath.get("fis_code")
-        if raw_fc is None:
-            continue
-        try:
-            fc_int = int(raw_fc)
-        except (ValueError, TypeError):
-            continue
-        if fc_int in seen_codes:
-            continue
-
-        m = re.search(rf"(?<!\d){fc_int}(?!\d)", pdf_text)
-        if m:
-            seen_codes.add(fc_int)
-            positions.append((m.start(), fc_int))
-            continue
-
-        full_name = str(ath.get("full_name") or "").strip().upper()
-        if len(full_name) >= 5:
-            idx = pdf_upper.find(full_name)
-            if idx != -1:
-                seen_codes.add(fc_int)
-                positions.append((idx, fc_int))
-
-    if len(positions) < 10:
-        return [], ""
-
-    positions.sort(key=lambda pair: pair[0])
-    ordered_codes = [fc for _, fc in positions]
     result = (ordered_codes, source_label)
     set_cached_value("medium", cache_key, result)
     return result
 
 
 async def _fetch_pdf_async(url: str) -> bytes:
-    import asyncio
-
     def _get() -> bytes:
         r = safe_get(url, timeout=15.0)
         return r.content if r and r.status_code == 200 else b""
 
     try:
-        return await asyncio.to_thread(_get)
+        return await run_in_scraper_executor(_get)
     except Exception:
         return b""

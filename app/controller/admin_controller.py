@@ -32,6 +32,8 @@ from app.services.scrapers.pdf_training_scraper import (
 )
 from app.services.weather.weather_enricher import get_weather_enricher
 from app.services.scrapers.nightly_batch_scraper import get_nightly_batch_scraper
+from app.services.scrapers.session_sync_service import run_unified_session_sync
+from app.services.scrapers.sync_coordinator import get_sync_coordinator, run_in_scraper_executor
 
 router = APIRouter(
     prefix="/admin",
@@ -47,11 +49,13 @@ class RefreshRequest(BaseModel):
     categories: List[str]
     mode: str = "IND"
     only_missing: bool = True
+    include_trainings: bool = False
 
 
 class RetryMissingRequest(BaseModel):
     season: Optional[str] = None
     only_429: bool = False
+    include_trainings: bool = False
 
 
 # --- ENDPOINTY ---
@@ -401,7 +405,8 @@ async def refresh_athletes(request: Request, payload: RefreshAthletesRequest):
         all_scraped_athletes_dict = {}
 
         for year in range(1970, 2015):
-            scraped_chunk = fetch_all_athletes_by_chunks(str(year), limit=1000)
+            from app.services.scrapers.sync_coordinator import run_in_scraper_executor
+            scraped_chunk = await run_in_scraper_executor(fetch_all_athletes_by_chunks, str(year), limit=1000)
             if not scraped_chunk:
                 continue
 
@@ -464,14 +469,46 @@ async def refresh_athletes(request: Request, payload: RefreshAthletesRequest):
         return {"message": "Analiza skoczków zakończona", "stats": stats, "esmPricesData": prices_result}
 
 
-async def _run_refresh_results_background(db, seasons: List[str], categories: List[str], mode: str, only_missing: bool):
-    manager = get_results_job_manager()
-    await manager.run_results_scrape(db, seasons, categories, mode=mode, only_missing=only_missing)
+async def _run_refresh_results_background(
+    db,
+    seasons: List[str],
+    categories: List[str],
+    mode: str,
+    only_missing: bool,
+    include_trainings: bool = False,
+):
+    coordinator = get_sync_coordinator()
+    try:
+        await run_unified_session_sync(
+            db,
+            job_mode="scrape",
+            seasons=seasons,
+            categories=categories,
+            mode=mode,
+            only_missing=only_missing,
+            include_trainings=include_trainings,
+        )
+    finally:
+        coordinator.release()
 
 
-async def _run_retry_missing_background(db, season: Optional[str], only_429: bool):
-    manager = get_results_job_manager()
-    await manager.run_retry_missing(db, season=season, only_429=only_429)
+async def _run_retry_missing_background(
+    db,
+    season: Optional[str],
+    only_429: bool,
+    include_trainings: bool = False,
+):
+    coordinator = get_sync_coordinator()
+    try:
+        await run_unified_session_sync(
+            db,
+            job_mode="retry_missing",
+            season=season,
+            only_429=only_429,
+            include_trainings=include_trainings,
+        )
+    finally:
+        coordinator.release()
 
 
 @router.get("/refresh-results/status")
@@ -491,7 +528,10 @@ async def start_refresh_results(
     """Uruchamia pobieranie wyników FIS w tle z bieżącym raportowaniem postępu."""
     manager = get_results_job_manager()
     if manager.is_running:
-        raise HTTPException(status_code=400, detail="Zadanie scrapowania wyników jest już w toku.")
+        raise HTTPException(status_code=409, detail="Zadanie scrapowania wyników jest już w toku.")
+
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_or_raise_409("results_scrape")
 
     db = request.app.database
     total_combos = len(payload.seasons) * len(payload.categories)
@@ -503,6 +543,7 @@ async def start_refresh_results(
         categories=payload.categories,
         mode=payload.mode,
         only_missing=payload.only_missing,
+        include_trainings=payload.include_trainings,
     )
     return {"message": "Scrapowanie wyników zostało uruchomione w tle.", "total_combinations": total_combos}
 
@@ -520,7 +561,10 @@ async def start_retry_missing(
     """
     manager = get_results_job_manager()
     if manager.is_running:
-        raise HTTPException(status_code=400, detail="Zadanie scrapowania wyników jest już w toku.")
+        raise HTTPException(status_code=409, detail="Zadanie scrapowania wyników jest już w toku.")
+
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_or_raise_409("retry_missing")
 
     db = request.app.database
     manager.mark_started("retry_missing", total_combinations=1)
@@ -529,6 +573,7 @@ async def start_retry_missing(
         db=db,
         season=payload.season,
         only_429=payload.only_429,
+        include_trainings=payload.include_trainings,
     )
     return {
         "message": f"Uruchomiono dociąganie brakujących sesji (sezon: {payload.season or 'wszystkie'}).",
@@ -542,6 +587,7 @@ async def start_retry_missing(
 async def stop_refresh_results(request: Request):
     """Bezpiecznie zatrzymuje aktywne zadanie scrapowania wyników."""
     manager = get_results_job_manager()
+    get_sync_coordinator().request_stop()
     if not manager.is_running:
         return {"message": "Żadne zadanie scrapowania nie jest obecnie aktywne."}
     manager.stop()
@@ -551,59 +597,64 @@ async def stop_refresh_results(request: Request):
 @router.post("/refresh-results")
 @limiter.limit("100/minute")
 async def refresh_results(request: Request, payload: RefreshRequest):
-    db = request.app.database
-    manager = get_results_job_manager()
-    stats = {
-        "inserted": 0,
-        "sent_to_review": 0,
-        "unchanged": 0,
-        "skipped_complete": 0,
-        "recovered_missing": 0,
-        "failed_429": 0,
-        "combinations_processed": 0,
-    }
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_or_raise_409("results_scrape")
+    try:
+        db = request.app.database
+        manager = get_results_job_manager()
+        stats = {
+            "inserted": 0,
+            "sent_to_review": 0,
+            "unchanged": 0,
+            "skipped_complete": 0,
+            "recovered_missing": 0,
+            "failed_429": 0,
+            "combinations_processed": 0,
+        }
 
-    existing_complete_ids = set()
-    existing_event_ids_by_session: Dict[str, Optional[str]] = {}
-    complete_event_ids = set()
-    if payload.only_missing:
-        existing_complete_ids, existing_event_ids_by_session, complete_event_ids = await manager._build_complete_sets(
-            db, payload.seasons, payload.categories
-        )
-
-    for season in payload.seasons:
-        for category in payload.categories:
-            stats["combinations_processed"] += 1
-            try:
-                scraped_events = await asyncio.to_thread(
-                    run_scraper_pipeline,
-                    seasoncode=season,
-                    categorycode=category,
-                    gendercode="M",
-                    limit_events=None,
-                    mode=payload.mode,
-                    existing_complete_ids=existing_complete_ids if payload.only_missing else None,
-                    existing_complete_event_ids=complete_event_ids if payload.only_missing else None,
-                )
-            except Exception as e:
-                print(f"⚠️ Błąd podczas pobierania kombinacji (Sezon={season}, Kategoria={category}): {e}")
-                continue
-
-            if not scraped_events:
-                continue
-
-            batch_stats = await save_scraped_events_to_db(
-                db=db,
-                scraped_events=scraped_events,
-                season=season,
-                category=category,
-                only_missing=payload.only_missing,
-                existing_event_ids_by_session=existing_event_ids_by_session if payload.only_missing else None,
+        existing_complete_ids = set()
+        existing_event_ids_by_session: Dict[str, Optional[str]] = {}
+        complete_event_ids = set()
+        if payload.only_missing:
+            existing_complete_ids, existing_event_ids_by_session, complete_event_ids = await manager._build_complete_sets(
+                db, payload.seasons, payload.categories
             )
-            for k in ("inserted", "sent_to_review", "unchanged", "skipped_complete", "recovered_missing", "failed_429"):
-                stats[k] += batch_stats.get(k, 0)
 
-    return {"message": "Pobieranie wariantów zakończone", "stats": stats}
+        for season in payload.seasons:
+            for category in payload.categories:
+                stats["combinations_processed"] += 1
+                try:
+                    scraped_events = await run_in_scraper_executor(
+                        run_scraper_pipeline,
+                        seasoncode=season,
+                        categorycode=category,
+                        gendercode="M",
+                        limit_events=None,
+                        mode=payload.mode,
+                        existing_complete_ids=existing_complete_ids if payload.only_missing else None,
+                        existing_complete_event_ids=complete_event_ids if payload.only_missing else None,
+                    )
+                except Exception as e:
+                    print(f"⚠️ Błąd podczas pobierania kombinacji (Sezon={season}, Kategoria={category}): {e}")
+                    continue
+
+                if not scraped_events:
+                    continue
+
+                batch_stats = await save_scraped_events_to_db(
+                    db=db,
+                    scraped_events=scraped_events,
+                    season=season,
+                    category=category,
+                    only_missing=payload.only_missing,
+                    existing_event_ids_by_session=existing_event_ids_by_session if payload.only_missing else None,
+                )
+                for k in ("inserted", "sent_to_review", "unchanged", "skipped_complete", "recovered_missing", "failed_429"):
+                    stats[k] += batch_stats.get(k, 0)
+
+        return {"message": "Pobieranie wariantów zakończone", "stats": stats}
+    finally:
+        coordinator.release()
 # ==========================================
 # MODUŁ WERYFIKACJI (KWARANTANNA) - SESJE
 # ==========================================
@@ -704,6 +755,8 @@ async def approve_athlete_review(request: Request, fis_code: int):
         msg = f"Dane skoczka {fis_code} zostały zatwierdzone."
 
     await db["athletes_review"].delete_one({"fis_code": fis_code})
+    from app.services.scrapers.pdf_training_scraper import invalidate_athlete_anchors_cache
+    invalidate_athlete_anchors_cache()
     return {"message": msg}
 
 
@@ -747,6 +800,8 @@ async def approve_all_athlete_reviews(request: Request):
         await db["athletes"].bulk_write(athletes_ops, ordered=False)
     if review_ids_to_del:
         await db["athletes_review"].delete_many({"fis_code": {"$in": review_ids_to_del}})
+    from app.services.scrapers.pdf_training_scraper import invalidate_athlete_anchors_cache
+    invalidate_athlete_anchors_cache()
 
     return {"message": f"Pomyślnie zatwierdzono {len(reviews)} zmian w bazie skoczków."}
 
@@ -814,15 +869,19 @@ async def _run_refresh_trainings_background(
     categories: Optional[List[str]],
     force_reprocess: bool,
 ):
-    manager = get_pdf_training_job_manager()
-    await manager.run_job(
-        db=db,
-        season=season,
-        season_from=season_from,
-        season_to=season_to,
-        categories=categories,
-        force_reprocess=force_reprocess,
-    )
+    coordinator = get_sync_coordinator()
+    try:
+        await run_unified_session_sync(
+            db,
+            job_mode="pdf_only",
+            season=season,
+            season_from=season_from,
+            season_to=season_to,
+            categories=categories,
+            force_reprocess=force_reprocess,
+        )
+    finally:
+        coordinator.release()
 
 
 @router.get("/refresh-trainings/status")
@@ -842,7 +901,10 @@ async def start_refresh_trainings(
     """Uruchamia pobieranie i analizę plików PDF treningów w tle z bezpiecznym zatrzymywaniem."""
     manager = get_pdf_training_job_manager()
     if manager.is_running:
-        raise HTTPException(status_code=400, detail="Ekstrakcja plików PDF treningów jest już w toku.")
+        raise HTTPException(status_code=409, detail="Ekstrakcja plików PDF treningów jest już w toku.")
+
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_or_raise_409("trainings_pdf")
 
     db = request.app.database
     manager.mark_started()
@@ -863,6 +925,7 @@ async def start_refresh_trainings(
 async def stop_refresh_trainings(request: Request):
     """Bezpiecznie zatrzymuje aktywną ekstrakcję plików PDF treningów."""
     manager = get_pdf_training_job_manager()
+    get_sync_coordinator().request_stop()
     if not manager.is_running:
         return {"message": "Żadne zadanie ekstrakcji PDF nie jest obecnie aktywne."}
     manager.stop()
@@ -873,15 +936,20 @@ async def stop_refresh_trainings(request: Request):
 @limiter.limit("5/minute")
 async def extract_trainings_pdf(request: Request, payload: RefreshTrainingsRequest = None):
     """Przeszukuje bazę, pobiera pliki PDF z treningami i tworzy nowe sesje w MongoDB."""
-    db = request.app.database
-    return await process_all_trainings_pdf(
-        db,
-        season=payload.season if payload else None,
-        season_from=payload.season_from if payload else None,
-        season_to=payload.season_to if payload else None,
-        categories=payload.categories if payload else None,
-        force_reprocess=payload.force_reprocess if payload else False,
-    )
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_or_raise_409("trainings_pdf")
+    try:
+        db = request.app.database
+        return await process_all_trainings_pdf(
+            db,
+            season=payload.season if payload else None,
+            season_from=payload.season_from if payload else None,
+            season_to=payload.season_to if payload else None,
+            categories=payload.categories if payload else None,
+            force_reprocess=payload.force_reprocess if payload else False,
+        )
+    finally:
+        coordinator.release()
 
 
 class CheckerRequest(BaseModel):
@@ -1023,8 +1091,23 @@ async def _run_weather_enrichment_task(db_client, target: str, force: bool):
 
 
 async def _run_nightly_scrape_background(db, seasons: List[str], categories: List[str], delay_seconds: float, mode: str):
+    coordinator = get_sync_coordinator()
     scraper = get_nightly_batch_scraper()
-    await scraper.run_nightly_scrape(db, seasons, categories, delay_seconds=delay_seconds, mode=mode)
+    try:
+        await scraper.run_nightly_scrape(db, seasons, categories, delay_seconds=delay_seconds, mode=mode)
+        if not scraper.stop_requested and not coordinator.stop_requested:
+            pdf_mgr = get_pdf_training_job_manager()
+            for s in seasons[:2]:
+                if coordinator.stop_requested:
+                    break
+                await pdf_mgr.run_job(db=db, season=s, categories=categories, max_sessions=50)
+        from app.infrastructure.cache import clear_cache
+        import gc
+        clear_cache("medium")
+        clear_cache("short")
+        gc.collect()
+    finally:
+        coordinator.release()
 
 
 @router.get("/weather-status")
@@ -1107,7 +1190,10 @@ async def start_nightly_scrape(
     """
     scraper = get_nightly_batch_scraper()
     if scraper.is_running:
-        raise HTTPException(status_code=400, detail="Nocne przetwarzanie bazy jest już w toku.")
+        raise HTTPException(status_code=409, detail="Nocne przetwarzanie bazy jest już w toku.")
+
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_or_raise_409("nightly_scrape")
 
     db = request.app.database
 
@@ -1144,6 +1230,7 @@ async def start_nightly_scrape(
 async def stop_nightly_scrape(request: Request):
     """Bezpiecznie zatrzymuje nocne przetwarzanie bazy."""
     scraper = get_nightly_batch_scraper()
+    get_sync_coordinator().request_stop()
     if not scraper.is_running:
         return {"message": "Żadne nocne przetwarzanie nie jest obecnie aktywne."}
 

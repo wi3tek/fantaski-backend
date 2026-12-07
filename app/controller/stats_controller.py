@@ -21,6 +21,8 @@ from app.services.scrapers.generate_results import process_single_race
 from app.services.scrapers.live_results_service import get_live_results_snapshot
 from app.services.scrapers.results_job_manager import save_scraped_events_to_db
 from app.services.scrapers.scraper import fetch_fis_calendar
+from app.services.scrapers.sync_coordinator import get_sync_coordinator, run_in_scraper_executor
+from app.services.scrapers.pdf_training_scraper import get_pdf_training_job_manager
 from app.services.prediction.calendar_service import (
     get_next_upcoming_competition,
     parse_date_range_start,
@@ -233,73 +235,78 @@ async def refresh_single_session(
     admin: dict = Depends(require_role(Role.ADMIN)),
 ):
     """Odświeża dane pojedynczej sesji bezpośrednio z FIS (wyniki, dokumenty PDF, czas polski)."""
-    db = request.app.database
-    session = await db["sessions"].find_one({"_id": session_id})
-    if not session:
-        raise HTTPException(status_code=404, detail="Nie znaleziono sesji")
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_or_raise_409("single_refresh")
+    try:
+        db = request.app.database
+        session = await db["sessions"].find_one({"_id": session_id})
+        if not session:
+            raise HTTPException(status_code=404, detail="Nie znaleziono sesji")
 
-    event_id = str(session.get("event_id") or "").strip()
-    season = str(session.get("season") or "").strip()
-    category = str(session.get("category_code") or "WC").strip().upper()
-    gender = str(session.get("gender") or "M").strip().upper()
-    race_id = str(session.get("raceId") or "").strip()
-    mode = "TEAM" if str(session.get("type") or "").upper() == "TEAM" else "IND"
+        event_id = str(session.get("event_id") or "").strip()
+        season = str(session.get("season") or "").strip()
+        category = str(session.get("category_code") or "WC").strip().upper()
+        gender = str(session.get("gender") or "M").strip().upper()
+        race_id = str(session.get("raceId") or "").strip()
+        mode = "TEAM" if str(session.get("type") or "").upper() == "TEAM" else "IND"
 
-    # Jeśli sesja należy do eventu na FIS, pobierz świeże metadane (czas polski, linki PDF, raceUrl)
-    if event_id and season:
-        details = await asyncio.to_thread(
-            fetch_event_details,
-            sectorcode="JP",
-            eventid=event_id,
-            seasoncode=season,
-            filter_gender=gender if gender in {"M", "W"} else "M",
-            mode=mode,
-            categorycode=category,
-        )
-        matched = next((d for d in (details or []) if race_id and str(d.get("raceId") or "") == race_id), None)
-        if matched:
-            for fld in ("date", "time", "documents", "raceUrl", "codex", "title"):
-                if matched.get(fld):
-                    session[fld] = matched[fld]
+        # Jeśli sesja należy do eventu na FIS, pobierz świeże metadane (czas polski, linki PDF, raceUrl)
+        if event_id and season:
+            details = await run_in_scraper_executor(
+                fetch_event_details,
+                sectorcode="JP",
+                eventid=event_id,
+                seasoncode=season,
+                filter_gender=gender if gender in {"M", "W"} else "M",
+                mode=mode,
+                categorycode=category,
+            )
+            matched = next((d for d in (details or []) if race_id and str(d.get("raceId") or "") == race_id), None)
+            if matched:
+                for fld in ("date", "time", "documents", "raceUrl", "codex", "title"):
+                    if matched.get(fld):
+                        session[fld] = matched[fld]
 
-    race_payload = {
-        "title": session.get("title") or "",
-        "raceUrl": session.get("raceUrl"),
-        "date": session.get("date"),
-        "time": session.get("time"),
-    }
-    scraped_race = await asyncio.to_thread(process_single_race, race_payload)
+        race_payload = {
+            "title": session.get("title") or "",
+            "raceUrl": session.get("raceUrl"),
+            "date": session.get("date"),
+            "time": session.get("time"),
+        }
+        scraped_race = await run_in_scraper_executor(process_single_race, race_payload)
 
-    if scraped_race.get("_scrape_error") == "FETCH_FAILED":
-        raise HTTPException(status_code=502, detail="Nie udało się pobrać aktualnych danych z serwisu FIS.")
+        if scraped_race.get("_scrape_error") == "FETCH_FAILED":
+            raise HTTPException(status_code=502, detail="Nie udało się pobrać aktualnych danych z serwisu FIS.")
 
-    if scraped_race.get("results_data") is not None:
-        new_results = (scraped_race.get("results_data") or {}).get("results") or []
-        old_results = (session.get("results_data") or {}).get("results") or []
-        if new_results or not old_results:
-            session["results_data"] = scraped_race["results_data"]
-        if scraped_race.get("hillSize"):
-            session["hillSize"] = scraped_race["hillSize"]
-        if scraped_race.get("hill_size_unit"):
-            session["hill_size_unit"] = scraped_race["hill_size_unit"]
-        if scraped_race.get("hillType"):
-            session["hillType"] = scraped_race["hillType"]
+        if scraped_race.get("results_data") is not None:
+            new_results = (scraped_race.get("results_data") or {}).get("results") or []
+            old_results = (session.get("results_data") or {}).get("results") or []
+            if new_results or not old_results:
+                session["results_data"] = scraped_race["results_data"]
+            if scraped_race.get("hillSize"):
+                session["hillSize"] = scraped_race["hillSize"]
+            if scraped_race.get("hill_size_unit"):
+                session["hill_size_unit"] = scraped_race["hill_size_unit"]
+            if scraped_race.get("hillType"):
+                session["hillType"] = scraped_race["hillType"]
 
-    has_results = bool((session.get("results_data") or {}).get("results"))
-    _apply_effective_cancellation(session, has_results)
-    session["last_checked"] = datetime.datetime.utcnow()
-    session["scrape_status"] = "OK"
-    if has_results:
-        session["auto_refresh_exhausted"] = True
+        has_results = bool((session.get("results_data") or {}).get("results"))
+        _apply_effective_cancellation(session, has_results)
+        session["last_checked"] = datetime.datetime.utcnow()
+        session["scrape_status"] = "OK"
+        if has_results:
+            session["auto_refresh_exhausted"] = True
 
-    await db["sessions"].replace_one({"_id": session_id}, session, upsert=True)
-    if has_results:
-        await notify_season_started_for_session(db, session)
-        await mark_model_needs_retrain(db, f"{session.get('event_place') or ''} ({session.get('date') or ''})".strip())
+        await db["sessions"].replace_one({"_id": session_id}, session, upsert=True)
+        if has_results:
+            await notify_season_started_for_session(db, session)
+            await mark_model_needs_retrain(db, f"{session.get('event_place') or ''} ({session.get('date') or ''})".strip())
 
-    clear_cache("medium")
-    session["_id"] = str(session["_id"])
-    return session
+        clear_cache("medium")
+        session["_id"] = str(session["_id"])
+        return session
+    finally:
+        coordinator.release()
 
 
 class EventRefreshRequest(BaseModel):
@@ -318,60 +325,82 @@ async def refresh_weekend_event(
     admin: dict = Depends(require_role(Role.ADMIN)),
 ):
     """Pobiera lub odświeża wszystkie sesje całego weekendu skoków (event_id) z FIS bez duplikatów."""
-    db = request.app.database
-    clean_season = str(payload.season or "2027").strip()
-    clean_cat = str(payload.category_code or "WC").strip().upper()
+    coordinator = get_sync_coordinator()
+    await coordinator.acquire_or_raise_409("single_refresh")
+    try:
+        db = request.app.database
+        clean_season = str(payload.season or "2027").strip()
+        clean_cat = str(payload.category_code or "WC").strip().upper()
 
-    ind_list, team_list = await asyncio.gather(
-        asyncio.to_thread(
-            fetch_event_details,
-            sectorcode="JP",
-            eventid=event_id,
-            seasoncode=clean_season,
-            filter_gender="M",
-            mode="IND",
-            categorycode=clean_cat,
-        ),
-        asyncio.to_thread(
-            fetch_event_details,
-            sectorcode="JP",
-            eventid=event_id,
-            seasoncode=clean_season,
-            filter_gender="M",
-            mode="TEAM",
-            categorycode=clean_cat,
-        ),
-    )
+        ind_list, team_list = await asyncio.gather(
+            run_in_scraper_executor(
+                fetch_event_details,
+                sectorcode="JP",
+                eventid=event_id,
+                seasoncode=clean_season,
+                filter_gender="M",
+                mode="IND",
+                categorycode=clean_cat,
+            ),
+            run_in_scraper_executor(
+                fetch_event_details,
+                sectorcode="JP",
+                eventid=event_id,
+                seasoncode=clean_season,
+                filter_gender="M",
+                mode="TEAM",
+                categorycode=clean_cat,
+            ),
+        )
 
-    combined = (ind_list or []) + (team_list or [])
-    if not combined:
-        raise HTTPException(status_code=404, detail="Nie znaleziono sesji dla tego weekendu na FIS.")
+        combined = (ind_list or []) + (team_list or [])
+        if not combined:
+            raise HTTPException(status_code=404, detail="Nie znaleziono sesji dla tego weekendu na FIS.")
 
-    processed_sessions = []
-    for race in combined:
-        processed_sessions.append(await asyncio.to_thread(process_single_race, race))
+        processed_sessions = []
+        for race in combined:
+            processed_sessions.append(await run_in_scraper_executor(process_single_race, race))
 
-    event_obj = {
-        "id": event_id,
-        "place": payload.place or "UNKNOWN",
-        "country": payload.country or "UNKNOWN",
-        "sessions": processed_sessions,
-    }
-    stats = await save_scraped_events_to_db(
-        db=db,
-        scraped_events=[event_obj],
-        season=clean_season,
-        category=clean_cat,
-        only_missing=False,
-    )
-    if stats.get("inserted", 0) > 0 or stats.get("recovered_missing", 0) > 0 or stats.get("sent_to_review", 0) > 0:
-        await mark_model_needs_retrain(db, f"Weekend {payload.place or event_id}")
-    clear_cache("medium")
-    return {
-        "message": f"Zaktualizowano weekend (event {event_id}).",
-        "stats": stats,
-        "sessions_count": len(processed_sessions),
-    }
+        event_obj = {
+            "id": event_id,
+            "place": payload.place or "UNKNOWN",
+            "country": payload.country or "UNKNOWN",
+            "sessions": processed_sessions,
+        }
+        stats = await save_scraped_events_to_db(
+            db=db,
+            scraped_events=[event_obj],
+            season=clean_season,
+            category=clean_cat,
+            only_missing=False,
+        )
+
+        # Dociągnij ewentualne nowe PDF treningowe / serie próbne z tego weekendu
+        dates = [str(s.get("date") or "")[:10] for s in processed_sessions if s.get("date")]
+        min_date = min(dates) if dates else None
+        pdf_res = await get_pdf_training_job_manager().run_job(
+            db=db,
+            season=clean_season,
+            categories=[clean_cat],
+            max_sessions=15,
+            date_from=min_date,
+        )
+        if (
+            stats.get("inserted", 0) > 0
+            or stats.get("recovered_missing", 0) > 0
+            or stats.get("sent_to_review", 0) > 0
+            or (pdf_res.get("saved_to_review") or 0) > 0
+        ):
+            await mark_model_needs_retrain(db, f"Weekend {payload.place or event_id}")
+        clear_cache("medium")
+        return {
+            "message": f"Zaktualizowano weekend (event {event_id}).",
+            "stats": stats,
+            "sessions_count": len(processed_sessions),
+            "trainings_saved_to_review": int(pdf_res.get("saved_to_review") or 0),
+        }
+    finally:
+        coordinator.release()
 
 
 @router.get("/live-results")

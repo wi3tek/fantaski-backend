@@ -1,0 +1,29 @@
+# Virtual environments & Python cache
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Heavy ML weights, data & generated trees
+app/model_weights/
+*.pt
+*.pth
+*.onnx
+*.pkl
+*.joblib
+*.safetensors
+*.h5
+*.bin
+*.pdf
+*.csv
+tree - backend.txt
+
+# IDE, Env & Logs
+.idea/
+.vscode/
+.env*
+*.log

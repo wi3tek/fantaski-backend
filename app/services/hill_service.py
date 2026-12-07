@@ -532,10 +532,30 @@ async def resolve_event_hill_data(
             "meter_value": existing.get("meter_value")
         }
 
-    # 3. Pobieramy pierwszą stronę załącznika PDF z sesji tego eventu
+    # 3. Pobieramy pierwszą stronę załącznika PDF z sesji tego eventu (w puli SCRAPER_EXECUTOR)
     from app.services.scrapers.http_client import safe_get
     from app.services.scrapers.pdf_training_scraper import parse_hill_data_from_pdf_text
-    import fitz
+    from app.services.scrapers.sync_coordinator import run_in_scraper_executor
+    import gc
+    import pymupdf
+
+    def _extract_hill_from_pdf_url_sync(pdf_url: str) -> Optional[Dict[str, Any]]:
+        resp = safe_get(pdf_url)
+        if not resp or not resp.content or b"%PDF" not in resp.content[:10]:
+            return None
+        doc = pymupdf.open(stream=resp.content, filetype="pdf")
+        try:
+            txt = doc[0].get_text() if len(doc) > 0 else ""
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+            del resp
+            gc.collect()
+        hdata = parse_hill_data_from_pdf_text(txt)
+        del txt
+        return hdata if (hdata and hdata.get("size")) else None
 
     for s in event_sessions:
         for d in s.get("documents", []):
@@ -545,13 +565,9 @@ async def resolve_event_hill_data(
                 if "/competition-attachment/" in url and not url.lower().endswith(".pdf"):
                     url = f"{url}.pdf"
                 try:
-                    resp = safe_get(url)
-                    if resp and resp.content and b"%PDF" in resp.content[:10]:
-                        doc = fitz.open(stream=resp.content, filetype="pdf")
-                        txt = doc[0].get_text()
-                        hdata = parse_hill_data_from_pdf_text(txt)
-                        if hdata and hdata.get("size"):
-                            return hdata
+                    hdata = await run_in_scraper_executor(_extract_hill_from_pdf_url_sync, url)
+                    if hdata:
+                        return hdata
                 except Exception as e:
                     print(f"⚠️ Nie udało się wyciągnąć danych skoczni z PDF ({url}): {e}")
                     pass
