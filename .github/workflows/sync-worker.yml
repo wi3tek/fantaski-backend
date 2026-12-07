@@ -1,0 +1,84 @@
+name: FantaSKI Sync & ML Worker
+
+on:
+  schedule:
+    # Sprawdza co 20 minut w UTC; lekki Gate (<10s) przepuszcza pełny run
+    # wyłącznie w dynamicznym oknie sesji/treningów (dowolny kontynent i strefa czasowa).
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: "Wymuś synchronizację nawet poza oknem sesji"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: fantaski-sync-worker
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Fast schedule gate (MongoDB check only)
+        id: gate
+        env:
+          MONGO_URL: ${{ secrets.MONGO_URL }}
+          MONGO_DB_NAME: ${{ secrets.MONGO_DB_NAME || 'FIS_DATA_DB_PROD' }}
+          AUTO_RETRAIN_IN_WORKER: "true"
+          SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: "20"
+          SCHEDULER_TRAINING_LOOKBACK_HOURS: "28"
+          SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES: "60"
+        run: |
+          python -m pip install --quiet pymongo>=4.9.0 dnspython
+          FORCE_FLAG=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_sync }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python -m app.scripts.run_sync_worker --check-only $FORCE_FLAG
+
+      - name: Cache pip packages (only when running heavy sync)
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        if: steps.gate.outputs.should_run == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run session sync & optional NN retrain
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          APP_ENV: production
+          ENVIRONMENT: production
+          MONGO_URL: ${{ secrets.MONGO_URL }}
+          MONGO_DB_NAME: ${{ secrets.MONGO_DB_NAME || 'FIS_DATA_DB_PROD' }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AUTO_RETRAIN_IN_WORKER: "true"
+          SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: "20"
+          SCHEDULER_TRAINING_LOOKBACK_HOURS: "28"
+          SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES: "60"
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_sync }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python -m app.scripts.run_sync_worker --run $FORCE_FLAG

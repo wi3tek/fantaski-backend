@@ -51,14 +51,13 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = default_env
     ENABLE_DEV_LOGIN: bool = default_env != "production"
 
-    # In-process scheduler (ustaw ENABLE_IN_PROCESS_SCHEDULER=false przy zewnętrznym workerze)
+    # In-process scheduler & dynamic session-window settings
+    # (ustaw ENABLE_IN_PROCESS_SCHEDULER=false przy zewnętrznym workerze GitHub Actions)
     ENABLE_IN_PROCESS_SCHEDULER: bool = True
-    SCHEDULER_NIGHT_START_HOUR: int = 23
-    SCHEDULER_NIGHT_END_HOUR: int = 7
-    SCHEDULER_PEAK_START_HOUR: int = 14
-    SCHEDULER_PEAK_END_HOUR: int = 20
-    SCHEDULER_PEAK_INTERVAL_MINUTES: int = 30
-    SCHEDULER_OFFPEAK_INTERVAL_MINUTES: int = 180
+    SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: int = 20
+    SCHEDULER_TRAINING_LOOKBACK_HOURS: int = 28
+    SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES: int = 60
+    SCHEDULER_IDLE_MAX_SLEEP_MINUTES: int = 720
 
     # Legacy basic auth users
     API_USERS_RAW: str = '{}'
