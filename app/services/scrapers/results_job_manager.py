@@ -12,6 +12,7 @@ from pymongo import UpdateOne
 from app.services.draft_service import notify_season_started_for_session
 from app.services.hill_service import bulk_record_hill_versions, resolve_event_hill_data
 from app.services.prediction.retrain_state import mark_model_needs_retrain
+from app.services.scrapers.data_validation import validate_session_payload
 from app.services.scrapers.event_scraper import is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race, run_scraper_pipeline
 from app.services.weather.weather_service import get_weather_service
@@ -30,6 +31,16 @@ CHECKSUM_IGNORED_KEYS = {
     "scrape_error",
     "scrape_error_at",
     "event_id",
+    "auto_refresh_exhausted",
+    "trainings_processed",
+    "trainings_retry_count",
+    "trainings_failed",
+    "last_training_error",
+    "results_status",
+    "results_first_seen_at",
+    "results_verified_at",
+    "anomaly_flags",
+    "previous_checksum",
 }
 
 
@@ -65,6 +76,7 @@ async def save_scraped_events_to_db(
     category: str,
     only_missing: bool = True,
     existing_event_ids_by_session: Optional[Dict[str, Optional[str]]] = None,
+    direct_save: bool = False,
 ) -> Dict[str, int]:
     """
     Wspólna funkcja zapisująca zescrapowane eventy do bazy MongoDB (sessions / sessions_review),
@@ -76,6 +88,7 @@ async def save_scraped_events_to_db(
 
     stats = {
         "inserted": 0,
+        "saved_direct": 0,
         "sent_to_review": 0,
         "unchanged": 0,
         "skipped_complete": 0,
@@ -210,7 +223,7 @@ async def save_scraped_events_to_db(
             session["is_cancelled"] = is_canc
 
             # Oznaczenie statusu 429 / błędu w bazie dla późniejszego wznowienia
-            now_utc = datetime.datetime.utcnow()
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
             if scrape_error:
                 session["scrape_status"] = "FAILED_429" if scrape_error == "HTTP_429" else "FAILED_ERROR"
                 session["scrape_error"] = scrape_error
@@ -255,6 +268,14 @@ async def save_scraped_events_to_db(
 
             if not existing_session:
                 session["_id"] = target_id
+                if direct_save and has_athletes:
+                    is_valid, anomaly_flags = validate_session_payload(session, None)
+                    if not is_valid:
+                        session["review_reason"] = "ANOMALY"
+                        session["anomaly_flags"] = anomaly_flags
+                        await review_col.update_one({"_id": target_id}, {"$set": session}, upsert=True)
+                        stats["sent_to_review"] += 1
+                        continue
                 await sessions_col.insert_one(session)
                 stats["inserted"] += 1
                 await notify_season_started_for_session(sessions_col.database, session)
@@ -289,6 +310,14 @@ async def save_scraped_events_to_db(
                             },
                         )
                     else:
+                        if direct_save and has_athletes:
+                            is_valid, anomaly_flags = validate_session_payload(session, existing_session)
+                            if not is_valid:
+                                session["review_reason"] = "ANOMALY"
+                                session["anomaly_flags"] = anomaly_flags
+                                await review_col.update_one({"_id": target_id}, {"$set": session}, upsert=True)
+                                stats["sent_to_review"] += 1
+                                continue
                         await sessions_col.replace_one({"_id": target_id}, session, upsert=True)
                         await sessions_col.update_one(
                             {"_id": target_id},
@@ -313,6 +342,7 @@ async def save_scraped_events_to_db(
                     # zaktualizuj documents w głównej sesji od razu, aby worker PDF wykrył nowe pliki.
                     old_docs = existing_session.get("documents") or []
                     new_docs = session.get("documents") or []
+                    has_new_training_urls = False
                     if new_docs and new_docs != old_docs:
                         old_training_urls = {
                             str(d.get("url") or "")
@@ -326,15 +356,58 @@ async def save_scraped_events_to_db(
                             if any(k in str(d.get("type") or "").lower() for k in ("training", "trial"))
                             and "start list" not in str(d.get("type") or "").lower()
                         }
+                        has_new_training_urls = bool(new_training_urls - old_training_urls)
                         doc_sync: Dict[str, Any] = {"documents": new_docs, "last_checked": now_utc}
-                        if new_training_urls - old_training_urls:
+                        if has_new_training_urls:
                             doc_sync["trainings_processed"] = False
                         await sessions_col.update_one({"_id": target_id}, {"$set": doc_sync})
 
                     session["_id"] = target_id
-                    session["original_checksum"] = existing_hash
-                    await review_col.update_one({"_id": target_id}, {"$set": session}, upsert=True)
-                    stats["sent_to_review"] += 1
+                    if direct_save:
+                        is_valid, anomaly_flags = validate_session_payload(session, existing_session)
+                        if not is_valid:
+                            session["original_checksum"] = existing_hash
+                            session["review_reason"] = "ANOMALY"
+                            session["anomaly_flags"] = anomaly_flags
+                            await review_col.update_one({"_id": target_id}, {"$set": session}, upsert=True)
+                            stats["sent_to_review"] += 1
+                        else:
+                            for tech_key in (
+                                "weather",
+                                "trainings_processed",
+                                "trainings_retry_count",
+                                "trainings_failed",
+                                "last_training_error",
+                                "auto_refresh_exhausted",
+                                "results_status",
+                                "results_first_seen_at",
+                                "results_verified_at",
+                            ):
+                                if tech_key in existing_session and tech_key not in session:
+                                    session[tech_key] = existing_session[tech_key]
+                            if has_new_training_urls:
+                                session["trainings_processed"] = False
+                            session["previous_checksum"] = existing_hash
+                            session.pop("original_checksum", None)
+                            session.pop("review_reason", None)
+                            session.pop("anomaly_flags", None)
+                            await sessions_col.replace_one({"_id": target_id}, session, upsert=True)
+                            await sessions_col.update_one(
+                                {"_id": target_id},
+                                {"$unset": {"scrape_error": "", "scrape_error_at": ""}},
+                            )
+                            await review_col.delete_one({"_id": target_id})
+                            stats["saved_direct"] += 1
+                            await notify_season_started_for_session(sessions_col.database, session)
+                            if has_athletes:
+                                await mark_model_needs_retrain(
+                                    sessions_col.database,
+                                    f"{place} ({session.get('date') or ''})".strip(),
+                                )
+                    else:
+                        session["original_checksum"] = existing_hash
+                        await review_col.update_one({"_id": target_id}, {"$set": session}, upsert=True)
+                        stats["sent_to_review"] += 1
 
     if event_id_backfill_ops:
         await sessions_col.bulk_write(event_id_backfill_ops, ordered=False)
@@ -577,6 +650,7 @@ class ResultsScraperJobManager:
         categories: List[str],
         mode: str = "IND",
         only_missing: bool = True,
+        direct_save: bool = False,
     ):
         try:
             combinations = [(s, c) for s in seasons for c in categories]
@@ -638,6 +712,7 @@ class ResultsScraperJobManager:
                     category=category,
                     only_missing=only_missing,
                     existing_event_ids_by_session=existing_event_ids_by_session if only_missing else None,
+                    direct_save=direct_save,
                 )
 
                 with self._lock:
@@ -750,7 +825,7 @@ class ResultsScraperJobManager:
                 # Odpytujemy pojedynczy wyścig w wątku (z globalnym rate limiterem w http_client)
                 completed = await run_in_scraper_executor(process_single_race, race_payload, lambda: self.stop_requested)
                 scrape_error = completed.get("_scrape_error")
-                now_utc = datetime.datetime.utcnow()
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
 
                 if scrape_error:
                     status_code = "FAILED_429" if scrape_error == "HTTP_429" else "FAILED_ERROR"

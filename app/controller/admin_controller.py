@@ -2,7 +2,7 @@
 import io
 import asyncio
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request, HTTPException, Depends, BackgroundTasks
 from pydantic import BaseModel
@@ -79,7 +79,10 @@ CATEGORY_LABELS = {
 
 @router.get("/config")
 async def get_admin_config(request: Request):
-    return {"categories": request.app.state.dicts.get("categories", {})}
+    return {
+        "categories": request.app.state.dicts.get("categories", {}),
+        "default_esm_league_id": config.settings.ESM_DEFAULT_LEAGUE_ID,
+    }
 
 
 @router.get("/seasons-summary")
@@ -388,7 +391,7 @@ async def refresh_athletes(request: Request, payload: RefreshAthletesRequest):
                     updated_athlete["review_reason"] = "MODIFIED"
                     updated_athlete["original_checksum"] = current_hash
                     updated_athlete["checksum"] = new_hash
-                    updated_athlete["last_checked"] = datetime.utcnow()
+                    updated_athlete["last_checked"] = datetime.now(timezone.utc)
                     review_bulk_ops.append(UpdateOne({"fis_code": fis_code}, {"$set": updated_athlete}, upsert=True))
                     stats["modified_to_review"] += 1
                 else:
@@ -438,7 +441,7 @@ async def refresh_athletes(request: Request, payload: RefreshAthletesRequest):
             seen_fis_codes.add(fis_code)
             current_hash = generate_full_checksum(athlete)
             athlete["checksum"] = current_hash
-            athlete["last_checked"] = datetime.utcnow()
+            athlete["last_checked"] = datetime.now(timezone.utc)
 
             existing = current_athletes.get(fis_code)
             if not existing:
@@ -449,7 +452,7 @@ async def refresh_athletes(request: Request, payload: RefreshAthletesRequest):
                 existing_hash = generate_full_checksum(existing)
                 if current_hash == existing_hash:
                     athletes_bulk_ops.append(
-                        UpdateOne({"fis_code": fis_code}, {"$set": {"last_checked": datetime.utcnow()}}))
+                        UpdateOne({"fis_code": fis_code}, {"$set": {"last_checked": datetime.now(timezone.utc)}}))
                     stats["unchanged"] += 1
                 else:
                     athlete["review_reason"] = "MODIFIED"
@@ -492,6 +495,7 @@ async def _run_refresh_results_background(
             mode=mode,
             only_missing=only_missing,
             include_trainings=include_trainings,
+            direct_save=False,
         )
     finally:
         coordinator.release()
@@ -511,6 +515,7 @@ async def _run_retry_missing_background(
             season=season,
             only_429=only_429,
             include_trainings=include_trainings,
+            direct_save=False,
         )
     finally:
         coordinator.release()
@@ -653,6 +658,7 @@ async def refresh_results(request: Request, payload: RefreshRequest):
                     category=category,
                     only_missing=payload.only_missing,
                     existing_event_ids_by_session=existing_event_ids_by_session if payload.only_missing else None,
+                    direct_save=False,
                 )
                 for k in ("inserted", "sent_to_review", "unchanged", "skipped_complete", "recovered_missing", "failed_429"):
                     stats[k] += batch_stats.get(k, 0)
@@ -692,6 +698,9 @@ async def approve_session_review(request: Request, session_id: str):
         raise HTTPException(status_code=404, detail="Brak sesji w kwarantannie")
 
     review_session.pop("original_checksum", None)
+    review_session.pop("review_reason", None)
+    review_session.pop("anomaly_flags", None)
+    review_session["checksum"] = generate_full_checksum(review_session)
     await db["sessions"].replace_one({"_id": session_id}, review_session, upsert=True)
     await db["sessions_review"].delete_one({"_id": session_id})
     await notify_season_started_for_session(db, review_session)
@@ -826,6 +835,9 @@ async def approve_all_session_reviews(request: Request):
     for review_session in reviews:
         codex = review_session["_id"]
         review_session.pop("original_checksum", None)
+        review_session.pop("review_reason", None)
+        review_session.pop("anomaly_flags", None)
+        review_session["checksum"] = generate_full_checksum(review_session)
         sessions_ops.append(ReplaceOne({"_id": codex}, review_session, upsert=True))
         review_ids_to_del.append(codex)
 
@@ -884,6 +896,7 @@ async def _run_refresh_trainings_background(
             season_to=season_to,
             categories=categories,
             force_reprocess=force_reprocess,
+            direct_save=False,
         )
     finally:
         coordinator.release()

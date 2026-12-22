@@ -5,10 +5,40 @@ from zoneinfo import ZoneInfo
 
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 
-DEFAULT_SESSION_POLL_INTERVAL_MINUTES = 20
-DEFAULT_TRAINING_LOOKBACK_HOURS = 28
-DEFAULT_TRAINING_POLL_INTERVAL_MINUTES = 60
+SCHEDULER_START_DELAY_MINUTES = 90
+SCHEDULER_SESSION_POLL_INTERVAL_MINUTES = 10
+SCHEDULER_POST_WINDOW_HOURS = 8
+SCHEDULER_OFFICIAL_RECHECK_MINUTES = 60
+SCHEDULER_TRAINING_LOOKBACK_HOURS = 28
+SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES = 60
 DEFAULT_IDLE_MAX_SLEEP_MINUTES = 720
+
+# Backwards-compatible aliases
+DEFAULT_SESSION_POLL_INTERVAL_MINUTES = SCHEDULER_SESSION_POLL_INTERVAL_MINUTES
+DEFAULT_TRAINING_LOOKBACK_HOURS = SCHEDULER_TRAINING_LOOKBACK_HOURS
+DEFAULT_TRAINING_POLL_INTERVAL_MINUTES = SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES
+
+
+def parse_utc_datetime(value: Any) -> Optional[datetime.datetime]:
+    """Parsuje timestamp UTC (datetime lub ISO string) jako timezone-aware datetime w UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=datetime.timezone.utc)
+        return value.astimezone(datetime.timezone.utc)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=datetime.timezone.utc)
+        return parsed.astimezone(datetime.timezone.utc)
+    return None
 
 
 def parse_session_start_dt(session_doc: Dict[str, Any]) -> Optional[datetime.datetime]:
@@ -37,55 +67,88 @@ def evaluate_schedule_window(
     pending_sessions: Optional[List[Dict[str, Any]]] = None,
     pending_trainings_count: int = 0,
     *,
-    session_interval_minutes: int = DEFAULT_SESSION_POLL_INTERVAL_MINUTES,
-    training_lookback_hours: int = DEFAULT_TRAINING_LOOKBACK_HOURS,
-    training_interval_minutes: int = DEFAULT_TRAINING_POLL_INTERVAL_MINUTES,
+    start_delay_minutes: int = SCHEDULER_START_DELAY_MINUTES,
+    session_interval_minutes: int = SCHEDULER_SESSION_POLL_INTERVAL_MINUTES,
+    post_window_hours: int = SCHEDULER_POST_WINDOW_HOURS,
+    official_recheck_minutes: int = SCHEDULER_OFFICIAL_RECHECK_MINUTES,
+    training_lookback_hours: int = SCHEDULER_TRAINING_LOOKBACK_HOURS,
+    training_interval_minutes: int = SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES,
     idle_max_sleep_minutes: int = DEFAULT_IDLE_MAX_SLEEP_MINUTES,
 ) -> Dict[str, Any]:
     """
     Określa, czy w bieżącym momencie (niezależnie od kontynentu i strefy czasowej zawodów)
-    trwa okno sesji / okno treningowe (X - 1), oraz wyznacza optymalny czas snu schedulera:
-    - Okno aktywnej sesji [start + 30m, start + 4h] lub tuż przed startem [start - 6h, start + 30m]:
-      sprawdzanie co `session_interval_minutes` (domyślnie 20 min).
+    trwa okno sesji, weryfikacji PROVISIONAL -> OFFICIAL lub okno treningowe (X - 1):
+    - Sesja PROVISIONAL: 1 ponowne sprawdzenie po `official_recheck_minutes` (domyślnie 60 min).
+    - Okno aktywnej sesji [start + start_delay_minutes, start + post_window_hours] (domyślnie [start+90m, start+8h])
+      lub tuż przed startem [start - 6h, start + start_delay_minutes]:
+      sprawdzanie co `session_interval_minutes` (domyślnie 10 min).
     - Okno przedweekendowe / dzień treningów (X - 1): [start - 28h, start - 6h]:
       sprawdzanie co `training_interval_minutes` (domyślnie 60 min), aby wykryć PDF treningów.
     - Poza oknami: brak automatycznego scrapingu; sen aż do początku kolejnego okna
       (maksymalnie `idle_max_sleep_minutes`, domyślnie 12h).
     """
-    session_step_sec = max(15, int(session_interval_minutes)) * 60
+    start_delay_min = max(0, int(start_delay_minutes))
+    post_window_h = max(1, int(post_window_hours))
+    recheck_min = max(1, int(official_recheck_minutes))
+    session_step_sec = max(5, int(session_interval_minutes)) * 60
     training_step_sec = max(20, int(training_interval_minutes)) * 60
     max_idle_sec = max(300, int(idle_max_sleep_minutes)) * 60
 
+    now_utc = now_pl.astimezone(datetime.timezone.utc)
+    in_official_recheck = False
     in_session_active = False
-    in_pre_session_20m = False
+    in_pre_session = False
     in_training_day_60m = False
     next_window_starts: List[datetime.datetime] = []
 
     for s in pending_sessions or []:
+        raw_status = str(s.get("results_status") or "").strip().upper()
+        if raw_status == "OFFICIAL":
+            continue
+        if raw_status == "PROVISIONAL":
+            first_seen_utc = parse_utc_datetime(s.get("results_first_seen_at"))
+            if first_seen_utc is None:
+                in_official_recheck = True
+                continue
+            recheck_at_utc = first_seen_utc + datetime.timedelta(minutes=recheck_min)
+            if now_utc >= recheck_at_utc:
+                in_official_recheck = True
+            else:
+                next_window_starts.append(recheck_at_utc.astimezone(WARSAW_TZ))
+            continue
+
         start_dt = parse_session_start_dt(s)
         if start_dt is None:
             continue
 
-        pre_28h = start_dt - datetime.timedelta(hours=max(1, int(training_lookback_hours)))
+        pre_lookback = start_dt - datetime.timedelta(hours=max(1, int(training_lookback_hours)))
         pre_6h = start_dt - datetime.timedelta(hours=6)
-        post_30m = start_dt + datetime.timedelta(minutes=30)
-        post_4h = start_dt + datetime.timedelta(hours=4)
+        check_from = start_dt + datetime.timedelta(minutes=start_delay_min)
+        check_until = start_dt + datetime.timedelta(hours=post_window_h)
 
-        if post_30m <= now_pl <= post_4h:
+        if check_from <= now_pl <= check_until:
             in_session_active = True
-        elif pre_6h <= now_pl < post_30m:
-            in_pre_session_20m = True
-        elif pre_28h <= now_pl < pre_6h:
+        elif pre_6h <= now_pl < check_from:
+            in_pre_session = True
+        elif pre_lookback <= now_pl < pre_6h:
             in_training_day_60m = True
-        elif now_pl < pre_28h:
-            next_window_starts.append(pre_28h)
+        elif now_pl < pre_lookback:
+            next_window_starts.append(pre_lookback)
+
+    if in_official_recheck:
+        return {
+            "should_run_now": True,
+            "mode": "official_recheck",
+            "delay_seconds": session_step_sec,
+            "reason": f"Minęło >= {recheck_min} min od pobrania wyników PROVISIONAL — weryfikacja OFFICIAL.",
+        }
 
     if in_session_active:
         return {
             "should_run_now": True,
-            "mode": "session_active_20m",
+            "mode": "session_active_10m",
             "delay_seconds": session_step_sec,
-            "reason": "Trwa aktywne okno sesji ([start+30m, start+4h]).",
+            "reason": f"Trwa aktywne okno sesji ([start+{start_delay_min}m, start+{post_window_h}h]).",
         }
 
     if pending_trainings_count > 0:
@@ -96,12 +159,12 @@ def evaluate_schedule_window(
             "reason": f"Wykryto {pending_trainings_count} nieprzetworzonych sesji z PDF treningowymi.",
         }
 
-    if in_pre_session_20m:
+    if in_pre_session:
         return {
             "should_run_now": True,
-            "mode": "pre_session_20m",
+            "mode": "pre_session_10m",
             "delay_seconds": session_step_sec,
-            "reason": "Zbliża się start sesji ([start-6h, start+30m]) — sprawdzanie treningów/list startowych.",
+            "reason": f"Zbliża się start sesji ([start-6h, start+{start_delay_min}m]) — sprawdzanie treningów/list startowych.",
         }
 
     if in_training_day_60m:

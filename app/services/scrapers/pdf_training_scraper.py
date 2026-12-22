@@ -9,13 +9,13 @@ import time
 import threading
 import unicodedata
 import asyncio
-import json
-import hashlib
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Tuple
 from cachetools import TTLCache
 from pymongo import ReplaceOne, UpdateOne
 from app.config import DEFAULT_HEADERS
+from app.services.scrapers.data_validation import validate_session_payload
+from app.services.scrapers.results_job_manager import generate_full_checksum
 from app.services.scrapers.sync_coordinator import run_in_scraper_executor
 
 if hasattr(pymupdf, "no_recommend_layout") and callable(pymupdf.no_recommend_layout):
@@ -809,6 +809,7 @@ class PDFTrainingJobManager:
         self.total_files: int = 0
         self.files_done: int = 0
         self.saved_to_review: int = 0
+        self.saved_direct: int = 0
         self.unchanged_files: int = 0
         self.empty_files: int = 0
         self.failed_files: int = 0
@@ -829,6 +830,7 @@ class PDFTrainingJobManager:
         self.total_files = 0
         self.files_done = 0
         self.saved_to_review = 0
+        self.saved_direct = 0
         self.unchanged_files = 0
         self.empty_files = 0
         self.failed_files = 0
@@ -867,6 +869,7 @@ class PDFTrainingJobManager:
             "total_files": self.total_files,
             "files_done": self.files_done,
             "saved_to_review": self.saved_to_review,
+            "saved_direct": self.saved_direct,
             "unchanged_files": self.unchanged_files,
             "empty_files": self.empty_files,
             "failed_files": self.failed_files,
@@ -927,6 +930,8 @@ class PDFTrainingJobManager:
         max_sessions: int = 2000,
         date_from: Optional[str] = None,
         persist_status_to_db: bool = False,
+        direct_save: bool = False,
+        session_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         if not self.is_running:
             self.mark_started()
@@ -943,6 +948,28 @@ class PDFTrainingJobManager:
                 "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)", "$options": "i"}},
                 "documents.type": {"$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training", "$options": "i"},
             }
+            if session_ids is not None:
+                filtered_ids = [
+                    sid for sid in session_ids
+                    if sid and not re.search(r"_(TRAINING|TRIAL)(?:_\d+)?$", str(sid), re.IGNORECASE)
+                ]
+                if not filtered_ids:
+                    msg = "Brak nowych sesji treningowych do przetworzenia dla wybranych filtrów."
+                    self.last_message = msg
+                    self.last_result = {
+                        "message": msg,
+                        "processed_sessions_in_batch": 0,
+                        "saved_to_review": 0,
+                        "saved_direct": 0,
+                        "unchanged_files": 0,
+                        "failed_files": 0,
+                        "distinct_doc_types_in_batch": [],
+                        "report": [],
+                        "errors": [],
+                        "marked_as_processed": 0,
+                    }
+                    return self.last_result
+                query["_id"] = {"$in": filtered_ids}
             if not force_reprocess:
                 query["trainings_processed"] = {"$ne": True}
 
@@ -985,6 +1012,7 @@ class PDFTrainingJobManager:
                     "message": msg,
                     "processed_sessions_in_batch": 0,
                     "saved_to_review": 0,
+                    "saved_direct": 0,
                     "unchanged_files": 0,
                     "failed_files": 0,
                     "distinct_doc_types_in_batch": [],
@@ -1052,6 +1080,7 @@ class PDFTrainingJobManager:
                     "message": msg,
                     "processed_sessions_in_batch": len(sessions),
                     "saved_to_review": 0,
+                    "saved_direct": 0,
                     "unchanged_files": 0,
                     "failed_files": 0,
                     "distinct_doc_types_in_batch": self.distinct_doc_types_in_batch,
@@ -1209,19 +1238,42 @@ class PDFTrainingJobManager:
                                 except Exception as e:
                                     print(f"⚠️ Nie udało się zaktualizować wersji skoczni: {e}")
 
-                            doc_to_hash = {k: v for k, v in new_session_doc.items() if k != "_id"}
-                            new_checksum = hashlib.md5(json.dumps(doc_to_hash, sort_keys=True).encode('utf-8')).hexdigest()
-                            existing_session = await db["sessions"].find_one({"_id": new_session_id}, {"original_checksum": 1})
+                            new_checksum = generate_full_checksum(new_session_doc)
+                            new_session_doc["checksum"] = new_checksum
+                            existing_session = await db["sessions"].find_one({"_id": new_session_id})
 
+                            old_checksum = None
                             if existing_session:
-                                old_checksum = existing_session.get("original_checksum")
-                                if old_checksum and old_checksum == new_checksum:
+                                old_checksum = existing_session.get("checksum") or generate_full_checksum(existing_session)
+                                if old_checksum == new_checksum:
                                     return {"success": False, "ignored": True, "reason": "UNCHANGED", "parent_id": parent_id}
+                                new_session_doc["previous_checksum"] = old_checksum
+                                new_session_doc["original_checksum"] = old_checksum
 
-                            new_session_doc["original_checksum"] = new_checksum
-                            print(f"✅ SUKCES ({used_engine}) | {race_id}_{codex}_{base_suffix} Zawodników: {len(enriched_athletes)} | {pdf_url}")
+                            target = "review"
+                            review_delete_id = None
+                            if direct_save:
+                                is_valid, anomaly_flags = validate_session_payload(new_session_doc, existing_session)
+                                if is_valid:
+                                    target = "direct"
+                                    review_delete_id = new_session_id
+                                    new_session_doc["last_checked"] = datetime.utcnow()
+                                    new_session_doc.pop("original_checksum", None)
+                                    new_session_doc.pop("review_reason", None)
+                                    new_session_doc.pop("anomaly_flags", None)
+                                    print(f"✅ SUKCES DIRECT ({used_engine}) | {race_id}_{codex}_{base_suffix} Zawodników: {len(enriched_athletes)} | {pdf_url}")
+                                else:
+                                    new_session_doc["review_reason"] = "ANOMALY"
+                                    new_session_doc["anomaly_flags"] = anomaly_flags
+                                    print(f"⚠️ ANOMALIA ({used_engine}) | {race_id}_{codex}_{base_suffix} Flagi: {anomaly_flags} | {pdf_url}")
+                            else:
+                                new_session_doc["review_reason"] = "MODIFIED" if existing_session else "NEW"
+                                print(f"✅ SUKCES ({used_engine}) | {race_id}_{codex}_{base_suffix} Zawodników: {len(enriched_athletes)} | {pdf_url}")
+
                             return {
                                 "success": True,
+                                "target": target,
+                                "review_delete_id": review_delete_id,
                                 "bulk_op": ReplaceOne({"_id": new_session_id}, new_session_doc, upsert=True),
                                 "report": {"codex": codex, "type": doc_type, "athletes_parsed": len(enriched_athletes), "engine": used_engine},
                                 "parent_id": parent_id,
@@ -1269,7 +1321,9 @@ class PDFTrainingJobManager:
 
                     chunk = sessions_to_process[start_idx:start_idx + chunk_size]
                     chunk_tasks = [asyncio.create_task(process_single_pdf(s, d, client)) for s, d in chunk]
-                    chunk_bulk_ops = []
+                    chunk_review_ops = []
+                    chunk_direct_ops = []
+                    chunk_review_delete_ids = []
 
                     for fut in asyncio.as_completed(chunk_tasks):
                         res = await fut
@@ -1292,8 +1346,14 @@ class PDFTrainingJobManager:
                             if pid:
                                 parent_failed_errors[pid] = res.get("error", "")
                         elif res.get("success"):
-                            self.saved_to_review += 1
-                            chunk_bulk_ops.append(res["bulk_op"])
+                            if res.get("target") == "direct":
+                                self.saved_direct += 1
+                                chunk_direct_ops.append(res["bulk_op"])
+                                if res.get("review_delete_id"):
+                                    chunk_review_delete_ids.append(res["review_delete_id"])
+                            else:
+                                self.saved_to_review += 1
+                                chunk_review_ops.append(res["bulk_op"])
                             parsed_reports.append(res["report"])
                         elif res.get("ignored"):
                             if res.get("reason") == "UNCHANGED":
@@ -1304,9 +1364,13 @@ class PDFTrainingJobManager:
                         if pid:
                             parent_completed_counts[pid] = parent_completed_counts.get(pid, 0) + 1
 
-                    # Natychmiastowy zapis kwarantanny po każdej porcji (chroni postęp przy zatrzymaniu)
-                    if chunk_bulk_ops:
-                        await db["sessions_review"].bulk_write(chunk_bulk_ops)
+                    # Natychmiastowy zapis po każdej porcji (chroni postęp przy zatrzymaniu)
+                    if chunk_direct_ops:
+                        await db["sessions"].bulk_write(chunk_direct_ops)
+                    if chunk_review_delete_ids:
+                        await db["sessions_review"].delete_many({"_id": {"$in": chunk_review_delete_ids}})
+                    if chunk_review_ops:
+                        await db["sessions_review"].bulk_write(chunk_review_ops)
 
                     # Oznacz sesje nadrzędne, dla których ukończono już wszystkie załączniki PDF
                     chunk_parent_ops = []
@@ -1349,7 +1413,8 @@ class PDFTrainingJobManager:
             else:
                 msg = (
                     f"Zakończono ekstrakcję {self.files_done} plików PDF z {len(sessions)} sesji. "
-                    f"Do kwarantanny: {self.saved_to_review}, bez zmian: {self.unchanged_files}, błędów: {self.failed_files}."
+                    f"Zapisano bezpośrednio: {self.saved_direct}, do kwarantanny: {self.saved_to_review}, "
+                    f"bez zmian: {self.unchanged_files}, błędów: {self.failed_files}."
                 )
 
             self.last_message = msg
@@ -1361,6 +1426,7 @@ class PDFTrainingJobManager:
                 "total_files": self.total_files,
                 "files_done": self.files_done,
                 "saved_to_review": self.saved_to_review,
+                "saved_direct": self.saved_direct,
                 "unchanged_files": self.unchanged_files,
                 "empty_files": self.empty_files,
                 "failed_files": self.failed_files,
@@ -1378,6 +1444,7 @@ class PDFTrainingJobManager:
             self.last_result = {
                 "message": err_msg,
                 "saved_to_review": self.saved_to_review,
+                "saved_direct": self.saved_direct,
                 "unchanged_files": self.unchanged_files,
                 "failed_files": self.failed_files + 1,
                 "errors": self.errors,

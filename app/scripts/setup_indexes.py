@@ -105,6 +105,16 @@ async def ensure_all_indexes(db):
         [("results_data.results.fis_code", pymongo.ASCENDING)],
         name="idx_sessions_results_fis_code",
     )
+    await _safe_index(
+        db["sessions"],
+        [("date", pymongo.ASCENDING), ("time", pymongo.ASCENDING), ("auto_refresh_exhausted", pymongo.ASCENDING)],
+        name="idx_sessions_scheduler_window",
+    )
+    await _safe_index(
+        db["sessions"],
+        [("results_status", pymongo.ASCENDING), ("results_first_seen_at", pymongo.ASCENDING)],
+        name="idx_sessions_results_status_seen",
+    )
 
     # 4. Kolekcja: sessions_review
     await _safe_index(

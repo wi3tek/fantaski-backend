@@ -28,6 +28,7 @@ async def run_unified_session_sync(
     force_reprocess: bool = False,
     max_pdf_sessions: int = 2000,
     pdf_date_from: Optional[str] = None,
+    direct_save: bool = False,
 ) -> Dict[str, Any]:
     """
     Zunifikowany pipeline synchronizacji sesji (HTML + PDF) w jednym spójnym cyklu:
@@ -47,6 +48,7 @@ async def run_unified_session_sync(
             categories=categories,
             mode=mode,
             only_missing=only_missing,
+            direct_save=direct_save,
         )
         summary["html_done"] = True
         if (results_mgr.inserted + results_mgr.recovered_missing) > 0:
@@ -80,9 +82,10 @@ async def run_unified_session_sync(
                 force_reprocess=force_reprocess,
                 max_sessions=max_pdf_sessions,
                 date_from=pdf_date_from,
+                direct_save=direct_save,
             )
             summary["pdf_result"] = pdf_res
-            if (pdf_res.get("saved_to_review") or 0) > 0:
+            if (pdf_res.get("saved_to_review") or 0) > 0 or (pdf_res.get("saved_direct") or 0) > 0:
                 await mark_model_needs_retrain(db, session_label="Nowe treningi / serie próbne (PDF)")
 
     # --- ETAP C: Czyszczenie i Cache ---

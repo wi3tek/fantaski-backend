@@ -2,9 +2,11 @@ name: FantaSKI Sync & ML Worker
 
 on:
   schedule:
-    # Sprawdza co 20 minut w UTC; lekki Gate (<10s) przepuszcza pełny run
-    # wyłącznie w dynamicznym oknie sesji/treningów (dowolny kontynent i strefa czasowa).
-    - cron: "*/20 * * * *"
+    # Sprawdza co 10 minut w UTC; lekki Gate (<10s) przepuszcza pełny run
+    # wyłącznie w dynamicznym oknie sesji/weryfikacji/treningów (dowolny kontynent i strefa czasowa).
+    # Uwaga: cron GitHub Actions miewa jitter (typowo kilka–kilkanaście minut opóźnienia przy obciążeniu),
+    # dlatego wszystkie progi czasowe (start+90m, re-check >=60m, okno do +8h) są ewaluowane względem bieżącego czasu.
+    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       force_sync:
@@ -37,7 +39,10 @@ jobs:
           MONGO_URL: ${{ secrets.MONGO_URL }}
           MONGO_DB_NAME: ${{ secrets.MONGO_DB_NAME || 'FIS_DATA_DB_PROD' }}
           AUTO_RETRAIN_IN_WORKER: "true"
-          SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: "20"
+          SCHEDULER_START_DELAY_MINUTES: "90"
+          SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: "10"
+          SCHEDULER_POST_WINDOW_HOURS: "8"
+          SCHEDULER_OFFICIAL_RECHECK_MINUTES: "60"
           SCHEDULER_TRAINING_LOOKBACK_HOURS: "28"
           SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES: "60"
         run: |
@@ -72,8 +77,15 @@ jobs:
           MONGO_DB_NAME: ${{ secrets.MONGO_DB_NAME || 'FIS_DATA_DB_PROD' }}
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ESM_AUTH_URL: ${{ secrets.ESM_AUTH_URL }}
+          ESM_DATA_URL: ${{ secrets.ESM_DATA_URL }}
+          CONFIG_EMAIL: ${{ secrets.CONFIG_EMAIL }}
+          CONFIG_PASS: ${{ secrets.CONFIG_PASS }}
           AUTO_RETRAIN_IN_WORKER: "true"
-          SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: "20"
+          SCHEDULER_START_DELAY_MINUTES: "90"
+          SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: "10"
+          SCHEDULER_POST_WINDOW_HOURS: "8"
+          SCHEDULER_OFFICIAL_RECHECK_MINUTES: "60"
           SCHEDULER_TRAINING_LOOKBACK_HOURS: "28"
           SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES: "60"
         run: |

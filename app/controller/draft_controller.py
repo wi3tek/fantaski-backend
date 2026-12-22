@@ -6,6 +6,7 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from pymongo import ReturnDocument
 
 from app.auth import get_current_user
 from app.infrastructure.limiter import limiter
@@ -19,6 +20,7 @@ from app.services.draft_service import (
     _now_iso,
     build_draft_tournament_calendar,
     calculate_league_standings,
+    calculate_leagues_my_summary,
     check_user_draft_eligibility,
     create_notification,
     draft_broker,
@@ -266,6 +268,9 @@ async def get_active_athletes_pool(
             "full_name": 1,
             "country_code": 1,
             "price": 1,
+            "previous_price": 1,
+            "price_delta": 1,
+            "price_updated_at": 1,
             "wc_points": 1,
             "competitor_id_from_url": 1,
         },
@@ -297,6 +302,9 @@ async def get_active_athletes_pool(
             "full_name": name,
             "country_code": cc,
             "price": a.get("price"),
+            "previous_price": a.get("previous_price"),
+            "price_delta": a.get("price_delta"),
+            "price_updated_at": a.get("price_updated_at"),
             "wc_points": wc_clean,
             "wc_season": wc_season,
             "competitor_id_from_url": a.get("competitor_id_from_url"),
@@ -404,7 +412,15 @@ async def list_my_draft_leagues(request: Request, current_user: dict = Depends(g
     for lg in leagues:
         await ensure_league_invite_code(db, lg)
 
-    serialized = [serialize_league(lg) for lg in leagues]
+    summaries = await calculate_leagues_my_summary(db, leagues, uid)
+    serialized = []
+    for lg in leagues:
+        item = serialize_league(lg)
+        summary = summaries.get(item["id"])
+        if summary is not None:
+            item["my_rank"] = summary["my_rank"]
+            item["my_points"] = summary["my_points"]
+        serialized.append(item)
     return {
         "eligibility": {
             "eligible": eligible,
@@ -1111,14 +1127,19 @@ async def make_draft_pick(
             })
             break
 
-    await mark_turn_notifications_read(db, uid, str(lid))
-
     next_idx = curr_idx + 1
     total_picks = n_players * picks_per_player
+    pick_filter = {
+        "_id": lid,
+        "status": "ACTIVE_DRAFT",
+        "current_pick_index": curr_idx,
+        "current_turn_user_id": uid,
+        "participants.picks.fis_code": {"$ne": athlete["fis_code"]},
+    }
 
     if next_idx >= total_picks:
-        await db["draft_leagues"].update_one(
-            {"_id": lid},
+        updated_league = await db["draft_leagues"].find_one_and_update(
+            pick_filter,
             {
                 "$set": {
                     "status": "DRAFT_FINISHED",
@@ -1129,21 +1150,28 @@ async def make_draft_pick(
                     "updated_at": now,
                 }
             },
+            return_document=ReturnDocument.AFTER,
         )
-        for p in participants:
+        if not updated_league:
+            raise HTTPException(
+                status_code=409,
+                detail="Ten wybór nie mógł zostać zapisany — stan draftu uległ zmianie lub zawodnik został już wybrany. Odśwież widok.",
+            )
+        await mark_turn_notifications_read(db, uid, str(lid))
+        for p in updated_league.get("participants") or participants:
             await create_notification(
                 db=db,
                 user_id=p["user_id"],
                 notif_type="DRAFT_COMPLETED",
                 title="Draft zakończony!",
-                message=f"Wszyscy gracze w lidze '{league.get('name')}' wybrali po {picks_per_player} zawodników. Gospodarz może teraz kliknąć 'Rozpocznij Ligę'.",
+                message=f"Wszyscy gracze w lidze '{updated_league.get('name')}' wybrali po {picks_per_player} zawodników. Gospodarz może teraz kliknąć 'Rozpocznij Ligę'.",
                 league_id=str(lid),
             )
     else:
         next_user_id = get_snake_turn_user_id(order_ids, next_idx)
         next_round = (next_idx // n_players) + 1
-        await db["draft_leagues"].update_one(
-            {"_id": lid},
+        updated_league = await db["draft_leagues"].find_one_and_update(
+            pick_filter,
             {
                 "$set": {
                     "participants": participants,
@@ -1152,21 +1180,27 @@ async def make_draft_pick(
                     "updated_at": now,
                 }
             },
+            return_document=ReturnDocument.AFTER,
         )
+        if not updated_league:
+            raise HTTPException(
+                status_code=409,
+                detail="Ten wybór nie mógł zostać zapisany — stan draftu uległ zmianie lub zawodnik został już wybrany. Odśwież widok.",
+            )
+        await mark_turn_notifications_read(db, uid, str(lid))
         if next_user_id:
             await create_notification(
                 db=db,
                 user_id=next_user_id,
                 notif_type="DRAFT_TURN",
                 title="Twoja kolej w Drafcie!",
-                message=f"W lidze '{league.get('name')}' nadszedł Twój ruch (Runda {next_round}/{picks_per_player}). Ostatni wybór: {athlete.get('full_name')}.",
+                message=f"W lidze '{updated_league.get('name')}' nadszedł Twój ruch (Runda {next_round}/{picks_per_player}). Ostatni wybór: {athlete.get('full_name')}.",
                 league_id=str(lid),
             )
 
-    fresh = await db["draft_leagues"].find_one({"_id": lid})
-    publish_league_refresh_to_participants(fresh)
-    standings_data = await calculate_league_standings(db, fresh)
-    return serialize_league(fresh, standings_data)
+    publish_league_refresh_to_participants(updated_league)
+    standings_data = await calculate_league_standings(db, updated_league)
+    return serialize_league(updated_league, standings_data)
 
 
 @router.post("/leagues/{league_id}/launch-league")

@@ -104,13 +104,22 @@ async def get_athletes_list(
     sort_field = filters.sort_by if filters.sort_by in ALLOWED_ATHLETE_SORT_FIELDS else "full_name"
     sort_dir = filters.sort_order if filters.sort_order in [1, -1] else 1
 
-    cursor = db["athletes"].find(query).sort(sort_field, sort_dir).skip(filters.skip).limit(filters.limit)
+    cursor = (
+        db["athletes"]
+        .find(query, {"price_history": 0})
+        .sort(sort_field, sort_dir)
+        .skip(filters.skip)
+        .limit(filters.limit)
+    )
     athletes = await cursor.to_list(length=filters.limit)
 
     for athlete in athletes:
         if "_id" in athlete:
             athlete["_id"] = str(athlete["_id"])
         athlete["flagUrl"] = dictionaries.get_flag_url(athlete.get("country_code"))
+        athlete.setdefault("previous_price", None)
+        athlete.setdefault("price_delta", None)
+        athlete.setdefault("price_updated_at", None)
 
     return athletes
 

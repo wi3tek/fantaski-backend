@@ -10,6 +10,7 @@ from app.infrastructure.cache import get_cached_value, set_cached_value
 from app.services.auth_service import Role, is_pro_role
 from app.services.prediction.calendar_service import parse_date_range_end, parse_date_range_start
 from app.services.scrapers.scraper import fetch_fis_calendar
+from app.services.scrapers.sync_coordinator import run_in_scraper_executor
 
 ALLOWED_DRAFT_CATEGORIES = {
     "WC",
@@ -237,7 +238,7 @@ async def _fetch_raw_fis_calendar_cached(season: str, db_cat: str) -> List[Dict[
     cached = get_cached_value("medium", cache_key)
     if cached is not None:
         return cached
-    raw = await asyncio.to_thread(
+    raw = await run_in_scraper_executor(
         fetch_fis_calendar,
         seasoncode=season,
         categorycode=db_cat,
@@ -246,7 +247,7 @@ async def _fetch_raw_fis_calendar_cached(season: str, db_cat: str) -> List[Dict[
         eventselection="actual",
     )
     if not raw:
-        raw = await asyncio.to_thread(
+        raw = await run_in_scraper_executor(
             fetch_fis_calendar,
             seasoncode=season,
             categorycode=db_cat,
@@ -760,7 +761,7 @@ async def calculate_league_standings(db, league: Dict[str, Any]) -> Dict[str, An
             "results_data.is_cancelled": {"$ne": True},
             "results_data.results.0": {"$exists": True},
         },
-        {"_id": 1, "event_place": 1, "date": 1, "category_code": 1, "results_data.results": 1},
+        {"_id": 1, "event_place": 1, "date": 1, "category_code": 1, "event_country": 1, "hillSize": 1, "hillType": 1, "results_data.results": 1},
     ).sort("date", 1).to_list(length=300)
 
     points_by_fis: Dict[str, float] = {}
@@ -798,6 +799,9 @@ async def calculate_league_standings(db, league: Dict[str, Any]) -> Dict[str, An
             "id": sid,
             "event_place": s_place,
             "date": s_date,
+            "country": str(s.get("event_country") or "").strip(),
+            "hill_size": s.get("hillSize") if s.get("hillSize") is not None else None,
+            "hill_type": str(s.get("hillType") or "").strip(),
         })
 
         results = (s.get("results_data") or {}).get("results") or []
@@ -877,6 +881,100 @@ async def calculate_league_standings(db, league: Dict[str, Any]) -> Dict[str, An
         "counted_competitions": counted_competitions,
         "excluded_competitions": excluded_competitions,
     }
+
+
+async def calculate_leagues_my_summary(
+    db,
+    leagues: List[Dict[str, Any]],
+    user_id: str,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Oblicza lekkie podsumowanie (my_rank, my_points) dla aktywnych/zakończonych lig użytkownika
+    w jednym zapytaniu per unikalna para (season, db_cat), eliminując N+1 w hubie Draftu.
+    """
+    targets = [lg for lg in leagues if lg.get("status") in {"LEAGUE_ACTIVE", "COMPLETED"}]
+    if not targets:
+        return {}
+
+    sessions_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    unique_keys: Set[Tuple[str, str]] = set()
+    for lg in targets:
+        season = str(lg.get("season") or DEFAULT_DRAFT_SEASON)
+        category_code = str(lg.get("category_code") or "WC").strip().upper()
+        db_cat = get_db_category_for_tournament(category_code)
+        unique_keys.add((season, db_cat))
+
+    for season, db_cat in unique_keys:
+        sessions_cache[(season, db_cat)] = await db["sessions"].find(
+            {
+                "season": {"$in": _season_query_values(season)},
+                "category_code": db_cat,
+                "session_type": "COMPETITION",
+                "results_data.is_cancelled": {"$ne": True},
+                "results_data.results.0": {"$exists": True},
+            },
+            {
+                "_id": 1,
+                "date": 1,
+                "event_place": 1,
+                "category_code": 1,
+                "results_data.results.fis_code": 1,
+                "results_data.results.competition_points": 1,
+            },
+        ).to_list(length=300)
+
+    summaries: Dict[str, Dict[str, Any]] = {}
+    for lg in targets:
+        season = str(lg.get("season") or DEFAULT_DRAFT_SEASON)
+        category_code = str(lg.get("category_code") or "WC").strip().upper()
+        db_cat = get_db_category_for_tournament(category_code)
+        scoring_from_date = str(lg.get("scoring_from_date") or "").strip()
+        scoring_to_date = str(lg.get("scoring_to_date") or "").strip()
+
+        points_by_fis: Dict[str, float] = {}
+        for s in sessions_cache.get((season, db_cat), []):
+            if not matches_draft_tournament(s, season, category_code):
+                continue
+            s_date = str(s.get("date") or "")[:10]
+            if scoring_from_date and s_date and s_date < scoring_from_date:
+                continue
+            if scoring_to_date and s_date and s_date > scoring_to_date:
+                continue
+            for r in (s.get("results_data") or {}).get("results") or []:
+                fis = r.get("fis_code")
+                if fis is None:
+                    continue
+                cp = r.get("competition_points")
+                pts = float(cp) if isinstance(cp, (int, float)) else 0.0
+                if pts > 0:
+                    fk = str(fis).strip()
+                    points_by_fis[fk] = points_by_fis.get(fk, 0.0) + pts
+
+        rows = []
+        for p in lg.get("participants") or []:
+            if p.get("status") != "ACCEPTED":
+                continue
+            total_pts = 0.0
+            for pk in p.get("picks") or []:
+                total_pts += points_by_fis.get(str(pk.get("fis_code")), 0.0)
+            clean_pts = int(total_pts) if total_pts.is_integer() else round(total_pts, 1)
+            rows.append({
+                "user_id": str(p.get("user_id") or ""),
+                "name": str(p.get("name") or ""),
+                "draft_order": p.get("draft_order", 0),
+                "total_points": clean_pts,
+            })
+
+        rows.sort(key=lambda x: (-x["total_points"], x["draft_order"], x["name"].lower()))
+        for idx, row in enumerate(rows):
+            if row["user_id"] == user_id:
+                summaries[str(lg["_id"])] = {
+                    "my_rank": idx + 1,
+                    "my_points": row["total_points"],
+                }
+                break
+
+    return summaries
 
 
 def serialize_league(

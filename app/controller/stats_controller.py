@@ -299,7 +299,7 @@ async def refresh_single_session(
 
         has_results = bool((session.get("results_data") or {}).get("results"))
         _apply_effective_cancellation(session, has_results)
-        session["last_checked"] = datetime.datetime.utcnow()
+        session["last_checked"] = datetime.datetime.now(datetime.timezone.utc)
         session["scrape_status"] = "OK"
         if has_results:
             session["auto_refresh_exhausted"] = True

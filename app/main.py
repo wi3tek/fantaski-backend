@@ -15,8 +15,7 @@ from slowapi.errors import RateLimitExceeded
 from fastapi import Request
 from app.config import settings
 from app.infrastructure.limiter import limiter
-import csv
-from pathlib import Path
+from app.services.dictionaries.country_loader import load_countries_dict
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 import logging
@@ -77,27 +76,10 @@ def load_dictionaries():
         }
     }
 
-    # Ładowanie krajów z pliku CSV
-    csv_path = Path(__file__).resolve().parent / "dictionaries" / "codes.csv"
-    if csv_path.exists():
-        with open(csv_path, mode="r", encoding="windows-1250") as f:
-            reader = csv.DictReader(f, delimiter=";")
-            for row in reader:
-                ioc = row.get("IOC", "").strip().upper()
-                iso2 = row.get("ISO-2", "").strip()
-                name_pl = row.get("PL", "").strip()
-                name_eng = row.get("NAME_ENG", "").strip()  # Wyciągamy angielską nazwę z CSV
-
-                if ioc:
-                    dictionaries["countries"][ioc] = {
-                        "ioc": ioc,
-                        "iso2": iso2,
-                        "pl": name_pl,
-                        "eng": name_eng
-                    }
+    # Ładowanie krajów z pliku CSV (lekki helper współdzielony z workerem)
+    dictionaries["countries"] = load_countries_dict()
+    if dictionaries["countries"]:
         print(f" Loaded {len(dictionaries['countries'])} countries with PL/ENG names from CSV.")
-    else:
-        print(f"⚠️ Nie znaleziono pliku słownika krajów pod ścieżką: {csv_path}")
 
     return dictionaries
 
