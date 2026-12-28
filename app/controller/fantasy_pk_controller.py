@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
@@ -36,6 +36,7 @@ from app.services.fantasy_pk.league_service import (
 )
 from app.services.fantasy_pk.pricing_engine import seed_pk_prices, update_pk_prices_for_session
 from app.services.fantasy_pk.scoring_service import ensure_clubs_locked_for_gameweek, score_gameweek
+from app.services.fantasy_pk.settings_service import get_effective_pk_settings, update_pk_settings
 from app.services.season_utils import get_current_fis_season_code
 
 router = APIRouter(prefix="/fantasy-pk", tags=["Fantasy PK (BETA)"])
@@ -73,16 +74,23 @@ class RecalculatePkPricesRequest(BaseModel):
     overwrite_existing: bool = True
 
 
+class UpdatePkSettingsRequest(BaseModel):
+    transfer_policy: str = Field(..., description="1_bank_2 | 2_no_bank | 2_bank_3")
+    bonus_limits: Dict[str, int] = Field(default_factory=dict)
+
+
 @router.get("/config")
 @limiter.limit("120/minute")
 async def get_fantasy_pk_config(request: Request):
-    """Zwraca stan flagi FANTASY_PK_ENABLED oraz podstawowe parametry gry."""
+    """Zwraca stan flagi FANTASY_PK_ENABLED oraz dynamiczne parametry gry."""
     if not settings.FANTASY_PK_ENABLED:
         return {"enabled": False}
+    pk_settings = await get_effective_pk_settings(request.app.database)
     return {
         "enabled": True,
         "beta": True,
         "season": get_current_fis_season_code(),
+        "competition_mode": "per_competition",
         "budget_start": PK_BUDGET_START,
         "price_min": PK_PRICE_MIN,
         "price_max": PK_PRICE_MAX,
@@ -91,9 +99,13 @@ async def get_fantasy_pk_config(request: Request):
         "starters_count": PK_STARTERS_COUNT,
         "bench_count": PK_BENCH_COUNT,
         "max_per_country": PK_MAX_PER_COUNTRY,
-        "free_transfers_per_gw": PK_FREE_TRANSFERS_PER_GW,
+        "transfer_policy": pk_settings["transfer_policy"],
+        "free_transfers_per_gw": pk_settings["free_transfers_per_gw"],
+        "max_banked_transfers": pk_settings["max_banked_transfers"],
+        "bank_enabled": pk_settings["bank_enabled"],
+        "available_transfer_policies": pk_settings["available_policies"],
         "max_private_leagues": PK_MAX_PRIVATE_LEAGUES_PER_USER,
-        "bonus_limits": dict(PK_BONUS_LIMITS),
+        "bonus_limits": dict(pk_settings["bonus_limits"]),
     }
 
 
@@ -287,3 +299,32 @@ async def admin_score_pk_gameweek(
     if res.get("status") == "gameweek_not_found":
         raise HTTPException(status_code=404, detail=f"Nie znaleziono kolejki PK: {gw_id}")
     return res
+
+
+@router.get("/admin/settings", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("30/minute")
+async def admin_get_pk_settings(
+    request: Request,
+    _admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """Zwraca aktualne opcje Fantasy PK (tryb transferów i limity bonusów)."""
+    return await get_effective_pk_settings(request.app.database)
+
+
+@router.put("/admin/settings", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("20/minute")
+async def admin_update_pk_settings(
+    request: Request,
+    payload: UpdatePkSettingsRequest,
+    admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """Aktualizuje opcje Fantasy PK i natychmiast stosuje je w aktywnych klubach."""
+    try:
+        return await update_pk_settings(
+            request.app.database,
+            transfer_policy=payload.transfer_policy,
+            bonus_limits=payload.bonus_limits,
+            updated_by=str(admin.get("email") or admin.get("_id") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))

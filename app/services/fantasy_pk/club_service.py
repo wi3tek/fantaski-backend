@@ -27,12 +27,14 @@ from app.services.fantasy_pk.constants import (
 )
 from app.services.fantasy_pk.gameweek_service import get_editing_window_state, get_pk_gameweeks
 from app.services.fantasy_pk.pricing_engine import seed_pk_prices
+from app.services.fantasy_pk.settings_service import get_effective_pk_settings
 from app.services.fantasy_pk.scoring_service import (
     ensure_clubs_locked_for_gameweek,
     validate_squad_composition,
 )
 from app.services.prediction.start_list_service import detect_start_list_fis_codes_for_event
 from app.services.recent_form import fetch_recent_form_map
+from app.services.scrapers.schedule_window import parse_utc_datetime
 
 
 def _serialize_dt(val: Any) -> Optional[str]:
@@ -239,6 +241,36 @@ async def get_transfer_market(db) -> Dict[str, Any]:
     return payload
 
 
+def _can_edit_for_next_gw_during_lock(
+    window: Dict[str, Any],
+    club: Optional[Dict[str, Any]],
+    requested_gameweek_id: Optional[str] = None,
+) -> bool:
+    """
+    Pozwala nowym graczom (lub klubom założonym już po deadlinie trwającej kolejki)
+    zbudować/edytować skład od razu — będzie aktywny dopiero od `next_upcoming_gw`.
+    """
+    if requested_gameweek_id:
+        return False
+    next_gw = window.get("next_upcoming_gw")
+    if next_gw is None:
+        return False
+    if not window.get("is_locked"):
+        return True
+    active_locked_gw = window.get("active_locked_gw")
+    if active_locked_gw is None:
+        return False
+    if club is None:
+        return True
+    if club.get("locked_snapshot_by_gw"):
+        return False
+    locked_dl = parse_utc_datetime(active_locked_gw.get("deadline_utc"))
+    club_created = parse_utc_datetime(club.get("created_at"))
+    if locked_dl is not None and club_created is not None and club_created > locked_dl:
+        return True
+    return False
+
+
 async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any]:
     """Zwraca szczegóły klubu zalogowanego użytkownika (lub has_club=False)."""
     uid = str(current_user["_id"])
@@ -246,18 +278,26 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
     await _ensure_locked_gameweeks_processed(db, window["gameweeks"])
 
     club = await db["pk_clubs"].find_one({"user_id": uid})
+    pk_settings = await get_effective_pk_settings(db)
+    dyn_bonus_limits = dict(pk_settings["bonus_limits"])
     next_gw = window.get("next_upcoming_gw")
     active_locked_gw = window.get("active_locked_gw")
+    can_edit_club = _can_edit_for_next_gw_during_lock(window, club)
 
     if not club:
         return {
             "has_club": False,
             "club": None,
             "is_locked": window["is_locked"],
+            "can_edit_club": can_edit_club,
             "lock_reason": window["reason"],
             "next_gameweek": _serialize_gw(next_gw) if next_gw else None,
             "active_locked_gameweek": _serialize_gw(active_locked_gw) if active_locked_gw else None,
-            "bonus_limits": dict(PK_BONUS_LIMITS),
+            "bonus_limits": dyn_bonus_limits,
+            "transfer_policy": pk_settings["transfer_policy"],
+            "free_transfers_per_gw": pk_settings["free_transfers_per_gw"],
+            "max_banked_transfers": pk_settings["max_banked_transfers"],
+            "bank_enabled": pk_settings["bank_enabled"],
         }
 
     starters = [fc for fc in (normalize_fis_code(x) for x in (club.get("starters") or [])) if fc is not None]
@@ -308,7 +348,7 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
         for key in PK_ALLOWED_BONUSES
     }
     bonuses_remaining = {
-        key: max(0, PK_BONUS_LIMITS[key] - bonuses_used[key])
+        key: max(0, dyn_bonus_limits[key] - bonuses_used[key])
         for key in PK_ALLOWED_BONUSES
     }
 
@@ -347,7 +387,7 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
             "active_bonus": club.get("active_bonus"),
             "bonuses_used": bonuses_used,
             "bonuses_remaining": bonuses_remaining,
-            "free_transfers_available": int(club.get("free_transfers_available", PK_FREE_TRANSFERS_PER_GW)),
+            "free_transfers_available": int(club.get("free_transfers_available", pk_settings["free_transfers_per_gw"])),
             "unlimited_transfers": not has_played_gw,
             "transfers_used_this_gw": transfers_used_this_gw,
             "gw_start_squad": gw_start_squad or all_8,
@@ -361,6 +401,7 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
         },
         "history": history,
         "is_locked": window["is_locked"],
+        "can_edit_club": can_edit_club,
         "lock_reason": window["reason"],
         "next_gameweek": _serialize_gw(next_gw) if next_gw else None,
         "active_locked_gameweek": _serialize_gw(active_locked_gw) if active_locked_gw else None,
@@ -369,7 +410,11 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
             "source_label": start_list_info["source_label"],
             "count": len(start_codes),
         },
-        "bonus_limits": dict(PK_BONUS_LIMITS),
+        "bonus_limits": dyn_bonus_limits,
+        "transfer_policy": pk_settings["transfer_policy"],
+        "free_transfers_per_gw": pk_settings["free_transfers_per_gw"],
+        "max_banked_transfers": pk_settings["max_banked_transfers"],
+        "bank_enabled": pk_settings["bank_enabled"],
     }
 
 
@@ -393,7 +438,11 @@ async def save_my_club(
     window = await get_editing_window_state(db, requested_gameweek_id=gameweek_id)
     await _ensure_locked_gameweeks_processed(db, window["gameweeks"])
 
-    if window["is_locked"]:
+    existing = await db["pk_clubs"].find_one({"user_id": uid})
+    can_edit_club = _can_edit_for_next_gw_during_lock(
+        window, existing, requested_gameweek_id=gameweek_id
+    )
+    if window["is_locked"] and not can_edit_club:
         raise HTTPException(status_code=409, detail=window["reason"])
 
     clean_name = " ".join(str(name or "").strip().split())
@@ -415,7 +464,6 @@ async def save_my_club(
     if await db["pk_athletes_prices"].count_documents({}, limit=1) == 0:
         await seed_pk_prices(db)
 
-    existing = await db["pk_clubs"].find_one({"user_id": uid})
     old_8: List[int] = []
     if existing:
         old_8 = [
@@ -462,6 +510,11 @@ async def save_my_club(
         norm_captain = norm_starters[0]
 
     now = utc_now()
+    pk_settings = await get_effective_pk_settings(db)
+    dyn_bonus_limits = dict(pk_settings["bonus_limits"])
+    dyn_per_gw = int(pk_settings["free_transfers_per_gw"])
+    dyn_max_bank = int(pk_settings["max_banked_transfers"])
+    dyn_bank_enabled = bool(pk_settings["bank_enabled"])
     next_gw = window["next_upcoming_gw"]
     target_gw_id = str(next_gw["_id"])
 
@@ -470,10 +523,10 @@ async def save_my_club(
             key: int((existing.get("bonuses_used") or {}).get(key, 0))
             for key in PK_ALLOWED_BONUSES
         }
-        if clean_bonus is not None and bonuses_used[clean_bonus] >= PK_BONUS_LIMITS[clean_bonus]:
+        if clean_bonus is not None and bonuses_used[clean_bonus] >= dyn_bonus_limits[clean_bonus]:
             raise HTTPException(
                 status_code=400,
-                detail=f"Wykorzystano już wszystkie użycia bonusu {clean_bonus} ({PK_BONUS_LIMITS[clean_bonus]}/{PK_BONUS_LIMITS[clean_bonus]}).",
+                detail=f"Wykorzystano już wszystkie użycia bonusu {clean_bonus} ({bonuses_used[clean_bonus]}/{dyn_bonus_limits[clean_bonus]}).",
             )
 
         has_played_gw = bool(existing.get("locked_snapshot_by_gw"))
@@ -486,8 +539,9 @@ async def save_my_club(
                     detail=f"Koszt składu ({new_cost:.1f} mln) przekracza budżet startowy {PK_BUDGET_START:.1f} mln.",
                 )
             bank_balance = round_pk_money(PK_BUDGET_START - new_cost)
-            free_transfers = PK_FREE_TRANSFERS_PER_GW
+            free_transfers = dyn_per_gw
             gw_start_map = dict(existing.get("gw_start_squad_by_gw") or {})
+            gw_ft_start_map = dict(existing.get("gw_free_transfers_start_by_gw") or {})
         else:
             old_bank = round_pk_money(float(existing.get("bank_balance", 0.0)))
             old_value = round_pk_money(sum(price_map.get(fc, 0.1) for fc in old_8))
@@ -500,24 +554,36 @@ async def save_my_club(
             bank_balance = round_pk_money(available_funds - new_cost)
 
             gw_start_map = dict(existing.get("gw_start_squad_by_gw") or {})
+            gw_ft_start_map = dict(existing.get("gw_free_transfers_start_by_gw") or {})
             if target_gw_id not in gw_start_map:
                 gw_start_map[target_gw_id] = list(old_8)
+            if target_gw_id not in gw_ft_start_map:
+                raw_start_ft = int(existing.get("free_transfers_available", dyn_per_gw))
+                gw_ft_start_map[target_gw_id] = (
+                    min(dyn_max_bank, max(dyn_per_gw, raw_start_ft)) if dyn_bank_enabled else dyn_per_gw
+                )
+
+            allowed_for_gw = (
+                min(dyn_max_bank, max(dyn_per_gw, int(gw_ft_start_map[target_gw_id])))
+                if dyn_bank_enabled
+                else dyn_per_gw
+            )
             baseline_8 = [
                 fc for fc in (normalize_fis_code(x) for x in gw_start_map[target_gw_id]) if fc is not None
             ]
             transfers_used = len(set(all_8) - set(baseline_8))
-            if clean_bonus != PK_BONUS_WILDCARD and transfers_used > PK_FREE_TRANSFERS_PER_GW:
+            if clean_bonus != PK_BONUS_WILDCARD and transfers_used > allowed_for_gw:
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        f"Przekroczono limit {PK_FREE_TRANSFERS_PER_GW} darmowych transferów w tej kolejce "
+                        f"Przekroczono limit {allowed_for_gw} darmowych transferów w tej kolejce "
                         f"(zmieniono {transfers_used} skoczków). Aktywuj Dziką Kartę, aby wykonać więcej transferów."
                     ),
                 )
             free_transfers = (
-                PK_FREE_TRANSFERS_PER_GW
+                allowed_for_gw
                 if clean_bonus == PK_BONUS_WILDCARD
-                else max(0, PK_FREE_TRANSFERS_PER_GW - transfers_used)
+                else max(0, allowed_for_gw - transfers_used)
             )
 
         await db["pk_clubs"].update_one(
@@ -532,6 +598,7 @@ async def save_my_club(
                     "free_transfers_available": free_transfers,
                     "bank_balance": bank_balance,
                     "gw_start_squad_by_gw": gw_start_map,
+                    "gw_free_transfers_start_by_gw": gw_ft_start_map,
                     "updated_at": now,
                 }
             },
@@ -552,7 +619,7 @@ async def save_my_club(
             "captain_fis_code": norm_captain,
             "active_bonus": clean_bonus,
             "bonuses_used": {key: 0 for key in PK_ALLOWED_BONUSES},
-            "free_transfers_available": PK_FREE_TRANSFERS_PER_GW,
+            "free_transfers_available": dyn_per_gw,
             "bank_balance": bank_balance,
             "total_points": 0,
             "best_gameweek_points": 0,
@@ -560,6 +627,7 @@ async def save_my_club(
             "updated_at": now,
             "locked_snapshot_by_gw": {},
             "gw_start_squad_by_gw": {},
+            "gw_free_transfers_start_by_gw": {},
         }
         try:
             await db["pk_clubs"].insert_one(doc)

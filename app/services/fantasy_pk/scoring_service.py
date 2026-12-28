@@ -18,6 +18,7 @@ from app.services.fantasy_pk.constants import (
 )
 from app.services.fantasy_pk.gameweek_service import sync_pk_gameweeks_from_sessions
 from app.services.fantasy_pk.pricing_engine import update_pk_prices_for_session
+from app.services.fantasy_pk.settings_service import compute_next_gw_free_transfers, get_effective_pk_settings
 from app.services.recent_form import _normalize_rank
 from app.services.scrapers.schedule_window import parse_utc_datetime
 
@@ -182,6 +183,7 @@ async def ensure_clubs_locked_for_gameweek(db, gw_doc: Dict[str, Any]) -> int:
     ).to_list(length=5000)
 
     locked_count = 0
+    pk_settings = await get_effective_pk_settings(db)
     for club in clubs:
         active_bonus = club.get("active_bonus")
         if active_bonus not in PK_ALLOWED_BONUSES:
@@ -195,11 +197,14 @@ async def ensure_clubs_locked_for_gameweek(db, gw_doc: Dict[str, Any]) -> int:
             "locked_at": now,
         }
 
+        remaining_before = int(club.get("free_transfers_available", pk_settings["free_transfers_per_gw"]))
+        next_free_transfers = compute_next_gw_free_transfers(pk_settings, remaining_before)
+
         update_doc: Dict[str, Any] = {
             "$set": {
                 snap_field: snapshot,
                 "active_bonus": None,
-                "free_transfers_available": PK_FREE_TRANSFERS_PER_GW,
+                "free_transfers_available": next_free_transfers,
                 "updated_at": now,
             }
         }

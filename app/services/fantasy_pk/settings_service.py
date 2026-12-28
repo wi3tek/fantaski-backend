@@ -1,0 +1,200 @@
+from typing import Any, Dict, Optional
+
+from app.infrastructure.cache import clear_cache
+from app.services.fantasy_pk.constants import (
+    PK_ALLOWED_BONUSES,
+    PK_BONUS_LIMITS,
+    PK_FREE_TRANSFERS_PER_GW,
+    normalize_fis_code,
+    utc_now,
+)
+
+PK_SETTINGS_DOC_ID = "fantasy_pk_settings"
+
+PK_TRANSFER_POLICIES: Dict[str, Dict[str, Any]] = {
+    "1_bank_2": {
+        "key": "1_bank_2",
+        "free_transfers_per_gw": 1,
+        "max_banked_transfers": 2,
+        "bank_enabled": True,
+    },
+    "2_no_bank": {
+        "key": "2_no_bank",
+        "free_transfers_per_gw": 2,
+        "max_banked_transfers": 2,
+        "bank_enabled": False,
+    },
+    "2_bank_3": {
+        "key": "2_bank_3",
+        "free_transfers_per_gw": 2,
+        "max_banked_transfers": 3,
+        "bank_enabled": True,
+    },
+}
+
+DEFAULT_PK_TRANSFER_POLICY = "2_no_bank"
+
+
+def _normalize_bonus_limits(raw: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    out: Dict[str, int] = dict(PK_BONUS_LIMITS)
+    if not isinstance(raw, dict):
+        return out
+    for key in PK_ALLOWED_BONUSES:
+        if key not in raw or raw[key] is None:
+            continue
+        try:
+            val = int(raw[key])
+        except (TypeError, ValueError):
+            continue
+        out[key] = max(0, min(50, val))
+    return out
+
+
+def _normalize_policy_key(raw: Optional[str]) -> str:
+    key = str(raw or "").strip()
+    if key in PK_TRANSFER_POLICIES:
+        return key
+    return DEFAULT_PK_TRANSFER_POLICY
+
+
+def compute_next_gw_free_transfers(
+    pk_settings: Dict[str, Any],
+    remaining_before_lock: int,
+) -> int:
+    """
+    Wylicza liczbę darmowych transferów na kolejny konkurs po zablokowaniu obecnego:
+    - `2_no_bank`: zawsze 2 (bez kumulacji)
+    - `1_bank_2`: min(2, max(0, pozostałe) + 1)
+    - `2_bank_3`: min(3, max(0, pozostałe) + 2)
+    """
+    per_gw = int(pk_settings.get("free_transfers_per_gw", PK_FREE_TRANSFERS_PER_GW))
+    max_bank = int(pk_settings.get("max_banked_transfers", per_gw))
+    if not pk_settings.get("bank_enabled"):
+        return per_gw
+    rem = max(0, int(remaining_before_lock or 0))
+    return min(max_bank, rem + per_gw)
+
+
+async def get_effective_pk_settings(db) -> Dict[str, Any]:
+    """Zwraca dynamiczne ustawienia Fantasy PK z `system_events._id = 'fantasy_pk_settings'`."""
+    doc: Optional[Dict[str, Any]] = None
+    if db is not None:
+        doc = await db["system_events"].find_one({"_id": PK_SETTINGS_DOC_ID})
+
+    policy_key = _normalize_policy_key(doc.get("transfer_policy") if doc else None)
+    policy = PK_TRANSFER_POLICIES[policy_key]
+    bonus_limits = _normalize_bonus_limits(doc.get("bonus_limits") if doc else None)
+
+    return {
+        "transfer_policy": policy_key,
+        "free_transfers_per_gw": int(policy["free_transfers_per_gw"]),
+        "max_banked_transfers": int(policy["max_banked_transfers"]),
+        "bank_enabled": bool(policy["bank_enabled"]),
+        "bonus_limits": bonus_limits,
+        "available_policies": list(PK_TRANSFER_POLICIES.keys()),
+        "updated_at": doc.get("updated_at").isoformat() if doc and hasattr(doc.get("updated_at"), "isoformat") else None,
+        "updated_by": doc.get("updated_by") if doc else None,
+    }
+
+
+async def update_pk_settings(
+    db,
+    *,
+    transfer_policy: str,
+    bonus_limits: Dict[str, int],
+    updated_by: str = "",
+) -> Dict[str, Any]:
+    """
+    Zapisuje nowe ustawienia Fantasy PK, czyści cache i natychmiast przelicza
+    dostępne darmowe transfery w `pk_clubs` zgodnie z nową polityką.
+    """
+    policy_key = _normalize_policy_key(transfer_policy)
+    if str(transfer_policy or "").strip() not in PK_TRANSFER_POLICIES:
+        raise ValueError(
+            f"Nieznana polityka transferów '{transfer_policy}'. Dozwolone: {', '.join(PK_TRANSFER_POLICIES.keys())}."
+        )
+    norm_limits = _normalize_bonus_limits(bonus_limits)
+    now = utc_now()
+
+    await db["system_events"].update_one(
+        {"_id": PK_SETTINGS_DOC_ID},
+        {
+            "$set": {
+                "transfer_policy": policy_key,
+                "bonus_limits": norm_limits,
+                "updated_at": now,
+                "updated_by": str(updated_by or "").strip(),
+            }
+        },
+        upsert=True,
+    )
+
+    effective = await get_effective_pk_settings(db)
+    per_gw = int(effective["free_transfers_per_gw"])
+    max_bank = int(effective["max_banked_transfers"])
+    bank_enabled = bool(effective["bank_enabled"])
+
+    # Natychmiast zastosuj nową politykę transferów do istniejących klubów (na niezablokowane okno)
+    from app.services.fantasy_pk.gameweek_service import get_editing_window_state
+
+    window = await get_editing_window_state(db)
+    next_gw = window.get("next_upcoming_gw")
+    next_gw_id = str(next_gw["_id"]) if next_gw else None
+
+    clubs = await db["pk_clubs"].find(
+        {},
+        {
+            "_id": 1,
+            "starters": 1,
+            "bench": 1,
+            "free_transfers_available": 1,
+            "gw_start_squad_by_gw": 1,
+            "gw_free_transfers_start_by_gw": 1,
+            "locked_snapshot_by_gw": 1,
+        },
+    ).to_list(length=5000)
+
+    updated_clubs = 0
+    for club in clubs:
+        has_played = bool(club.get("locked_snapshot_by_gw"))
+        if not has_played:
+            new_ft = per_gw
+            await db["pk_clubs"].update_one(
+                {"_id": club["_id"]},
+                {"$set": {"free_transfers_available": new_ft, "updated_at": now}},
+            )
+            updated_clubs += 1
+            continue
+
+        cur_codes = [
+            fc for fc in (normalize_fis_code(x) for x in (list(club.get("starters") or []) + list(club.get("bench") or [])))
+            if fc is not None
+        ]
+        used_this_gw = 0
+        if next_gw_id:
+            baseline_raw = (club.get("gw_start_squad_by_gw") or {}).get(next_gw_id)
+            if isinstance(baseline_raw, list) and baseline_raw:
+                base_codes = [fc for fc in (normalize_fis_code(x) for x in baseline_raw) if fc is not None]
+                used_this_gw = len(set(cur_codes) - set(base_codes))
+
+        if bank_enabled:
+            stored_ft = int(club.get("free_transfers_available", per_gw))
+            # Zachowaj ewentualny bank (do nowego limitu), ale daj przynajmniej per_gw - used
+            base_budget = max(per_gw, min(max_bank, stored_ft + used_this_gw))
+            new_ft = max(0, min(max_bank, base_budget - used_this_gw))
+            set_fields: Dict[str, Any] = {"free_transfers_available": new_ft, "updated_at": now}
+            if next_gw_id:
+                set_fields[f"gw_free_transfers_start_by_gw.{next_gw_id}"] = base_budget
+        else:
+            new_ft = max(0, per_gw - used_this_gw)
+            set_fields = {"free_transfers_available": new_ft, "updated_at": now}
+            if next_gw_id:
+                set_fields[f"gw_free_transfers_start_by_gw.{next_gw_id}"] = per_gw
+
+        await db["pk_clubs"].update_one({"_id": club["_id"]}, {"$set": set_fields})
+        updated_clubs += 1
+
+    clear_cache("short")
+    clear_cache("medium")
+    effective["updated_clubs_count"] = updated_clubs
+    return effective

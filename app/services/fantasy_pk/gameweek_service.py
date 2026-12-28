@@ -115,24 +115,34 @@ async def sync_pk_gameweeks_from_sessions(
         .to_list(length=500)
     )
 
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    grouped: Dict[str, Dict[str, Any]] = {}
+    qua_by_event_date: Dict[tuple[str, str], List[datetime.datetime]] = {}
+
     for sess in sessions:
         sid = str(sess.get("_id") or "")
         if not sid or _TRAINING_SUFFIX_RE.search(sid):
             continue
         if not _is_individual_session(sess):
             continue
+        stype = str(sess.get("session_type") or "").strip().upper()
         event_id = str(sess.get("event_id") or "").strip()
         if not event_id:
             place = str(sess.get("event_place") or "UNKNOWN").strip().lower()
             date_str = str(sess.get("date") or "")[:7]
             event_id = f"{place}_{date_str}"
-        grouped.setdefault(event_id, []).append(sess)
+        date_key = str(sess.get("date") or "")[:10]
+        dl = _session_deadline_utc(sess)
+        if stype == "QUA":
+            if dl is not None:
+                qua_by_event_date.setdefault((event_id, date_key), []).append(dl)
+            continue
+        if stype == "COMPETITION":
+            grouped[sid] = {"comp": sess, "event_id": event_id, "date_key": date_key}
 
     if not grouped:
         return []
 
-    existing_gws = await db["pk_gameweeks"].find({"season": cur_season}).to_list(length=200)
+    existing_gws = await db["pk_gameweeks"].find({"season": cur_season}).to_list(length=300)
     existing_by_id = {str(g["_id"]): g for g in existing_gws}
     now = utc_now()
     cutoff_utc = _get_pk_season_start_utc(season_start_utc)
@@ -146,31 +156,32 @@ async def sync_pk_gameweeks_from_sessions(
     )
 
     ops: List[UpdateOne] = []
-    for event_id, ev_sessions in grouped.items():
-        comp_sessions = [
-            s for s in ev_sessions if str(s.get("session_type") or "").strip().upper() == "COMPETITION"
-        ]
-        if not comp_sessions:
-            continue
+    valid_gw_ids: set[str] = set()
+    for comp_sid, meta in grouped.items():
+        comp_sess = meta["comp"]
+        event_id = meta["event_id"]
+        date_key = meta["date_key"]
 
-        gw_id = f"{cur_season}_{event_id}"
-        deadlines = [dt for dt in (_session_deadline_utc(s) for s in ev_sessions) if dt is not None]
-        if not deadlines:
-            continue
+        # 1 konkurs indywidualny = 1 kolejka PK
+        gw_id = f"{cur_season}_{comp_sid}"
+        valid_gw_ids.add(gw_id)
 
-        deadline_utc = min(deadlines)
-        dates = sorted(str(s.get("date") or "")[:10] for s in ev_sessions if s.get("date"))
-        start_date = dates[0] if dates else deadline_utc.date().isoformat()
-        first_comp = comp_sessions[0]
-        place = str(first_comp.get("event_place") or "UNKNOWN").strip()
-        country = str(first_comp.get("event_country") or "").strip()
-        comp_ids = [str(s["_id"]) for s in comp_sessions]
+        comp_dl = _session_deadline_utc(comp_sess)
+        if comp_dl is None:
+            continue
+        same_day_quas = [dt for dt in qua_by_event_date.get((event_id, date_key), []) if dt <= comp_dl]
+        deadline_utc = min([comp_dl] + same_day_quas) if same_day_quas else comp_dl
+
+        start_date = date_key or deadline_utc.date().isoformat()
+        place = str(comp_sess.get("event_place") or "UNKNOWN").strip()
+        country = str(comp_sess.get("event_country") or "").strip()
+        comp_ids = [comp_sid]
 
         existing = existing_by_id.get(gw_id)
         existing_status = str(existing.get("status") or "").upper() if existing else ""
         processed_at = existing.get("processed_at") if existing else None
 
-        all_comp_finished = all(_is_session_finished_for_scoring(s) for s in comp_sessions)
+        all_comp_finished = _is_session_finished_for_scoring(comp_sess)
         has_eligible_clubs = (
             earliest_club_created_at is not None and earliest_club_created_at <= deadline_utc
         )
@@ -202,6 +213,7 @@ async def sync_pk_gameweeks_from_sessions(
                         "deadline_utc": deadline_utc,
                         "status": status,
                         "session_ids": comp_ids,
+                        "competition_mode": "per_competition",
                         "all_competitions_finished": all_comp_finished,
                         "historical_skipped": historical_skipped,
                         "processed_at": processed_at,
@@ -214,9 +226,23 @@ async def sync_pk_gameweeks_from_sessions(
     if ops:
         await db["pk_gameweeks"].bulk_write(ops, ordered=False)
 
-    return await db["pk_gameweeks"].find({"season": cur_season}).sort([("start_date", 1), ("deadline_utc", 1)]).to_list(
-        length=200
-    )
+    # Usuń wyłącznie przestarzałe weekendowe rekordy bez trybu per_competition, jeśli nie mają wpisów w ledgerze
+    obsolete_ids = [
+        str(g["_id"])
+        for g in existing_gws
+        if str(g["_id"]) not in valid_gw_ids and g.get("competition_mode") != "per_competition"
+    ]
+    if obsolete_ids:
+        used_in_ledger = set(
+            await db["pk_score_ledger"].distinct("gameweek_id", {"gameweek_id": {"$in": obsolete_ids}})
+        )
+        safe_delete_ids = [gid for gid in obsolete_ids if gid not in used_in_ledger]
+        if safe_delete_ids:
+            await db["pk_gameweeks"].delete_many({"_id": {"$in": safe_delete_ids}})
+
+    return await db["pk_gameweeks"].find(
+        {"season": cur_season, "competition_mode": "per_competition"}
+    ).sort([("start_date", 1), ("deadline_utc", 1)]).to_list(length=300)
 
 
 async def ensure_coc_calendar_seeded_if_empty(db, season: Optional[str] = None) -> None:
