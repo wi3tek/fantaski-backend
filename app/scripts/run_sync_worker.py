@@ -26,6 +26,8 @@ from app.services.scrapers.schedule_window import (
     SCHEDULER_START_DELAY_MINUTES,
     SCHEDULER_TRAINING_LOOKBACK_HOURS,
     SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES,
+    TRAINING_PDF_TYPE_REGEX,
+    TRAINING_SESSION_ID_SUFFIX_REGEX,
     TRAINING_WINDOW_OFFSETS,
     WARSAW_TZ,
     evaluate_schedule_window,
@@ -118,11 +120,11 @@ def run_check_only(force: bool = False) -> bool:
 
         pending_trainings = db["sessions"].count_documents(
             {
-                "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
                 "date": {"$in": window_dates},
                 "trainings_processed": {"$ne": True},
                 "documents.type": {
-                    "$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training",
+                    "$regex": TRAINING_PDF_TYPE_REGEX,
                     "$options": "i",
                 },
             }
@@ -227,18 +229,33 @@ def run_check_only(force: bool = False) -> bool:
         should_run = bool(decision["should_run_now"])
         reason = decision["mode"]
 
-        # W oknie przedkonkursowym (dzień X-1, tryb 60m) przy cronie 10m przepuszczamy tylko slot :00..:09
+        # W oknie przedkonkursowym (treningi, -48h..-6h) przy cronie 10m przepuszczamy wg interwału
+        # (np. 20 min -> sloty :00..:09, :20..:29, :40..:49; 30 min -> :00..:09, :30..:39; 60 min -> :00..:09).
+        # Ponieważ okno działa wyłącznie gdy istnieją sesje w [-48h, +8h], obejmuje też USA/Japonię.
+        training_poll_min = max(
+            10,
+            int(os.getenv("SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES", str(SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES))),
+        )
         if (
             should_run
-            and reason == "training_day_60m"
-            and now_pl.minute >= 10
+            and reason.startswith("training_day_")
             and not needs_retrain
             and not esm_retry_due
             and not esm_daily_due
             and not calendar_sync_due
         ):
-            should_run = False
-            reason = "training_day_60m_throttled"
+            m = now_pl.minute
+            if training_poll_min >= 50:
+                slot_allowed = m < 10
+            elif training_poll_min >= 25:
+                slot_allowed = m < 10 or (30 <= m < 40)
+            elif training_poll_min >= 15:
+                slot_allowed = m < 10 or (20 <= m < 30) or (40 <= m < 50)
+            else:
+                slot_allowed = True
+            if not slot_allowed:
+                should_run = False
+                reason = f"{reason}_throttled"
 
         if not should_run and calendar_sync_due:
             should_run = True

@@ -17,6 +17,8 @@ from app.config import DEFAULT_HEADERS
 from app.services.scrapers.data_validation import validate_session_payload
 from app.services.scrapers.results_job_manager import generate_full_checksum
 from app.services.scrapers.schedule_window import (
+    TRAINING_PDF_TYPE_REGEX,
+    TRAINING_SESSION_ID_SUFFIX_REGEX,
     detect_new_training_pdf_urls,
     extract_training_pdf_url_set,
     get_unprocessed_training_pdf_docs,
@@ -952,13 +954,13 @@ class PDFTrainingJobManager:
 
         try:
             query = {
-                "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)", "$options": "i"}},
-                "documents.type": {"$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training", "$options": "i"},
+                "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
+                "documents.type": {"$regex": TRAINING_PDF_TYPE_REGEX, "$options": "i"},
             }
             if session_ids is not None:
                 filtered_ids = [
                     sid for sid in session_ids
-                    if sid and not re.search(r"_(TRAINING|TRIAL)(?:_\d+)?$", str(sid), re.IGNORECASE)
+                    if sid and not re.search(TRAINING_SESSION_ID_SUFFIX_REGEX, str(sid), re.IGNORECASE)
                 ]
                 if not filtered_ids:
                     msg = "Brak nowych sesji treningowych do przetworzenia dla wybranych filtrów."
@@ -1038,7 +1040,7 @@ class PDFTrainingJobManager:
                 sib_cursor = db["sessions"].find(
                     {
                         "raceId": {"$in": race_ids},
-                        "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)", "$options": "i"}},
+                        "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
                         "results_data.results": {"$exists": True, "$ne": []},
                     },
                     {"raceId": 1, "results_data.results": 1},
@@ -1133,7 +1135,7 @@ class PDFTrainingJobManager:
                     if self.stop_requested:
                         return {"stopped": True, "parent_id": parent_id}
 
-                    is_trial = "Trial" in doc_type
+                    is_trial = "trial" in doc_type.lower()
                     session_type_str = "TRIAL" if is_trial else "TRAINING"
                     base_suffix = "TRIAL" if is_trial else "TRAINING"
                     num_match = re.search(r'\((\d+)\)', doc_type)

@@ -1,13 +1,15 @@
 # app/controller/stats_controller.py
 import asyncio
 import datetime
+import io
 import re
 import unicodedata
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Optional
 
-from app.auth import require_role, get_current_user
+from app.auth import require_role, get_current_user, get_current_user_optional
 from app.services.auth_service import Role, is_pro_role
 from app.infrastructure.limiter import limiter
 from app.model.SearchRequest import SearchRequest
@@ -26,6 +28,10 @@ from app.services.scrapers.results_job_manager import save_scraped_events_to_db
 from app.services.scrapers.scraper import fetch_fis_calendar
 from app.services.scrapers.sync_coordinator import get_sync_coordinator, run_in_scraper_executor
 from app.services.scrapers.pdf_training_scraper import get_pdf_training_job_manager
+from app.services.scrapers.schedule_window import (
+    TRAINING_PDF_TYPE_REGEX,
+    TRAINING_SESSION_ID_SUFFIX_REGEX,
+)
 from app.services.prediction.calendar_service import (
     get_next_upcoming_competition,
     parse_date_range_start,
@@ -39,6 +45,7 @@ from app.services.draft_service import (
     notify_season_started_for_session,
 )
 from app.services.season_utils import get_current_fis_season_code
+from app.services.recent_form import fetch_recent_form_map
 
 router = APIRouter(
     prefix="/stats",
@@ -170,6 +177,8 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         "raceId": 1,
         "gender": 1,
         "is_cancelled": 1,
+        "results_status": 1,
+        "results_source": 1,
         "last_checked": 1,
         "documents": 1,
         "results_data.is_cancelled": 1,
@@ -428,11 +437,11 @@ async def refresh_weekend_event(
         dates = [str(s.get("date") or "")[:10] for s in processed_sessions if s.get("date")]
         min_date = min(dates) if dates else None
         pdf_query: dict = {
-            "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+            "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
             "season": clean_season,
             "category_code": clean_cat,
             "trainings_processed": {"$ne": True},
-            "documents.type": {"$regex": "Results.*Training|Training.*Results|Results.*Trial|Official.*Training", "$options": "i"},
+            "documents.type": {"$regex": TRAINING_PDF_TYPE_REGEX, "$options": "i"},
         }
         if min_date:
             pdf_query["date"] = {"$gte": min_date}
@@ -629,18 +638,14 @@ def _dedup_weekend_docs(docs: list[dict]) -> list[dict]:
     return list(deduped.values())
 
 
-@router.get("/weekend/{event_key}/summary")
-@limiter.limit("60/minute")
-async def get_weekend_summary(
-    request: Request,
+async def _build_weekend_summary_payload(
+    db,
     event_key: str,
-    category: Optional[str] = Query(default=None),
-):
+    category: Optional[str] = None,
+) -> dict:
     """
-    Zwraca zbiorczą tabelę wszystkich serii weekendu (Trening 1..N, Seria próbna,
-    Kwalifikacje, Konkurs 1..N: S1, S2, Suma, Pkt PŚ) z pełną kompatybilnością wsteczną.
-    Dołącza również sesje TRAINING/TRIAL mające event_id=None poprzez raceId lub
-    (ta sama miejscowość + okno dat [min_date - 1d, max_date + 1d]).
+    Wspólny helper budujący zbiorczą tabelę wszystkich serii weekendu
+    (używany przez /summary oraz /export).
     """
     raw_key = str(event_key or "").strip()
     if not raw_key:
@@ -652,7 +657,6 @@ async def get_weekend_summary(
     if cached is not None:
         return cached
 
-    db = request.app.database
     proj = {
         "_id": 1,
         "title": 1,
@@ -727,7 +731,7 @@ async def get_weekend_summary(
     if race_ids:
         or_clauses.append({"raceId": {"$in": race_ids}})
     if places_raw and parsed_dates:
-        win_min = (min(parsed_dates) - datetime.timedelta(days=1)).isoformat()
+        win_min = (min(parsed_dates) - datetime.timedelta(days=2)).isoformat()
         win_max = (max(parsed_dates) + datetime.timedelta(days=1)).isoformat()
         for pl_name in places_raw:
             place_clause: dict = {
@@ -750,7 +754,7 @@ async def get_weekend_summary(
                 {
                     "$or": [
                         {"session_type": {"$regex": "^(TRAINING|TRIAL)$", "$options": "i"}},
-                        {"_id": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                        {"_id": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
                     ]
                 },
                 {"$or": or_clauses},
@@ -1125,6 +1129,349 @@ async def get_weekend_summary(
     return payload
 
 
+@router.get("/weekend/{event_key}/summary")
+@limiter.limit("60/minute")
+async def get_weekend_summary(
+    request: Request,
+    event_key: str,
+    category: Optional[str] = Query(default=None),
+):
+    """
+    Zwraca zbiorczą tabelę wszystkich serii weekendu (Trening 1..N, Seria próbna,
+    Kwalifikacje, Konkurs 1..N: S1, S2, Suma, Pkt PŚ) z pełną kompatybilnością wsteczną.
+    Dołącza również sesje TRAINING/TRIAL mające event_id=None poprzez raceId lub
+    (ta sama miejscowość + okno dat [min_date - 1d, max_date + 1d]).
+    """
+    return await _build_weekend_summary_payload(request.app.database, event_key, category)
+
+
+def _format_export_col_prefix(col: dict, comp_count: int) -> str:
+    g_type = str(col.get("group_type") or "").upper()
+    g_idx = col.get("group_index") or 1
+    lbl = str(col.get("label") or "").strip()
+    if g_type == "TRAINING":
+        return lbl or f"T{g_idx}"
+    if g_type == "TRIAL":
+        return lbl.replace("Trial", "Próbna") if lbl else f"Próbna {g_idx}"
+    if g_type == "QUA":
+        return lbl or f"Q{g_idx}"
+    if g_type == "COMPETITION":
+        comp_prefix = f"K{g_idx}" if comp_count > 1 else "K"
+        if col.get("sub_type") == "jump":
+            return f"{comp_prefix} {lbl}" if lbl else f"{comp_prefix} S{col.get('round_index') or 1}"
+        return comp_prefix
+    return lbl or g_type or "Sesja"
+
+
+def _format_export_session_name(col: dict, comp_count: int) -> str:
+    g_type = str(col.get("group_type") or "").upper()
+    g_idx = col.get("group_index") or 1
+    if g_type == "TRAINING":
+        return f"Trening ({col.get('label') or f'T{g_idx}'})"
+    if g_type == "TRIAL":
+        return "Seria próbna" if g_idx == 1 else f"Seria próbna {g_idx}"
+    if g_type == "QUA":
+        return "Kwalifikacje" if g_idx == 1 else f"Kwalifikacje {g_idx}"
+    if g_type == "COMPETITION":
+        return f"Konkurs {g_idx}" if comp_count > 1 else "Konkurs"
+    return str(col.get("title") or g_type or "Sesja")
+
+
+def _build_weekend_excel_bytes(
+    summary: dict,
+    include_price: bool = False,
+    prices_by_fis: Optional[dict] = None,
+    prices_by_name: Optional[dict] = None,
+) -> io.BytesIO:
+    """Generuje natywny plik Excel (.xlsx) z tabelą weekendową oraz arkuszem szczegółów skoków."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    prices_by_fis = prices_by_fis or {}
+    prices_by_name = prices_by_name or {}
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Tabela weekendowa"
+
+    header_font = Font(bold=True, color="0F172A", size=10)
+    header_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    comp_count = int(summary.get("competitions_count") or 0)
+    columns = summary.get("columns") or []
+    athletes = summary.get("athletes") or []
+
+    # Budowa nagłówków i deskryptorów kolumn
+    headers: list[str] = ["Zawodnik", "Kraj"]
+    col_specs: list[tuple] = [("name", None), ("country", None)]
+    if include_price:
+        headers.append("Cena ESM")
+        col_specs.append(("price", None))
+
+    for col in columns:
+        prefix = _format_export_col_prefix(col, comp_count)
+        sub_type = col.get("sub_type")
+        ckey = col.get("key")
+        if sub_type == "jump":
+            headers.extend([f"{prefix} Dystans [m]", f"{prefix} Nota", f"{prefix} Msc."])
+            col_specs.extend([
+                ("cell_dist", ckey),
+                ("cell_pts", ckey),
+                ("cell_rank", ckey),
+            ])
+        elif sub_type == "total":
+            headers.extend([f"{prefix} Nota", f"{prefix} Msc."])
+            col_specs.extend([
+                ("cell_pts", ckey),
+                ("cell_rank", ckey),
+            ])
+        elif sub_type == "wc_pts":
+            headers.append(f"{prefix} Pkt PŚ")
+            col_specs.append(("cell_wc", ckey))
+
+    headers.extend([
+        "Suma Pkt PŚ weekendu",
+        "Liczba skoków",
+        "Najlepszy skok [m]",
+        "Najlepsza nota",
+    ])
+    col_specs.extend([
+        ("weekend_wc", None),
+        ("jump_count", None),
+        ("best_dist", None),
+        ("best_total", None),
+    ])
+
+    ws.append(headers)
+    ws.row_dimensions[1].height = 28
+    for col_idx in range(1, len(headers) + 1):
+        c = ws.cell(row=1, column=col_idx)
+        c.font = header_font
+        c.fill = header_fill
+        c.alignment = header_align
+
+    def _lookup_price(ath: dict) -> Optional[float]:
+        fis = ath.get("fis_code")
+        if fis is not None:
+            p = prices_by_fis.get(str(fis).strip())
+            if p is not None:
+                return float(p)
+        nm = _norm_weekend_text(ath.get("name"))
+        if nm:
+            p = prices_by_name.get(nm)
+            if p is not None:
+                return float(p)
+        return None
+
+    for row_idx, ath in enumerate(athletes, start=2):
+        cells = ath.get("cells") or {}
+        row_vals: list = []
+        col_formats: list[Optional[str]] = []
+        for spec_kind, ckey in col_specs:
+            if spec_kind == "name":
+                row_vals.append(ath.get("name") or "")
+                col_formats.append(None)
+            elif spec_kind == "country":
+                row_vals.append(ath.get("country") or "")
+                col_formats.append(None)
+            elif spec_kind == "price":
+                val = _lookup_price(ath)
+                row_vals.append(round(val, 1) if val is not None else None)
+                col_formats.append("0.0")
+            elif spec_kind == "cell_dist":
+                val = (cells.get(ckey) or {}).get("distance")
+                row_vals.append(round(float(val), 1) if isinstance(val, (int, float)) else None)
+                col_formats.append("0.0")
+            elif spec_kind == "cell_pts":
+                val = (cells.get(ckey) or {}).get("points")
+                row_vals.append(round(float(val), 1) if isinstance(val, (int, float)) else None)
+                col_formats.append("0.0")
+            elif spec_kind == "cell_rank":
+                val = (cells.get(ckey) or {}).get("rank")
+                row_vals.append(int(val) if isinstance(val, int) and val > 0 else None)
+                col_formats.append("0")
+            elif spec_kind == "cell_wc":
+                val = (cells.get(ckey) or {}).get("points")
+                row_vals.append(float(val) if isinstance(val, (int, float)) else None)
+                col_formats.append("0")
+            elif spec_kind == "weekend_wc":
+                val = ath.get("weekend_wc_points")
+                row_vals.append(float(val) if isinstance(val, (int, float)) else 0.0)
+                col_formats.append("0")
+            elif spec_kind == "jump_count":
+                val = ath.get("jump_count")
+                row_vals.append(int(val) if isinstance(val, int) else 0)
+                col_formats.append("0")
+            elif spec_kind == "best_dist":
+                val = ath.get("best_distance")
+                row_vals.append(round(float(val), 1) if isinstance(val, (int, float)) else None)
+                col_formats.append("0.0")
+            elif spec_kind == "best_total":
+                val = ath.get("best_total_points")
+                row_vals.append(round(float(val), 1) if isinstance(val, (int, float)) else None)
+                col_formats.append("0.0")
+
+        ws.append(row_vals)
+        for c_i, fmt in enumerate(col_formats, start=1):
+            if fmt is not None:
+                ws.cell(row=row_idx, column=c_i).number_format = fmt
+
+    total_rows = max(len(athletes) + 1, 1)
+    total_cols = len(headers)
+    if total_cols > 0:
+        ws.auto_filter.ref = f"A1:{get_column_letter(total_cols)}{total_rows}"
+    ws.freeze_panes = "C2"
+
+    # Auto-szerokości kolumn (arkusz 1)
+    for col_idx in range(1, total_cols + 1):
+        col_letter = get_column_letter(col_idx)
+        max_len = 0
+        for row_i in range(1, min(total_rows, 150) + 1):
+            val = ws.cell(row=row_i, column=col_idx).value
+            if val is not None:
+                s = str(val)
+                if len(s) > max_len:
+                    max_len = len(s)
+        ws.column_dimensions[col_letter].width = max(9, min(32, max_len + 3))
+
+    # Arkusz 2: Szczegóły skoków (wiersz = 1 skok — idealne pod tabele przestawne)
+    ws_j = wb.create_sheet(title="Szczegóły skoków")
+    j_headers = [
+        "Zawodnik",
+        "Kraj",
+        "Sesja",
+        "Runda",
+        "Data",
+        "Dystans [m]",
+        "Nota",
+        "Msc.",
+        "Status",
+        "Prędkość [km/h]",
+        "Wiatr [m/s]",
+        "Komp. wiatru",
+        "Belka",
+        "Komp. belki",
+    ]
+    ws_j.append(j_headers)
+    ws_j.row_dimensions[1].height = 24
+    for col_idx in range(1, len(j_headers) + 1):
+        c = ws_j.cell(row=1, column=col_idx)
+        c.font = header_font
+        c.fill = header_fill
+        c.alignment = header_align
+
+    jump_cols = [c for c in columns if c.get("sub_type") == "jump"]
+    j_row_idx = 1
+    for ath in athletes:
+        cells = ath.get("cells") or {}
+        for col in jump_cols:
+            cell = cells.get(col.get("key"))
+            if not cell:
+                continue
+            j_row_idx += 1
+            sess_name = _format_export_session_name(col, comp_count)
+            rnd_val = cell.get("round") or col.get("round_index")
+            dist = cell.get("distance")
+            pts = cell.get("points")
+            rk = cell.get("rank")
+            spd = cell.get("speed")
+            wnd = cell.get("wind")
+            wcmp = cell.get("wind_comp")
+            gate = cell.get("gate")
+            gcmp = cell.get("gate_comp")
+            ws_j.append([
+                ath.get("name") or "",
+                ath.get("country") or "",
+                sess_name,
+                int(rnd_val) if isinstance(rnd_val, int) else (str(rnd_val) if rnd_val is not None else None),
+                col.get("date") or "",
+                round(float(dist), 1) if isinstance(dist, (int, float)) else None,
+                round(float(pts), 1) if isinstance(pts, (int, float)) else None,
+                int(rk) if isinstance(rk, int) and rk > 0 else None,
+                cell.get("status") or "",
+                round(float(spd), 1) if isinstance(spd, (int, float)) else None,
+                round(float(wnd), 2) if isinstance(wnd, (int, float)) else None,
+                round(float(wcmp), 1) if isinstance(wcmp, (int, float)) else None,
+                gate if gate is not None else None,
+                round(float(gcmp), 1) if isinstance(gcmp, (int, float)) else None,
+            ])
+            ws_j.cell(row=j_row_idx, column=6).number_format = "0.0"
+            ws_j.cell(row=j_row_idx, column=7).number_format = "0.0"
+            ws_j.cell(row=j_row_idx, column=8).number_format = "0"
+            ws_j.cell(row=j_row_idx, column=10).number_format = "0.0"
+            ws_j.cell(row=j_row_idx, column=11).number_format = "0.00"
+            ws_j.cell(row=j_row_idx, column=12).number_format = "0.0"
+            ws_j.cell(row=j_row_idx, column=14).number_format = "0.0"
+
+    ws_j.auto_filter.ref = f"A1:{get_column_letter(len(j_headers))}{max(j_row_idx, 1)}"
+    ws_j.freeze_panes = "C2"
+    for col_idx in range(1, len(j_headers) + 1):
+        col_letter = get_column_letter(col_idx)
+        max_len = 0
+        for row_i in range(1, min(j_row_idx, 200) + 1):
+            val = ws_j.cell(row=row_i, column=col_idx).value
+            if val is not None:
+                s = str(val)
+                if len(s) > max_len:
+                    max_len = len(s)
+        ws_j.column_dimensions[col_letter].width = max(9, min(30, max_len + 3))
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+@router.get("/weekend/{event_key}/export")
+@limiter.limit("20/minute")
+async def export_weekend_summary_excel(
+    request: Request,
+    event_key: str,
+    category: Optional[str] = Query(default=None),
+    user: Optional[dict] = Depends(get_current_user_optional),
+):
+    """Eksportuje zbiorczą tabelę weekendową do natywnego pliku .xlsx z AutoFilter i zamrożonymi nagłówkami."""
+    db = request.app.database
+    summary = await _build_weekend_summary_payload(db, event_key, category)
+
+    include_price = bool(user and is_pro_role(user.get("role")))
+    prices_by_fis: dict[str, float] = {}
+    prices_by_name: dict[str, float] = {}
+    if include_price:
+        cursor = db["athletes"].find(
+            {"price": {"$exists": True, "$gt": 0}, "isDisabled": False},
+            {"full_name": 1, "fis_code": 1, "price": 1, "_id": 0},
+        )
+        ath_prices = await cursor.to_list(length=1500)
+        for ap in ath_prices:
+            pr = _safe_float(ap.get("price"))
+            if pr is None:
+                continue
+            if ap.get("fis_code") is not None:
+                prices_by_fis[str(ap.get("fis_code")).strip()] = pr
+            nm = _norm_weekend_text(ap.get("full_name"))
+            if nm:
+                prices_by_name[nm] = pr
+
+    buf = await asyncio.to_thread(
+        _build_weekend_excel_bytes,
+        summary,
+        include_price,
+        prices_by_fis,
+        prices_by_name,
+    )
+
+    safe_key = re.sub(r"[^a-zA-Z0-9._-]", "_", str(event_key).strip()) or "summary"
+    filename = f"weekend_{safe_key}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/live-status")
 @limiter.limit("60/minute")
 async def get_live_status_endpoint(
@@ -1203,14 +1550,22 @@ async def get_athletes_with_prices(
 
     athletes = await cursor.to_list(length=1000)
 
-    result = [
-        {
-            "name": a.get("full_name"),
-            "fis_code": a.get("fis_code"),
-            "price": a.get("price"),
-            "price_updated_at": a.get("price_updated_at"),
-        } for a in athletes
-    ]
+    fis_codes = [a.get("fis_code") for a in athletes if a.get("fis_code") is not None]
+    recent_form_map = await fetch_recent_form_map(db, fis_codes=fis_codes)
+
+    result = []
+    for a in athletes:
+        form_info = recent_form_map.get(str(a.get("fis_code") or "").strip())
+        result.append(
+            {
+                "name": a.get("full_name"),
+                "fis_code": a.get("fis_code"),
+                "price": a.get("price"),
+                "price_updated_at": a.get("price_updated_at"),
+                "recent_ranks": form_info["recent_ranks"] if form_info else [],
+                "recent_form": form_info["recent_form"] if form_info else [],
+            }
+        )
     set_cached_value("short", "athletes_with_prices", result)
     return result
 

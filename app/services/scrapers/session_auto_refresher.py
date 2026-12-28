@@ -28,6 +28,8 @@ from app.services.scrapers.results_job_manager import (
 from app.services.scrapers.schedule_window import (
     SCHEDULER_POST_WINDOW_HOURS,
     SCHEDULER_START_DELAY_MINUTES,
+    TRAINING_PDF_TYPE_REGEX,
+    TRAINING_SESSION_ID_SUFFIX_REGEX,
     TRAINING_WINDOW_OFFSETS,
     detect_new_training_pdf_urls,
     evaluate_schedule_window,
@@ -46,7 +48,7 @@ AUTO_REFRESH_START_DELAY_MINUTES = SCHEDULER_START_DELAY_MINUTES
 AUTO_REFRESH_MAX_WINDOW_HOURS = SCHEDULER_POST_WINDOW_HOURS
 STARTUP_GRACE_SECONDS = 120
 
-_TRAINING_PDF_TYPE_REGEX = "Results.*Training|Training.*Results|Results.*Trial|Official.*Training"
+_TRAINING_PDF_TYPE_REGEX = TRAINING_PDF_TYPE_REGEX
 _TRAINING_WINDOW_OFFSETS = TRAINING_WINDOW_OFFSETS
 
 CALENDAR_SYNC_STATE_ID = "calendar_sync_state"
@@ -888,6 +890,7 @@ async def run_auto_refresh_cycle(
                             _register_training_target(updated_view, force_include=bool(new_pdf_urls))
                     except Exception as e:
                         logger.warning(f"Odświeżanie metadanych eventu {event_id} nie powiodło się: {e}")
+                        _register_training_target(session)
                 else:
                     _register_training_target(session)
                 continue
@@ -1223,11 +1226,11 @@ async def run_auto_refresh_cycle(
                 if include_all_season_trainings:
                     cur_season = get_current_fis_season_code()
                     pending_q: Dict[str, Any] = {
-                        "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                        "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
                         "trainings_processed": {"$ne": True},
                         "season": cur_season,
                         "documents.type": {
-                            "$regex": _TRAINING_PDF_TYPE_REGEX,
+                            "$regex": TRAINING_PDF_TYPE_REGEX,
                             "$options": "i",
                         },
                     }
@@ -1253,11 +1256,11 @@ async def run_auto_refresh_cycle(
                         await db["sessions"]
                         .find(
                             {
-                                "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                                "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
                                 "date": {"$in": window_dates},
                                 "trainings_processed": {"$ne": True},
                                 "documents.type": {
-                                    "$regex": _TRAINING_PDF_TYPE_REGEX,
+                                    "$regex": TRAINING_PDF_TYPE_REGEX,
                                     "$options": "i",
                                 },
                             },
@@ -1328,11 +1331,11 @@ async def _fetch_schedule_snapshot(db, now_pl: datetime.datetime) -> Tuple[List[
 
         pending_trainings = await db["sessions"].count_documents(
             {
-                "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
                 "date": {"$in": window_dates},
                 "trainings_processed": {"$ne": True},
                 "documents.type": {
-                    "$regex": _TRAINING_PDF_TYPE_REGEX,
+                    "$regex": TRAINING_PDF_TYPE_REGEX,
                     "$options": "i",
                 },
             }

@@ -12,6 +12,7 @@ from app.infrastructure.cache import get_cached_value, set_cached_value
 from app.infrastructure.limiter import limiter
 from app.repository.athlete_repository import AthleteRepository, get_athlete_repository
 from app.services.dictionaries.dictionary_service import DictionaryService, get_dictionary_service
+from app.services.recent_form import fetch_recent_form_map
 
 router = APIRouter(
     prefix="/athletes",
@@ -116,6 +117,13 @@ async def get_athletes_list(
     )
     athletes = await cursor.to_list(length=filters.limit)
 
+    page_fis_codes = [a.get("fis_code") for a in athletes if a.get("fis_code") is not None]
+    recent_form_map = await fetch_recent_form_map(
+        db,
+        fis_codes=page_fis_codes,
+        seasons=filters.seasons or None,
+    )
+
     for athlete in athletes:
         if "_id" in athlete:
             athlete["_id"] = str(athlete["_id"])
@@ -123,6 +131,9 @@ async def get_athletes_list(
         athlete.setdefault("previous_price", None)
         athlete.setdefault("price_delta", None)
         athlete.setdefault("price_updated_at", None)
+        form_info = recent_form_map.get(str(athlete.get("fis_code") or "").strip())
+        athlete["recent_ranks"] = form_info["recent_ranks"] if form_info else []
+        athlete["recent_form"] = form_info["recent_form"] if form_info else []
 
     return athletes
 

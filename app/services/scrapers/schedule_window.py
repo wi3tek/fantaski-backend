@@ -9,10 +9,17 @@ SCHEDULER_START_DELAY_MINUTES = 90
 SCHEDULER_SESSION_POLL_INTERVAL_MINUTES = 10
 SCHEDULER_POST_WINDOW_HOURS = 8
 SCHEDULER_OFFICIAL_RECHECK_MINUTES = 60
-SCHEDULER_TRAINING_LOOKBACK_HOURS = 28
-SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES = 60
+SCHEDULER_TRAINING_LOOKBACK_HOURS = 48
+SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES = 20
 DEFAULT_IDLE_MAX_SLEEP_MINUTES = 720
 TRAINING_WINDOW_OFFSETS = (-4, -3, -2, -1, 0, 1, 2, 3)
+
+# Wspólny regex MongoDB i Python do wykrywania załączników PDF treningów/serii próbnych
+# (wyklucza Start List; dopasowuje m.in. Results Training, Training Results, Official Training,
+# Trial, 1st Training, Free Training).
+TRAINING_PDF_TYPE_REGEX = r"^(?!.*start\s*list).*(?:training|trial)"
+TRAINING_PDF_TYPE_PATTERN = re.compile(TRAINING_PDF_TYPE_REGEX, re.IGNORECASE)
+TRAINING_SESSION_ID_SUFFIX_REGEX = r"_(TRAINING|TRIAL)(?:_\d+)?$"
 
 # Backwards-compatible aliases
 DEFAULT_SESSION_POLL_INTERVAL_MINUTES = SCHEDULER_SESSION_POLL_INTERVAL_MINUTES
@@ -32,10 +39,10 @@ def is_training_or_trial_pdf_doc(doc: Any) -> bool:
     """Zwraca True dla załączników PDF typu Training/Trial z pominięciem list startowych (Start List)."""
     if not isinstance(doc, dict):
         return False
-    doc_type_lower = str(doc.get("type") or "").lower()
-    if not doc_type_lower or "start list" in doc_type_lower:
+    doc_type = str(doc.get("type") or "").strip()
+    if not doc_type or not doc.get("url"):
         return False
-    return bool(("training" in doc_type_lower or "trial" in doc_type_lower) and doc.get("url"))
+    return bool(TRAINING_PDF_TYPE_PATTERN.search(doc_type))
 
 
 def extract_training_pdf_url_set(documents: Optional[List[Dict[str, Any]]]) -> set:
@@ -59,7 +66,7 @@ def get_unprocessed_training_pdf_docs(
     bez pola processed_training_urls (fallback na trainings_processed).
     """
     sid = str(session_doc.get("_id") or "")
-    if re.search(r"_(TRAINING|TRIAL)(?:_\d+)?$", sid, re.IGNORECASE):
+    if re.search(TRAINING_SESSION_ID_SUFFIX_REGEX, sid, re.IGNORECASE):
         return []
 
     raw_processed = session_doc.get("processed_training_urls")
@@ -171,8 +178,8 @@ def evaluate_schedule_window(
     - Okno aktywnej sesji [start + start_delay_minutes, start + post_window_hours] (domyślnie [start+90m, start+8h])
       lub tuż przed startem [start - 6h, start + start_delay_minutes]:
       sprawdzanie co `session_interval_minutes` (domyślnie 10 min).
-    - Okno przedweekendowe / dzień treningów (X - 1): [start - 28h, start - 6h]:
-      sprawdzanie co `training_interval_minutes` (domyślnie 60 min), aby wykryć PDF treningów.
+    - Okno przedweekendowe / dzień treningów (X - 1 / X - 2): [start - 48h, start - 6h]:
+      sprawdzanie co `training_interval_minutes` (domyślnie 20 min), aby wykryć PDF treningów.
     - Poza oknami: brak automatycznego scrapingu; sen aż do początku kolejnego okna
       (maksymalnie `idle_max_sleep_minutes`, domyślnie 12h).
     """
@@ -180,7 +187,8 @@ def evaluate_schedule_window(
     post_window_h = max(1, int(post_window_hours))
     recheck_min = max(1, int(official_recheck_minutes))
     session_step_sec = max(5, int(session_interval_minutes)) * 60
-    training_step_sec = max(20, int(training_interval_minutes)) * 60
+    training_interval_min = max(10, int(training_interval_minutes))
+    training_step_sec = training_interval_min * 60
     max_idle_sec = max(300, int(idle_max_sleep_minutes)) * 60
 
     now_utc = now_pl.astimezone(datetime.timezone.utc)
@@ -259,9 +267,9 @@ def evaluate_schedule_window(
     if in_training_day_60m:
         return {
             "should_run_now": True,
-            "mode": "training_day_60m",
+            "mode": f"training_day_{training_interval_min}m",
             "delay_seconds": training_step_sec,
-            "reason": "Okno przedkonkursowe (dzień X-1 / treningi) — sprawdzanie publikacji PDF.",
+            "reason": f"Okno przedkonkursowe (treningi, co {training_interval_min} min) — sprawdzanie publikacji PDF.",
         }
 
     if next_window_starts:
