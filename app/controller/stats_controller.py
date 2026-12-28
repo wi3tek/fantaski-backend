@@ -182,12 +182,29 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         "last_checked": 1,
         "documents": 1,
         "results_data.is_cancelled": 1,
-        "results_data.results": {"$slice": 1},
+        "results_data.results": {"$slice": [{"$ifNull": ["$results_data.results", []]}, 1]},
     }
 
     fetch_limit = min(filters.limit * 2 + 20, 250)
-    cursor = db["sessions"].find(query, projection).sort([("date", -1), ("time", -1)]).skip(filters.skip).limit(fetch_limit)
-    raw_sessions = await cursor.to_list(length=fetch_limit)
+    pipeline = [
+        {"$match": query},
+        {
+            "$addFields": {
+                "_has_results_sort": {
+                    "$cond": [
+                        {"$gt": [{"$size": {"$ifNull": ["$results_data.results", []]}}, 0]},
+                        1,
+                        0,
+                    ]
+                }
+            }
+        },
+        {"$sort": {"_has_results_sort": -1, "date": -1, "time": -1, "_id": -1}},
+        {"$skip": filters.skip},
+        {"$limit": fetch_limit},
+        {"$project": projection},
+    ]
+    raw_sessions = await db["sessions"].aggregate(pipeline).to_list(length=fetch_limit)
 
     deduped: dict = {}
     ordered_keys = []
@@ -1463,8 +1480,29 @@ async def export_weekend_summary_excel(
         prices_by_name,
     )
 
-    safe_key = re.sub(r"[^a-zA-Z0-9._-]", "_", str(event_key).strip()) or "summary"
-    filename = f"weekend_{safe_key}.xlsx"
+    def _slug_part(val: Optional[str]) -> str:
+        raw = str(val or "").strip()
+        if not raw:
+            return ""
+        raw = raw.translate(str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ"))
+        ascii_val = unicodedata.normalize("NFKD", raw).encode("ASCII", "ignore").decode("ascii")
+        return re.sub(r"[^a-zA-Z0-9-]+", "_", ascii_val).strip("_")
+
+    place_part = _slug_part(summary.get("place"))
+    hs_raw = next(
+        (str(col.get("hill_size")).strip() for col in (summary.get("columns") or []) if col.get("hill_size")),
+        "",
+    )
+    hs_digits = re.sub(r"[^0-9]", "", hs_raw)
+    hs_part = f"HS{hs_digits}" if hs_digits else _slug_part(hs_raw)
+    season_part = _slug_part(str(summary.get("season") or "").replace("/", "-"))
+    cat_part = _slug_part(summary.get("category_code") or category).upper()
+    filename_parts = [p for p in (place_part, hs_part, season_part, cat_part) if p]
+    if filename_parts:
+        filename = f"{'_'.join(filename_parts)}.xlsx"
+    else:
+        safe_key = re.sub(r"[^a-zA-Z0-9._-]", "_", str(event_key).strip()) or "summary"
+        filename = f"weekend_{safe_key}.xlsx"
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

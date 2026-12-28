@@ -95,7 +95,7 @@ class Settings(BaseSettings):
     LIVE_PRIMARY_URL_TEMPLATE: str = ""
     LIVE_FALLBACK_URL_TEMPLATE: str = ""
     LIVE_FALLBACK_STATUS_URL_TEMPLATE: str = ""
-    LIVE_CACHE_TTL_SECONDS: int = 6
+    LIVE_CACHE_TTL_SECONDS: int = 3
 
     # Legacy basic auth users
     API_USERS_RAW: str = '{}'

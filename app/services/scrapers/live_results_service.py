@@ -19,14 +19,14 @@ from app.config import (
     TEAM_POINTS,
     settings,
 )
-from app.services.scrapers.schedule_window import WARSAW_TZ, parse_session_start_dt
+from app.services.scrapers.schedule_window import WARSAW_TZ, parse_session_start_dt, parse_utc_datetime
 
 logger = logging.getLogger(__name__)
 
 # Pamięć podręczna wyników LIVE (TTL z konfiguracji) i blokady single-flight per codex
-_LIVE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 6)))
-_LIVE_CACHE_TTL_CONFIGURED: int = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 6))
-_LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=4, ttl=30)
+_LIVE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 3)))
+_LIVE_CACHE_TTL_CONFIGURED: int = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 3))
+_LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=4, ttl=15)
 _ATHLETE_BY_FIS_CACHE: TTLCache = TTLCache(maxsize=2, ttl=6 * 3600)
 _CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
 
@@ -35,6 +35,7 @@ _FALLBACK_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
 
 _ACTIVE_SESSION_TYPES = {"QUA", "QUALIFICATION", "COMPETITION"}
 _TRAINING_SESSION_TYPES = {"TRAINING", "TRIAL"}
+_TRAINING_ROUND_CODES = {"t1", "t2", "t3", "t4", "tr", "trial"}
 _ACTIVE_ROUND_CODES = {
     "t1", "t2", "t3", "t4", "tr", "trial",
     "q", "q1", "qua", "qualification",
@@ -85,7 +86,7 @@ _SESSION_PROJECTION = {
 # ==========================================
 def _get_live_cache() -> TTLCache:
     global _LIVE_CACHE, _LIVE_CACHE_TTL_CONFIGURED
-    desired_ttl = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 6))
+    desired_ttl = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 3))
     if desired_ttl != _LIVE_CACHE_TTL_CONFIGURED:
         _LIVE_CACHE = TTLCache(maxsize=64, ttl=desired_ttl)
         _LIVE_CACHE_TTL_CONFIGURED = desired_ttl
@@ -419,8 +420,8 @@ async def find_active_or_next_live_session(
 ) -> Dict[str, Any]:
     """
     Dynamicznie wybiera aktywną lub najbliższą sesję LIVE z bazy:
-    - okno aktywne [start-3h, start+3h] w strefie Europe/Warsaw dla QUA / COMPETITION
-    - okno miękkie: 0–60 min przed oknem ([start-4h, start-3h)) lub dzień z TRAINING/TRIAL/QUA
+    - okno aktywne [start-60min, start+3h] w strefie Europe/Warsaw dla QUA / COMPETITION
+    - okno miękkie: 60–180 min przed startem ([start-3h, start-60min)) lub dzień z TRAINING/TRIAL/QUA
     - next_session: najbliższa przyszła sesja QUA / COMPETITION na dziś lub jutro
     """
     now_pl = datetime.datetime.now(WARSAW_TZ)
@@ -459,9 +460,9 @@ async def find_active_or_next_live_session(
                 has_today_training_or_qua = True
 
             if stype in _ACTIVE_SESSION_TYPES:
-                win_start = start_dt - datetime.timedelta(hours=3)
+                win_start = start_dt - datetime.timedelta(minutes=60)
                 win_end = start_dt + datetime.timedelta(hours=3)
-                soft_start = start_dt - datetime.timedelta(hours=4)
+                soft_start = start_dt - datetime.timedelta(hours=3)
 
                 if win_start <= now_pl <= win_end:
                     raw_res_status = str(doc.get("results_status") or "").strip().upper()
@@ -1297,23 +1298,111 @@ async def get_live_results_snapshot(
         return copy.deepcopy(snapshot)
 
 
+def _is_source_finished(snapshot: Optional[Dict[str, Any]]) -> bool:
+    if not snapshot or snapshot.get("source_used") == "none":
+        return False
+    if str(snapshot.get("state") or "").strip().upper() == "FINISHED":
+        return True
+    lbl_low = str(snapshot.get("status_label") or "").strip().lower()
+    rc_low = str(snapshot.get("round_code") or "").strip().lower()
+    return rc_low in {"official", "final"} or any(tok in lbl_low for tok in _FINISHED_STATUS_TOKENS)
+
+
 def _is_source_confirmed_active(snapshot: Dict[str, Any]) -> bool:
     if not snapshot or snapshot.get("source_used") == "none":
         return False
-    if snapshot.get("state") == "LIVE":
-        return True
-    rc = str(snapshot.get("round_code") or "").strip().lower()
-    has_data = bool(snapshot.get("entries") or snapshot.get("messages") or snapshot.get("current_jumper"))
-    return rc in _ACTIVE_ROUND_CODES and has_data
+    if _is_source_finished(snapshot):
+        return False
+    return str(snapshot.get("state") or "").strip().upper() == "LIVE"
+
+
+_LATEST_RESULTS_TYPE_LABELS = {
+    "TRAINING": "Trening",
+    "TRIAL": "Seria próbna",
+    "QUA": "Kwalifikacje",
+    "QUALIFICATION": "Kwalifikacje",
+    "COMPETITION": "Konkurs",
+}
+
+
+async def _get_latest_results_meta(db) -> Dict[str, Optional[str]]:
+    """Zwraca lekki znacznik ostatnio opublikowanych wyników (1 zapytanie po indeksie date DESC)."""
+    empty: Dict[str, Optional[str]] = {
+        "latest_results_at": None,
+        "latest_results_session_id": None,
+        "latest_results_label": None,
+    }
+    if db is None:
+        return empty
+    try:
+        cursor = (
+            db["sessions"]
+            .find(
+                {
+                    "session_type": {"$in": ["TRAINING", "TRIAL", "QUA", "QUALIFICATION", "COMPETITION"]},
+                    "results_data.results.0": {"$exists": True},
+                },
+                {
+                    "_id": 1,
+                    "event_place": 1,
+                    "title": 1,
+                    "session_type": 1,
+                    "date": 1,
+                    "results_first_seen_at": 1,
+                    "last_checked": 1,
+                },
+            )
+            .sort([("date", -1)])
+            .limit(15)
+        )
+        docs = await cursor.to_list(length=15)
+    except Exception as exc:
+        logger.warning("Nie udało się pobrać latest_results_meta: %s", type(exc).__name__)
+        return empty
+
+    if not docs:
+        return empty
+
+    best_doc: Optional[Dict[str, Any]] = None
+    best_dt: Optional[datetime.datetime] = None
+
+    for doc in docs:
+        raw_ts = doc.get("results_first_seen_at") or doc.get("last_checked")
+        dt = parse_utc_datetime(raw_ts)
+        if dt is None:
+            continue
+        if best_dt is None or dt > best_dt:
+            best_dt = dt
+            best_doc = doc
+
+    if best_doc is None or best_dt is None:
+        return empty
+
+    place = str(best_doc.get("event_place") or "").strip()
+    stype = _normalize_session_type(best_doc)
+    stype_label = _LATEST_RESULTS_TYPE_LABELS.get(stype) or str(best_doc.get("title") or "").strip()
+    if place and stype_label:
+        label: Optional[str] = f"{place} — {stype_label}"
+    else:
+        label = place or stype_label or None
+
+    iso_ts = best_dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    return {
+        "latest_results_at": iso_ts,
+        "latest_results_session_id": str(best_doc.get("_id") or "") or None,
+        "latest_results_label": label,
+    }
 
 
 async def get_live_status(db) -> Dict[str, Any]:
     """
-    Lekki check dla menu nawigacji (cache 30 s) z dwustopniową logiką pulsowania:
-    - "strong": potwierdzony aktywny status w źródle (t1/t2/q/r1/r2 z danymi/komunikatem)
-                LUB okno [start-3h dla QUA/COMP, start+3h]
-    - "soft": 30–60 min przed oknem lub w dzień zaplanowanych treningów/kwalifikacji
-    - "none": poza oknem
+    Lekki check dla menu nawigacji (cache 15 s) z dwustopniową logiką pulsowania:
+    - "strong": źródło LIVE potwierdza aktywną, niezakończoną rundę (state == "LIVE" i NIE FINISHED)
+                LUB sesja QUA/COMPETITION w oknie [start-60min, start+3h] (bez oficjalnych wyników)
+    - "soft": wyłącznie zakończony trening (t1/t2 finished/official), 60–180 min przed startem lub dzień treningowy
+    - "none": poza oknem lub sesja ma już oficjalne wyniki
+    Dodatkowo zwraca opcjonalne pola latest_results_at / latest_results_session_id / latest_results_label
+    dla wskaźnika „Nowe wyniki” w menu frontendu.
     """
     cached = _LIVE_STATUS_CACHE.get("status")
     if cached is not None:
@@ -1324,6 +1413,7 @@ async def get_live_status(db) -> Dict[str, Any]:
     next_session = selection.get("next_session")
     training_probe_session = selection.get("training_probe_session")
     window_state = selection.get("window_state") or "none"
+    latest_results_meta = await _get_latest_results_meta(db)
 
     if not settings.LIVE_ENABLED:
         payload = {
@@ -1332,6 +1422,7 @@ async def get_live_status(db) -> Dict[str, Any]:
             "pulse_level": "none",
             "active_session": None,
             "next_session": _serialize_session_summary(next_session),
+            **latest_results_meta,
         }
         _LIVE_STATUS_CACHE["status"] = payload
         return copy.deepcopy(payload)
@@ -1349,16 +1440,21 @@ async def get_live_status(db) -> Dict[str, Any]:
             round_code = probe_snapshot.get("round_code")
             confirmed_active = _is_source_confirmed_active(probe_snapshot)
 
+    is_finished_training = (
+        _is_source_finished(probe_snapshot)
+        and str(round_code or "").strip().lower() in _TRAINING_ROUND_CODES
+    )
+
     if confirmed_active:
         pulse_level = "strong"
         state = "LIVE"
         if active_session is None and training_probe_session is not None:
             active_session = training_probe_session
     elif window_state == "active":
-        # W oknie [start-3h, start+3h] dla QUA/COMP
+        # W oknie [start-60min, start+3h] dla QUA/COMP
         active_is_official = str((active_session or {}).get("results_status") or "").strip().upper() == "OFFICIAL"
-        snap_state = (probe_snapshot or {}).get("state")
-        if snap_state == "FINISHED" or active_is_official:
+        snap_finished = _is_source_finished(probe_snapshot)
+        if active_is_official or (snap_finished and not is_finished_training):
             state = "IDLE"
             pulse_level = "none"
         else:
@@ -1367,7 +1463,7 @@ async def get_live_status(db) -> Dict[str, Any]:
     elif window_state == "soft_pre":
         pulse_level = "soft"
         state = "STARTING_SOON"
-    elif window_state == "training_day":
+    elif window_state == "training_day" or is_finished_training:
         pulse_level = "soft"
         state = "STARTING_SOON" if next_session else "IDLE"
     else:
@@ -1380,6 +1476,7 @@ async def get_live_status(db) -> Dict[str, Any]:
         "pulse_level": pulse_level,
         "active_session": _serialize_session_summary(active_session, round_code=round_code),
         "next_session": _serialize_session_summary(next_session),
+        **latest_results_meta,
     }
     _LIVE_STATUS_CACHE["status"] = payload
     return copy.deepcopy(payload)
