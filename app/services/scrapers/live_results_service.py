@@ -557,12 +557,33 @@ def _extract_gate(val: Any) -> Optional[Any]:
     return text[:12]
 
 
+def _extract_judge_scores(obj: Dict[str, Any]) -> List[Optional[float]]:
+    raw = _first_of(obj, "judge_scores", "judge_notes", "style_marks", "style_scores", "marks", "notes")
+    if isinstance(raw, list):
+        scores: List[Optional[float]] = []
+        for item in raw[:5]:
+            if isinstance(item, dict):
+                scores.append(_to_float(_first_of(item, "score", "note", "mark", "points", "val")))
+            else:
+                scores.append(_to_float(item))
+        if any(s is not None for s in scores):
+            return scores
+    out: List[Optional[float]] = []
+    for i in range(1, 6):
+        val = _to_float(_first_of(obj, f"judge{i}", f"j{i}", f"note{i}", f"mark{i}"))
+        out.append(val)
+    return out if any(s is not None for s in out) else []
+
+
 def _normalize_jump_dict(j: Dict[str, Any], default_round: Any = 1) -> Dict[str, Any]:
     rnd = _first_of(j, "round", "runno", "run", "round_code", "series", "no")
     return {
         "round": rnd if rnd is not None else default_round,
         "distance": _to_float(_first_of(j, "distance", "dist", "length", "meters", "m")),
+        "distance_points": _to_float(_first_of(j, "distance_points", "dist_pts", "dpts", "distpoints", "distance_pts")),
         "points": _to_float(_first_of(j, "points", "pts", "score", "note", "total")),
+        "judge_points": _to_float(_first_of(j, "judge_points", "jud_pts", "jpts", "style_points", "style_pts")),
+        "judge_scores": _extract_judge_scores(j),
         "rank": _to_int(_first_of(j, "rank", "pos", "position", "place", "rk")),
         "speed": _to_float(_first_of(j, "speed", "vspeed", "inrun_speed", "takeoff_speed")),
         "wind": _to_float(_first_of(j, "wind", "wind_avg", "wind_ms", "windspeed")),
@@ -653,7 +674,10 @@ def _normalize_jumper_ref(
         "price": ath.get("price") if ath else None,
         "rank": _to_int(_first_of(raw, "rank", "pos", "position", "place", "rk")),
         "distance": _to_float(_first_of(raw, "distance", "dist", "length")),
+        "distance_points": _to_float(_first_of(raw, "distance_points", "dist_pts", "dpts", "distpoints", "distance_pts")),
         "points": _to_float(_first_of(raw, "points", "pts", "total", "total_points")),
+        "judge_points": _to_float(_first_of(raw, "judge_points", "jud_pts", "jpts", "style_points", "style_pts")),
+        "judge_scores": _extract_judge_scores(raw),
         "speed": _to_float(_first_of(raw, "speed", "vspeed", "inrun_speed")),
         "wind": _to_float(_first_of(raw, "wind", "wind_avg")),
         "wind_comp": _to_float(_first_of(raw, "wind_comp", "windcomp", "windpts")),
@@ -900,6 +924,45 @@ def _parse_primary_json(
 
     entries = _sort_entries(entries)
 
+    # Uzupełnij diff_points względem lidera (jak w FIS LIVE)
+    leader_pts: Optional[float] = None
+    for entry in entries:
+        tp = entry.get("total_points")
+        if isinstance(tp, (int, float)):
+            if leader_pts is None or float(tp) > leader_pts:
+                leader_pts = float(tp)
+    if leader_pts is not None:
+        for entry in entries:
+            tp = entry.get("total_points")
+            if isinstance(tp, (int, float)):
+                entry["diff_points"] = round(float(tp) - leader_pts, 2)
+            else:
+                entry["diff_points"] = None
+
+    # Sprawdź, czy w bieżącej sesji ktokolwiek oddał już skok!
+    # Zapobiega wyświetlaniu starego skoku (np. z Treningu 2) przed rozpoczęciem Kwalifikacji / Konkursu.
+    has_session_jumps = any(
+        entry.get("total_points") is not None
+        or any(
+            isinstance(j, dict) and (j.get("distance") is not None or j.get("points") is not None)
+            for j in (entry.get("jumps") or [])
+        )
+        for entry in entries
+    )
+
+    if not has_session_jumps and current_jumper is not None:
+        has_stale_jump = (
+            current_jumper.get("distance") is not None
+            or current_jumper.get("points") is not None
+        )
+        if has_stale_jump:
+            current_jumper = None
+
+    raw_to_beat = _first_of(data, "to_beat", "tobeat", "toBeat")
+    to_beat = _to_float(raw_to_beat.get("distance") if isinstance(raw_to_beat, dict) else raw_to_beat)
+    if to_beat is None and isinstance(raw_to_beat, dict):
+        to_beat = _to_float(_first_of(raw_to_beat, "dist", "m", "meters"))
+
     # Uznaj odpowiedź primary za pustą (trigger fallback) jeśli brak wyników, startlisty, aktualnego skoczka i komunikatów
     has_meaningful_payload = bool(entries or startlist_jumpers or current_jumper or next_jumper or messages or round_code)
     if not has_meaningful_payload:
@@ -914,6 +977,8 @@ def _parse_primary_json(
         startlist_count=len(startlist_jumpers),
         has_active_session_window=session_doc is not None,
     )
+    if not has_session_jumps and state == "LIVE":
+        state = "STARTING_SOON"
 
     event_place = _first_of(event, "place", "venue", "location", "city") or (session_doc.get("event_place") if session_doc else None)
     ev_date = _first_of(event, "date", "event_date") or (str(session_doc.get("date") or "")[:10] if session_doc and session_doc.get("date") else None)
@@ -933,6 +998,8 @@ def _parse_primary_json(
         "messages": messages,
         "current_jumper": current_jumper,
         "next_jumper": next_jumper,
+        "has_session_jumps": has_session_jumps,
+        "to_beat": to_beat,
         "startlist_count": len(startlist_jumpers),
         "raceinfo": raceinfo,
         "entries": entries,
@@ -1264,6 +1331,64 @@ async def _fetch_live_snapshot_uncached(db, codex: str, session_doc: Optional[Di
 # ==========================================
 # PUBLICZNE API SERWISU
 # ==========================================
+async def _fetch_event_sessions_for_live(
+    db,
+    selected_session: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Zwraca listę wszystkich nieodwołanych sesji z tego samego eventu / weekendu (osobno każda sesja)."""
+    if db is None or not selected_session:
+        return []
+    event_id = str(selected_session.get("event_id") or "").strip()
+    event_place = str(selected_session.get("event_place") or "").strip()
+    sel_date_str = str(selected_session.get("date") or "")[:10]
+    query: Dict[str, Any] = {"is_cancelled": {"$ne": True}}
+    if event_id:
+        query["event_id"] = event_id
+    elif event_place and sel_date_str:
+        try:
+            d0 = datetime.date.fromisoformat(sel_date_str)
+            query["event_place"] = event_place
+            query["date"] = {
+                "$gte": (d0 - datetime.timedelta(days=2)).isoformat(),
+                "$lte": (d0 + datetime.timedelta(days=2)).isoformat(),
+            }
+        except ValueError:
+            return []
+    else:
+        return []
+
+    docs = await db["sessions"].find(
+        query,
+        {
+            "_id": 1,
+            "event_place": 1,
+            "title": 1,
+            "session_type": 1,
+            "date": 1,
+            "time": 1,
+            "codex": 1,
+            "results_status": 1,
+            "results_data.results": 1,
+        },
+    ).sort([("date", 1), ("time", 1), ("_id", 1)]).to_list(length=30)
+
+    out: List[Dict[str, Any]] = []
+    for d in docs:
+        res_list = (d.get("results_data") or {}).get("results") or []
+        out.append({
+            "id": str(d["_id"]),
+            "event_place": d.get("event_place"),
+            "title": d.get("title"),
+            "session_type": _normalize_session_type(d),
+            "date": str(d.get("date") or "")[:10] or None,
+            "time": str(d.get("time") or "").strip() or None,
+            "codex": _normalize_codex(d.get("codex")),
+            "has_results": isinstance(res_list, list) and len(res_list) > 0,
+            "results_status": d.get("results_status"),
+        })
+    return out
+
+
 async def get_live_results_snapshot(
     db,
     session_id: Optional[str] = None,
@@ -1283,29 +1408,38 @@ async def get_live_results_snapshot(
     )
     selected_session = selection.get("selected_session")
     codex = selection.get("codex")
+    available_sessions = await _fetch_event_sessions_for_live(db, selected_session)
 
     if not codex:
-        return _empty_snapshot(
+        empty = _empty_snapshot(
             enabled=True,
             session_doc=selected_session,
             codex=None,
             state="IDLE",
             source_used="none",
         )
+        empty["available_sessions"] = available_sessions
+        return empty
 
     cache = _get_live_cache()
     cached = cache.get(codex)
     if cached is not None:
-        return _attach_session_context(cached, selected_session, codex)
+        out = _attach_session_context(cached, selected_session, codex)
+        out["available_sessions"] = available_sessions
+        return out
 
     lock = _get_codex_lock(codex)
     async with lock:
         cached = cache.get(codex)
         if cached is not None:
-            return _attach_session_context(cached, selected_session, codex)
+            out = _attach_session_context(cached, selected_session, codex)
+            out["available_sessions"] = available_sessions
+            return out
         snapshot = await _fetch_live_snapshot_uncached(db, codex, selected_session)
         cache[codex] = snapshot
-        return copy.deepcopy(snapshot)
+        out = copy.deepcopy(snapshot)
+        out["available_sessions"] = available_sessions
+        return out
 
 
 def _is_source_finished(snapshot: Optional[Dict[str, Any]]) -> bool:

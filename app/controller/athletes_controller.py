@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from starlette import status
 from pydantic import BaseModel, Field
 from typing import Optional, List, Any
-from datetime import datetime, timezone
+from datetime import datetime, date as dt_date, timezone
 import asyncio
 import re
 
@@ -555,6 +555,197 @@ async def get_athlete_price_history(
 
     return {
         "fis_code": fis_code,
+        "season": season_filter,
+        "seasons": available_seasons,
+        "summary": summary,
+        "points": points,
+    }
+
+
+@router.get("/{fis_code}/pk-price-history")
+@limiter.limit("60/minute")
+async def get_athlete_pk_price_history(
+    fis_code: int,
+    request: Request,
+    season: Optional[str] = Query(default=None, max_length=20),
+    user: dict = Depends(require_role(Role.USER_PRO, Role.ADMIN)),
+):
+    """
+    Zwraca historię cen PK (Puchar Kontynentalny / COC) aktualizowaną po każdym konkursie.
+    Zwraca `has_pk_history: False` dla skoczków, którzy nie startowali w PK.
+    """
+    db = request.app.database
+    season_filter = season.strip() if season and season.strip() else None
+
+    pk_doc = await db["pk_athletes_prices"].find_one(
+        {"_id": fis_code},
+        {"_id": 1, "price": 1, "price_history": 1, "last_coc_points_avg": 1},
+    )
+    ph_docs = (
+        await db["pk_price_history"]
+        .find({"fis_code": fis_code}, {"_id": 0})
+        .sort("updated_at", 1)
+        .to_list(length=500)
+    )
+    coc_participation = await db["sessions"].find_one(
+        {
+            "category_code": "COC",
+            "results_data.results.fis_code": {"$in": [fis_code, str(fis_code)]},
+        },
+        {"_id": 1},
+    )
+    has_pk_participation = bool(ph_docs or coc_participation)
+    if not has_pk_participation:
+        return {
+            "fis_code": fis_code,
+            "has_pk_history": False,
+            "season": season_filter,
+            "seasons": [],
+            "summary": None,
+            "points": [],
+        }
+
+    # Zbierz połączoną historię: pk_price_history (per konkurs) + seed/wpisy z pk_athletes_prices.price_history
+    merged: list[dict] = []
+    seen_session_ids: set[str] = set()
+    session_ids_to_lookup: set[str] = set()
+
+    for doc in ph_docs:
+        sid = str(doc.get("session_id") or "").strip()
+        if sid:
+            seen_session_ids.add(sid)
+            session_ids_to_lookup.add(sid)
+        dt = _parse_utc_datetime(doc.get("updated_at")) or _parse_utc_datetime(doc.get("date"))
+        price_raw = doc.get("price")
+        if dt is None or price_raw is None:
+            continue
+        merged.append({
+            "_dt": dt,
+            "_session_id": sid or None,
+            "date": dt.isoformat(),
+            "event_date": str(doc.get("date") or "")[:10] or None,
+            "event_place": doc.get("event_place") or None,
+            "source": "competition",
+            "price": round(float(price_raw), 2),
+            "previous_price": round(float(doc["previous_price"]), 2) if doc.get("previous_price") is not None else None,
+            "delta": round(float(doc["delta"]), 2) if doc.get("delta") is not None else None,
+            "actual_pts": doc.get("actual_pts"),
+            "expected_pts": doc.get("expected_pts"),
+        })
+
+    if pk_doc and isinstance(pk_doc.get("price_history"), list):
+        for entry in pk_doc["price_history"]:
+            if not isinstance(entry, dict):
+                continue
+            sid = str(entry.get("session_id") or "").strip()
+            if sid and sid in seen_session_ids:
+                continue
+            if sid:
+                session_ids_to_lookup.add(sid)
+            dt = _parse_utc_datetime(entry.get("updated_at")) or _parse_utc_datetime(entry.get("date"))
+            price_raw = entry.get("price")
+            if dt is None or price_raw is None:
+                continue
+            merged.append({
+                "_dt": dt,
+                "_session_id": sid or None,
+                "date": dt.isoformat(),
+                "event_date": str(entry.get("date") or "")[:10] or None,
+                "event_place": entry.get("event_place") or None,
+                "source": str(entry.get("source") or "seed"),
+                "price": round(float(price_raw), 2),
+                "previous_price": round(float(entry["previous_price"]), 2) if entry.get("previous_price") is not None else None,
+                "delta": round(float(entry["delta"]), 2) if entry.get("delta") is not None else None,
+                "actual_pts": entry.get("actual_pts"),
+                "expected_pts": entry.get("expected_pts"),
+            })
+
+    if not merged:
+        # Zawodnik skakał w COC, ale nie miał jeszcze wyliczonej historii cen PK
+        return {
+            "fis_code": fis_code,
+            "has_pk_history": False,
+            "season": season_filter,
+            "seasons": [],
+            "summary": None,
+            "points": [],
+        }
+
+    # Uzupełnij sezon i miejsce z kolekcji sessions
+    session_meta: dict[str, dict] = {}
+    if session_ids_to_lookup:
+        s_docs = await db["sessions"].find(
+            {"_id": {"$in": list(session_ids_to_lookup)}},
+            {"_id": 1, "season": 1, "event_place": 1, "date": 1},
+        ).to_list(length=len(session_ids_to_lookup) + 5)
+        for s in s_docs:
+            session_meta[str(s["_id"])] = {
+                "season": str(s.get("season") or "").strip() or None,
+                "event_place": s.get("event_place"),
+                "event_date": str(s.get("date") or "")[:10] or None,
+            }
+
+    merged.sort(key=lambda x: (x.get("event_date") or x["date"][:10], 0 if x["source"] == "seed" else 1, x["_dt"]))
+
+    all_points: list[dict] = []
+    seasons_set: set[str] = set()
+    prev_seen: Optional[float] = None
+    for item in merged:
+        meta = session_meta.get(item["_session_id"]) if item.get("_session_id") else None
+        ev_date = item.get("event_date") or (meta.get("event_date") if meta else None)
+        resolved_season = (meta.get("season") if meta else None)
+        if not resolved_season:
+            try:
+                d_obj = dt_date.fromisoformat(ev_date) if ev_date else item["_dt"].date()
+            except ValueError:
+                d_obj = item["_dt"].date()
+            resolved_season = get_current_fis_season_code(d_obj)
+        seasons_set.add(resolved_season)
+
+        price = item["price"]
+        prev_price = item["previous_price"] if item["previous_price"] is not None else prev_seen
+        delta = item["delta"] if item["delta"] is not None else (round(price - prev_price, 2) if prev_price is not None else 0.0)
+        prev_seen = price
+
+        all_points.append({
+            "date": item["date"],
+            "event_date": ev_date,
+            "event_place": item.get("event_place") or (meta.get("event_place") if meta else None),
+            "source": item["source"],
+            "session_id": item.get("_session_id"),
+            "season": resolved_season,
+            "price": price,
+            "previous_price": prev_price,
+            "delta": delta,
+            "actual_pts": item.get("actual_pts"),
+            "expected_pts": item.get("expected_pts"),
+        })
+
+    available_seasons = sorted(seasons_set, reverse=True)
+    points = [p for p in all_points if p["season"] == season_filter] if season_filter else all_points
+    if not points:
+        return {
+            "fis_code": fis_code,
+            "has_pk_history": True,
+            "season": season_filter,
+            "seasons": available_seasons,
+            "summary": None,
+            "points": [],
+        }
+
+    prices = [p["price"] for p in points]
+    summary = {
+        "start_price": prices[0],
+        "current_price": prices[-1],
+        "min_price": min(prices),
+        "max_price": max(prices),
+        "total_delta": round(prices[-1] - prices[0], 2),
+        "changes_count": sum(1 for p in points if p["delta"] is not None and p["delta"] != 0),
+        "seasons": available_seasons,
+    }
+    return {
+        "fis_code": fis_code,
+        "has_pk_history": True,
         "season": season_filter,
         "seasons": available_seasons,
         "summary": summary,

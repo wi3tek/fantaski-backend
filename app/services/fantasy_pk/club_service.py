@@ -5,7 +5,9 @@ from typing import Any, Dict, List, Optional
 from fastapi import HTTPException
 from pymongo.errors import DuplicateKeyError
 
+from app.config import COMPETITION_POINTS
 from app.infrastructure.cache import get_cached_value, set_cached_value
+from app.services.draft_service import get_current_fis_season_code
 from app.services.fantasy_pk.constants import (
     PK_ALLOWED_BONUSES,
     PK_BONUS_CAPTAIN,
@@ -110,24 +112,86 @@ async def _detect_active_coc_start_list(db, gameweeks: List[Dict[str, Any]]) -> 
     }
 
 
+async def _fetch_coc_season_points_map(db, season: str) -> Dict[int, int]:
+    """Sumuje punkty klasyfikacji generalnej PK (COC IND) w podanym sezonie dla każdego skoczka."""
+    s_clean = str(season or "").strip()
+    if not s_clean:
+        return {}
+    variants = [s_clean]
+    if s_clean.isdigit() and len(s_clean) == 4:
+        yr = int(s_clean)
+        variants.extend([f"{yr - 1}/{s_clean}", f"{yr - 1}/{s_clean[-2:]}"])
+    cursor = db["sessions"].find(
+        {
+            "season": {"$in": variants},
+            "category_code": PK_CATEGORY_CODE,
+            "session_type": "COMPETITION",
+            "gender": {"$ne": "W"},
+            "is_cancelled": {"$ne": True},
+            "results_data.is_cancelled": {"$ne": True},
+            "results_data.results.0": {"$exists": True},
+        },
+        {"_id": 1, "type": 1, "title": 1, "results_data.results": 1},
+    )
+    docs = await cursor.to_list(length=200)
+    totals: Dict[int, int] = {}
+    for doc in docs:
+        t_up = str(doc.get("type") or "").strip().upper()
+        title_low = str(doc.get("title") or "").strip().lower()
+        if t_up and t_up != "IND":
+            continue
+        if "team" in title_low or "super team" in title_low or "duet" in title_low:
+            continue
+        for row in (doc.get("results_data") or {}).get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            fc = normalize_fis_code(row.get("fis_code"))
+            if fc is None:
+                continue
+            pts_raw = row.get("competition_points")
+            pts = 0
+            if pts_raw is not None:
+                try:
+                    pts = int(float(pts_raw))
+                except (TypeError, ValueError):
+                    pts = 0
+            else:
+                rk_raw = row.get("rank")
+                st_up = str(row.get("status") or "").strip().upper()
+                if st_up in {"", "CLASSIFIED"} and rk_raw is not None:
+                    try:
+                        pts = int(COMPETITION_POINTS.get(int(str(rk_raw).strip().rstrip(".")), 0))
+                    except (TypeError, ValueError):
+                        pts = 0
+            if pts > 0:
+                totals[fc] = totals.get(fc, 0) + pts
+    return totals
+
+
 async def get_transfer_market(db) -> Dict[str, Any]:
     """
-    Zwraca listę skoczków Fantasy PK z cenami PK, formą z `COC` (`recent_ranks`)
+    Zwraca listę skoczków Fantasy PK z cenami PK, formą z `COC` (`recent_ranks`),
+    punktami generalnymi PK z bieżącego i poprzedniego sezonu
     oraz flagą oficjalnej listy startowej PDF jeśli istnieje.
     """
-    cached = get_cached_value("short", "pk_transfer_market_v1")
+    cached = get_cached_value("short", "pk_transfer_market_v2")
     if cached is not None:
         return cached
 
     if await db["pk_athletes_prices"].count_documents({}, limit=1) == 0:
         await seed_pk_prices(db)
 
-    price_docs, gameweeks = await asyncio.gather(
+    cur_season = get_current_fis_season_code()
+    prev_season = str(int(cur_season) - 1) if cur_season.isdigit() else cur_season
+
+    price_docs, gameweeks, coc_pts_curr_map, coc_pts_prev_map = await asyncio.gather(
         db["pk_athletes_prices"]
         .find({}, {"price_history": 0})
         .sort([("price", -1), ("full_name", 1)])
         .to_list(length=1000),
         get_pk_gameweeks(db),
+        _fetch_coc_season_points_map(db, cur_season),
+        _fetch_coc_season_points_map(db, prev_season),
     )
 
     fis_codes = [d["fis_code"] for d in price_docs if d.get("fis_code") is not None]
@@ -153,12 +217,16 @@ async def get_transfer_market(db) -> Dict[str, Any]:
             "price_updated_at": _serialize_dt(doc.get("price_updated_at")),
             "wc_bonus_flag": bool(doc.get("wc_bonus_flag", False)),
             "last_coc_points_avg": float(doc.get("last_coc_points_avg") or 0.0),
+            "coc_pts_current": int(coc_pts_curr_map.get(fc, 0)),
+            "coc_pts_prev": int(coc_pts_prev_map.get(fc, 0)),
             "recent_ranks": form.get("recent_ranks") or [],
             "recent_form": form.get("recent_form") or [],
             "on_start_list": fc in start_codes if start_list_info["found"] else False,
         })
 
     payload = {
+        "season_current": cur_season,
+        "season_prev": prev_season,
         "start_list": {
             "found": start_list_info["found"],
             "source_label": start_list_info["source_label"],
@@ -167,7 +235,7 @@ async def get_transfer_market(db) -> Dict[str, Any]:
         },
         "athletes": athletes,
     }
-    set_cached_value("short", "pk_transfer_market_v1", payload)
+    set_cached_value("short", "pk_transfer_market_v2", payload)
     return payload
 
 

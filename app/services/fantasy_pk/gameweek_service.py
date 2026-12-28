@@ -13,6 +13,7 @@ from app.services.fantasy_pk.constants import (
     PK_GAMEWEEK_UPCOMING,
     utc_now,
 )
+from app.services.scrapers.event_scraper import WARSAW_TZ
 from app.services.scrapers.schedule_window import (
     TRAINING_SESSION_ID_SUFFIX_REGEX,
     parse_session_start_dt,
@@ -219,15 +220,27 @@ async def sync_pk_gameweeks_from_sessions(
 
 
 async def ensure_coc_calendar_seeded_if_empty(db, season: Optional[str] = None) -> None:
-    """Jeśli brak jakichkolwiek sesji COC w bazie dla bieżącego sezonu, pobiera je jednorazowo z kalendarza FIS."""
+    """
+    Upewnia się, że w bazie znajduje się aktualny/zimowy kalendarz COC dla bieżącego sezonu.
+    Nie zatrzymuje się na samych starych letnich sesjach — jeśli brak jakiegokolwiek przyszłego
+    konkursu COC (date >= dziś), pobiera brakujące weekendy z kalendarza FIS (z cooldownem 30 min).
+    """
     if db is None:
         return
     cur_season = str(season or get_current_fis_season_code()).strip()
-    existing_cnt = await db["sessions"].count_documents(
-        {"season": {"$in": _season_variants(cur_season)}, "category_code": PK_CATEGORY_CODE},
+    today_iso = datetime.datetime.now(WARSAW_TZ).date().isoformat()
+    upcoming_cnt = await db["sessions"].count_documents(
+        {
+            "season": {"$in": _season_variants(cur_season)},
+            "category_code": PK_CATEGORY_CODE,
+            "session_type": "COMPETITION",
+            "gender": {"$ne": "W"},
+            "is_cancelled": {"$ne": True},
+            "date": {"$gte": today_iso},
+        },
         limit=1,
     )
-    if existing_cnt > 0:
+    if upcoming_cnt > 0:
         return
 
     marker_id = f"pk_coc_calendar_bootstrap_{cur_season}"
