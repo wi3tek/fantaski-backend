@@ -156,6 +156,77 @@ async def ensure_all_indexes(db):
         name="idx_esm_runs_season_captured",
     )
 
+    # 7. Kolekcje Fantasy PK (BETA) — w pełni odizolowane od kolekcji produkcyjnych
+    await _safe_index(
+        db["pk_athletes_prices"],
+        [("price", pymongo.DESCENDING)],
+        name="idx_pk_athletes_price",
+    )
+    await _safe_index(
+        db["pk_athletes_prices"],
+        [("country_code", pymongo.ASCENDING)],
+        name="idx_pk_athletes_country",
+    )
+    await _safe_index(
+        db["pk_price_history"],
+        [("session_id", pymongo.ASCENDING), ("fis_code", pymongo.ASCENDING)],
+        unique=True,
+        name="idx_pk_price_history_session_fis_unique",
+    )
+    await _safe_index(
+        db["pk_price_history"],
+        [("fis_code", pymongo.ASCENDING), ("updated_at", pymongo.DESCENDING)],
+        name="idx_pk_price_history_fis_updated",
+    )
+    await _safe_index(
+        db["pk_clubs"],
+        [("user_id", pymongo.ASCENDING)],
+        unique=True,
+        name="idx_pk_clubs_user_unique",
+    )
+    await _safe_index(
+        db["pk_clubs"],
+        [("total_points", pymongo.DESCENDING), ("best_gameweek_points", pymongo.DESCENDING), ("created_at", pymongo.ASCENDING)],
+        name="idx_pk_clubs_standings",
+    )
+    await _safe_index(
+        db["pk_leagues"],
+        [("invite_code", pymongo.ASCENDING)],
+        unique=True,
+        name="idx_pk_leagues_invite_code_unique",
+    )
+    await _safe_index(
+        db["pk_leagues"],
+        [("creator_id", pymongo.ASCENDING)],
+        name="idx_pk_leagues_creator",
+    )
+    await _safe_index(
+        db["pk_leagues"],
+        [("members.user_id", pymongo.ASCENDING)],
+        name="idx_pk_leagues_member_user",
+    )
+    await _safe_index(
+        db["pk_gameweeks"],
+        [("season", pymongo.ASCENDING), ("start_date", pymongo.ASCENDING)],
+        name="idx_pk_gameweeks_season_start",
+    )
+    await _safe_index(
+        db["pk_gameweeks"],
+        [("status", pymongo.ASCENDING), ("deadline_utc", pymongo.ASCENDING)],
+        name="idx_pk_gameweeks_status_deadline",
+    )
+    await _safe_index(
+        db["pk_score_ledger"],
+        [("club_id", pymongo.ASCENDING), ("gameweek_id", pymongo.ASCENDING)],
+        unique=True,
+        name="idx_pk_score_ledger_club_gw_unique",
+    )
+    await _safe_index(
+        db["pk_score_ledger"],
+        [("gameweek_id", pymongo.ASCENDING)],
+        name="idx_pk_score_ledger_gw",
+    )
+
 
 async def create_all_indexes():
     print("=" * 60)

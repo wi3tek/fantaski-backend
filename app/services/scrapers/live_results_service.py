@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import datetime
+import hashlib
 import logging
 import math
 import re
@@ -19,6 +20,7 @@ from app.config import (
     TEAM_POINTS,
     settings,
 )
+from app.infrastructure.cache import register_cache_clear_hook
 from app.services.scrapers.schedule_window import WARSAW_TZ, parse_session_start_dt, parse_utc_datetime
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,14 @@ _LIVE_CACHE_TTL_CONFIGURED: int = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 
 _LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=4, ttl=15)
 _ATHLETE_BY_FIS_CACHE: TTLCache = TTLCache(maxsize=2, ttl=6 * 3600)
 _CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
+
+
+def _clear_live_status_cache_hook(cache_tier: Optional[str] = None) -> None:
+    if cache_tier is None or cache_tier in {"short", "medium"}:
+        _LIVE_STATUS_CACHE.clear()
+
+
+register_cache_clear_hook(_clear_live_status_cache_hook)
 
 _PRIMARY_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
 _FALLBACK_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
@@ -1394,6 +1404,35 @@ async def _get_latest_results_meta(db) -> Dict[str, Optional[str]]:
     }
 
 
+async def _compute_data_version(db, latest_results_meta: Dict[str, Optional[str]]) -> str:
+    """Deterministyczny znacznik wersji danych (wyniki + synchronizacja cen ESM)."""
+    esm_last_synced = ""
+    esm_last_checked = ""
+    if db is not None:
+        try:
+            esm_state = await db["system_events"].find_one(
+                {"_id": "esm_price_sync_state"},
+                {"last_synced_at": 1, "last_checked_at": 1},
+            )
+            if esm_state:
+                synced_dt = parse_utc_datetime(esm_state.get("last_synced_at"))
+                checked_dt = parse_utc_datetime(esm_state.get("last_checked_at"))
+                if synced_dt is not None:
+                    esm_last_synced = synced_dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+                if checked_dt is not None:
+                    esm_last_checked = checked_dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        except Exception as exc:
+            logger.warning("Nie udało się pobrać esm_price_sync_state dla data_version: %s", type(exc).__name__)
+
+    raw_sig = "|".join([
+        str(latest_results_meta.get("latest_results_at") or ""),
+        str(latest_results_meta.get("latest_results_session_id") or ""),
+        esm_last_synced,
+        esm_last_checked,
+    ])
+    return hashlib.sha1(raw_sig.encode("utf-8")).hexdigest()[:16]
+
+
 async def get_live_status(db) -> Dict[str, Any]:
     """
     Lekki check dla menu nawigacji (cache 15 s) z dwustopniową logiką pulsowania:
@@ -1402,7 +1441,7 @@ async def get_live_status(db) -> Dict[str, Any]:
     - "soft": wyłącznie zakończony trening (t1/t2 finished/official), 60–180 min przed startem lub dzień treningowy
     - "none": poza oknem lub sesja ma już oficjalne wyniki
     Dodatkowo zwraca opcjonalne pola latest_results_at / latest_results_session_id / latest_results_label
-    dla wskaźnika „Nowe wyniki” w menu frontendu.
+    dla wskaźnika „Nowe wyniki” w menu frontendu oraz deterministyczny znacznik data_version.
     """
     cached = _LIVE_STATUS_CACHE.get("status")
     if cached is not None:
@@ -1414,6 +1453,7 @@ async def get_live_status(db) -> Dict[str, Any]:
     training_probe_session = selection.get("training_probe_session")
     window_state = selection.get("window_state") or "none"
     latest_results_meta = await _get_latest_results_meta(db)
+    data_version = await _compute_data_version(db, latest_results_meta)
 
     if not settings.LIVE_ENABLED:
         payload = {
@@ -1422,6 +1462,7 @@ async def get_live_status(db) -> Dict[str, Any]:
             "pulse_level": "none",
             "active_session": None,
             "next_session": _serialize_session_summary(next_session),
+            "data_version": data_version,
             **latest_results_meta,
         }
         _LIVE_STATUS_CACHE["status"] = payload
@@ -1476,6 +1517,7 @@ async def get_live_status(db) -> Dict[str, Any]:
         "pulse_level": pulse_level,
         "active_session": _serialize_session_summary(active_session, round_code=round_code),
         "next_session": _serialize_session_summary(next_session),
+        "data_version": data_version,
         **latest_results_meta,
     }
     _LIVE_STATUS_CACHE["status"] = payload
@@ -1784,7 +1826,8 @@ async def persist_live_session_provisional(
         await notify_season_started_for_session(db, candidate_doc)
         label = f"{candidate_doc.get('event_place') or ''} ({candidate_doc.get('date') or ''})".strip()
         await mark_model_needs_retrain(db, session_label=label)
-        clear_cache("medium")
+    clear_cache("short")
+    clear_cache("medium")
 
     logger.info(
         "[LIVE] Zapisano ukończoną sesję %s jako PROVISIONAL (entries=%d, first_save=%s).",

@@ -7,7 +7,7 @@ from typing import Optional, Dict, Any
 
 from app.services.scrapers.scraper import fetch_fis_calendar
 from app.services.scrapers.event_scraper import fetch_event_details
-from app.services.hill_service import normalize_place_name
+from app.services.hill_service import normalize_place_name, normalize_hill_type
 
 logger = logging.getLogger(__name__)
 
@@ -148,20 +148,36 @@ async def get_next_upcoming_competition(
     today_str = today.isoformat()
 
     # --- KROK 1: Sprawdzenie sesji w bazie MongoDB ---
+    target_cat = (target_category or "WC").upper().strip()
     try:
-        future_session = await db["sessions"].find_one({
+        future_query: Dict[str, Any] = {
             "date": {"$gte": today_str},
-            "session_type": {"$in": ["COMPETITION", "QUA"]}
-        }, sort=[("date", 1), ("time", 1)])
+            "session_type": {"$in": ["COMPETITION", "QUA"]},
+            "category_code": target_cat,
+            "is_cancelled": {"$ne": True},
+        }
+        future_session = await db["sessions"].find_one(
+            future_query,
+            sort=[("date", 1), ("time", 1)],
+        )
 
         if future_session:
             place_name = normalize_place_name(future_session.get("event_place"), future_session.get("event_country"))
-            hill_size = future_session.get("hillSize") or 130
-            hill_type = future_session.get("hillType") or "LARGE"
+            hill_size = int(future_session.get("hillSize") or 130)
+            hill_type = normalize_hill_type(future_session.get("hillType"), hill_size)
             hill = await db["hills"].find_one({
                 "place": {"$regex": f"^{re.escape(place_name)}$", "$options": "i"},
                 "size": hill_size
             })
+            if not hill:
+                hill = await db["hills"].find_one({
+                    "place": {"$regex": f"^{re.escape(place_name)}$", "$options": "i"},
+                    "is_current": True
+                })
+            if not hill:
+                hill = await db["hills"].find_one({
+                    "place": {"$regex": f"^{re.escape(place_name)}$", "$options": "i"},
+                })
 
             res = {
                 "found": True,
@@ -169,9 +185,9 @@ async def get_next_upcoming_competition(
                 "place": place_name,
                 "country": future_session.get("event_country") or "",
                 "country_code": future_session.get("event_country") or "",
-                "hill_id": hill["_id"] if hill else f"{place_name.upper()}_HS{int(hill_size)}",
-                "hill_size": int(hill_size),
-                "hill_type": hill_type,
+                "hill_id": hill["_id"] if hill else f"{place_name.upper()}_HS{hill_size}",
+                "hill_size": int(hill["size"]) if hill and hill.get("size") else hill_size,
+                "hill_type": normalize_hill_type(hill.get("type") if hill else hill_type, int(hill["size"]) if hill and hill.get("size") else hill_size),
                 "date": future_session.get("date"),
                 "time": future_session.get("time") or "16:00",
                 "competition_type": future_session.get("category_code") or target_category,
@@ -248,7 +264,8 @@ async def get_next_upcoming_competition(
             })
 
         default_size = 142 if "ruka" in place_name.lower() else (hill.get("size", 130) if hill else 130)
-        default_type = hill.get("type", "LARGE") if hill else "LARGE"
+        resolved_size = int(hill.get("size", default_size)) if hill else int(default_size)
+        default_type = normalize_hill_type(hill.get("type") if hill else None, resolved_size)
 
         res = {
             "found": True,
@@ -256,8 +273,8 @@ async def get_next_upcoming_competition(
             "place": place_name,
             "country": country_code,
             "country_code": country_code,
-            "hill_id": hill["_id"] if hill else f"{place_name.upper()}_HS{default_size}",
-            "hill_size": hill.get("size", default_size) if hill else default_size,
+            "hill_id": hill["_id"] if hill else f"{place_name.upper()}_HS{resolved_size}",
+            "hill_size": resolved_size,
             "hill_type": default_type,
             "date": target_race.get("date") or today_str,
             "time": target_race.get("time") or "16:00",

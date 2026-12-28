@@ -1,0 +1,289 @@
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from app.auth import get_current_user, get_current_user_optional, require_role
+from app.config import settings
+from app.infrastructure.limiter import limiter
+from app.services.auth_service import Role
+from app.services.fantasy_pk.club_service import (
+    _serialize_gw,
+    get_club_snapshot,
+    get_general_standings,
+    get_my_club_details,
+    get_transfer_market,
+    save_my_club,
+)
+from app.services.fantasy_pk.constants import (
+    PK_BENCH_COUNT,
+    PK_BONUS_LIMITS,
+    PK_BUDGET_START,
+    PK_FREE_TRANSFERS_PER_GW,
+    PK_MAX_PER_COUNTRY,
+    PK_MAX_PRIVATE_LEAGUES_PER_USER,
+    PK_PRICE_MAX,
+    PK_PRICE_MIN,
+    PK_PRICE_STEP,
+    PK_SQUAD_SIZE,
+    PK_STARTERS_COUNT,
+)
+from app.services.fantasy_pk.gameweek_service import get_pk_gameweeks
+from app.services.fantasy_pk.league_service import (
+    create_pk_league,
+    get_user_pk_leagues,
+    join_pk_league_by_code,
+    remove_pk_league_member,
+)
+from app.services.fantasy_pk.pricing_engine import seed_pk_prices, update_pk_prices_for_session
+from app.services.fantasy_pk.scoring_service import ensure_clubs_locked_for_gameweek, score_gameweek
+from app.services.season_utils import get_current_fis_season_code
+
+router = APIRouter(prefix="/fantasy-pk", tags=["Fantasy PK (BETA)"])
+
+
+def _require_fantasy_pk_enabled() -> None:
+    if not settings.FANTASY_PK_ENABLED:
+        raise HTTPException(
+            status_code=404,
+            detail="Moduł Fantasy PK (BETA) jest obecnie wyłączony.",
+        )
+
+
+class SavePkClubRequest(BaseModel):
+    name: str = Field(..., min_length=3, max_length=40)
+    starters: List[int] = Field(..., min_length=4, max_length=4)
+    bench: List[int] = Field(..., min_length=4, max_length=4)
+    captain_fis_code: Optional[int] = None
+    active_bonus: Optional[str] = None
+    gameweek_id: Optional[str] = None
+
+
+class CreatePkLeagueRequest(BaseModel):
+    name: str = Field(..., min_length=3, max_length=50)
+
+
+class JoinPkLeagueRequest(BaseModel):
+    invite_code: str = Field(..., min_length=6, max_length=8)
+
+
+class RecalculatePkPricesRequest(BaseModel):
+    mode: str = Field(default="seed", description="seed | session")
+    session_id: Optional[str] = None
+    limit_competitions: int = Field(default=15, ge=10, le=25)
+    overwrite_existing: bool = True
+
+
+@router.get("/config")
+@limiter.limit("120/minute")
+async def get_fantasy_pk_config(request: Request):
+    """Zwraca stan flagi FANTASY_PK_ENABLED oraz podstawowe parametry gry."""
+    if not settings.FANTASY_PK_ENABLED:
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "beta": True,
+        "season": get_current_fis_season_code(),
+        "budget_start": PK_BUDGET_START,
+        "price_min": PK_PRICE_MIN,
+        "price_max": PK_PRICE_MAX,
+        "price_step": PK_PRICE_STEP,
+        "squad_size": PK_SQUAD_SIZE,
+        "starters_count": PK_STARTERS_COUNT,
+        "bench_count": PK_BENCH_COUNT,
+        "max_per_country": PK_MAX_PER_COUNTRY,
+        "free_transfers_per_gw": PK_FREE_TRANSFERS_PER_GW,
+        "max_private_leagues": PK_MAX_PRIVATE_LEAGUES_PER_USER,
+        "bonus_limits": dict(PK_BONUS_LIMITS),
+    }
+
+
+@router.get("/gameweeks", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("60/minute")
+async def get_fantasy_pk_gameweeks(
+    request: Request,
+    season: Optional[str] = Query(default=None),
+    current_user: Optional[dict] = Depends(get_current_user_optional),
+):
+    """Lista weekendów/kolejek Fantasy PK wraz z deadlinami UTC i statusem."""
+    db = request.app.database
+    gws = await get_pk_gameweeks(db, season=season)
+    for gw in gws:
+        if gw.get("status") == "LOCKED":
+            await ensure_clubs_locked_for_gameweek(db, gw)
+
+    my_scores_by_gw: dict[str, int] = {}
+    if current_user:
+        my_club = await db["pk_clubs"].find_one({"user_id": str(current_user["_id"])}, {"_id": 1})
+        if my_club:
+            ledger = await db["pk_score_ledger"].find(
+                {"club_id": str(my_club["_id"])},
+                {"gameweek_id": 1, "final_pts": 1},
+            ).to_list(length=200)
+            my_scores_by_gw = {
+                str(item["gameweek_id"]): int(item.get("final_pts") or 0)
+                for item in ledger
+            }
+
+    serialized = []
+    for gw in gws:
+        item = _serialize_gw(gw)
+        if item["id"] in my_scores_by_gw:
+            item["my_points"] = my_scores_by_gw[item["id"]]
+        serialized.append(item)
+
+    return {
+        "season": str(season or get_current_fis_season_code()),
+        "gameweeks": serialized,
+    }
+
+
+@router.get("/transfer-market", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("60/minute")
+async def get_fantasy_pk_transfer_market(request: Request):
+    """Rynek transferowy PK: wyceny PK, recent_ranks z COC oraz flaga oficjalnej listy startowej PDF."""
+    return await get_transfer_market(request.app.database)
+
+
+@router.get("/my-club", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("60/minute")
+async def get_fantasy_pk_my_club(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """Zwraca klub Fantasy PK zalogowanego użytkownika oraz historię kolejek."""
+    return await get_my_club_details(request.app.database, current_user)
+
+
+@router.post("/my-club", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("30/minute")
+async def upsert_fantasy_pk_my_club(
+    request: Request,
+    payload: SavePkClubRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Tworzy lub aktualizuje skład, kolejność ławki, kapitana i bonus klubu PK przed deadlinem."""
+    return await save_my_club(
+        request.app.database,
+        current_user,
+        name=payload.name,
+        starters=payload.starters,
+        bench=payload.bench,
+        captain_fis_code=payload.captain_fis_code,
+        active_bonus=payload.active_bonus,
+        gameweek_id=payload.gameweek_id,
+    )
+
+
+@router.get("/standings", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("60/minute")
+async def get_fantasy_pk_standings(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=100),
+    skip: int = Query(default=0, ge=0),
+    current_user: Optional[dict] = Depends(get_current_user_optional),
+):
+    """Klasyfikacja generalna Fantasy PK z tie-breakerem (suma pkt -> max kolejka -> wcześniejsza rejestracja)."""
+    uid = str(current_user["_id"]) if current_user else None
+    return await get_general_standings(
+        request.app.database,
+        limit=limit,
+        skip=skip,
+        current_user_id=uid,
+    )
+
+
+@router.get("/clubs/{club_id}/snapshot", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("60/minute")
+async def get_fantasy_pk_club_snapshot(
+    request: Request,
+    club_id: str,
+    gameweek_id: Optional[str] = Query(default=None),
+):
+    """
+    Zwraca zablokowany snapshot 4+4, kapitana i użytego bonusu wybranego klubu
+    dla zamkniętej/rozliczonej kolejki (LOCKED/SCORED). Nigdy nie ujawnia draftu przed deadlinem.
+    """
+    return await get_club_snapshot(
+        request.app.database,
+        club_id,
+        gameweek_id=gameweek_id,
+    )
+
+
+@router.get("/leagues", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("60/minute")
+async def get_fantasy_pk_leagues(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """Lista lig prywatnych Fantasy PK, do których należy lub które utworzył użytkownik."""
+    return await get_user_pk_leagues(request.app.database, current_user)
+
+
+@router.post("/leagues", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("15/minute")
+async def create_fantasy_pk_league(
+    request: Request,
+    payload: CreatePkLeagueRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Tworzy nową ligę prywatną Fantasy PK z unikalnym kodem zaproszenia (limit 3 na użytkownika)."""
+    return await create_pk_league(request.app.database, current_user, payload.name)
+
+
+@router.post("/leagues/join", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("20/minute")
+async def join_fantasy_pk_league(
+    request: Request,
+    payload: JoinPkLeagueRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Dołącza do ligi prywatnej Fantasy PK na podstawie kodu zaproszenia."""
+    return await join_pk_league_by_code(request.app.database, current_user, payload.invite_code)
+
+
+@router.delete("/leagues/{league_id}/members/{user_id}", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("20/minute")
+async def delete_fantasy_pk_league_member(
+    request: Request,
+    league_id: str,
+    user_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Usuwa członka z ligi prywatnej PK (wyłącznie twórca/admin ligi)."""
+    return await remove_pk_league_member(request.app.database, current_user, league_id, user_id)
+
+
+@router.post("/admin/recalculate-prices", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("10/minute")
+async def admin_recalculate_pk_prices(
+    request: Request,
+    payload: Optional[RecalculatePkPricesRequest] = None,
+    _admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """Endpoint ADMIN do zasiania lub przeliczenia cen Fantasy PK."""
+    db = request.app.database
+    req = payload or RecalculatePkPricesRequest()
+    if req.mode.strip().lower() == "session":
+        if not req.session_id:
+            raise HTTPException(status_code=400, detail="Tryb 'session' wymaga podania session_id.")
+        return await update_pk_prices_for_session(db, req.session_id)
+    return await seed_pk_prices(
+        db,
+        limit_competitions=req.limit_competitions,
+        overwrite_existing=req.overwrite_existing,
+    )
+
+
+@router.post("/admin/score-gameweek/{gw_id}", dependencies=[Depends(_require_fantasy_pk_enabled)])
+@limiter.limit("15/minute")
+async def admin_score_pk_gameweek(
+    request: Request,
+    gw_id: str,
+    _admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """Endpoint ADMIN do ręcznego rozliczenia / przeliczenia punktów wybranej kolejki PK."""
+    res = await score_gameweek(request.app.database, gw_id)
+    if res.get("status") == "gameweek_not_found":
+        raise HTTPException(status_code=404, detail=f"Nie znaleziono kolejki PK: {gw_id}")
+    return res

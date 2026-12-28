@@ -22,6 +22,12 @@ from app.services.prediction.prediction_config import WEEKEND_LOOKBACK_DAYS
 from app.services.prediction.calendar_service import get_next_upcoming_competition
 from app.services.prediction.retrain_state import clear_model_needs_retrain, get_model_retrain_state
 from app.services.prediction.start_list_service import detect_start_list_fis_codes_for_event
+from app.services.prediction.pk_gem import (
+    build_fc_gem_profile,
+    fetch_fc_gem_stats_map,
+    fetch_pk_discipline_cards_map,
+    fetch_pk_prices_map,
+)
 from app.auth import require_role
 from app.services.auth_service import Role
 from app.services.scrapers.sync_coordinator import (
@@ -65,7 +71,8 @@ class PredictionRequest(BaseModel):
     date: Optional[str] = None
     time: Optional[str] = "15:00"
     weather: Optional[WeatherPayload] = None
-    fis_codes: Optional[List[Union[int, str]]] = Field(default=None, max_length=150)  # Własna lista startowa (jeśli podano)
+    fis_codes: Optional[List[Union[int, str]]] = Field(default=None, max_length=500)  # Własna lista startowa (jeśli podano)
+    use_official_start_list: bool = True
     num_simulations: int = Field(default=100, ge=10, le=400)
 
 
@@ -110,16 +117,109 @@ async def get_hill_weather(
     return await _get_weather_cached_async(place, date, time)
 
 
+@router.get("/start-list")
+@limiter.limit("60/minute")
+async def get_official_start_list(
+    request: Request,
+    hill_place: str = Query(..., description="Nazwa miejscowości skoczni"),
+    date: str = Query(..., description="Data konkursu w formacie YYYY-MM-DD"),
+    competition_type: str = Query("WC", description="Kategoria zawodów (WC, GP, COC, FC)"),
+):
+    """
+    Zwraca oficjalną listę startową FIS (PDF), jeśli została opublikowana dla danego konkursu.
+    Gdy brak PDF zwraca found=false, count=0, athletes=[] (bez błędu 404).
+    """
+    db = request.app.database
+    detected_codes, detected_src = await detect_start_list_fis_codes_for_event(
+        db,
+        hill_place=hill_place,
+        target_date_str=date,
+        competition_type=(competition_type or "WC").upper().strip(),
+    )
+    if not detected_codes:
+        return {
+            "found": False,
+            "source_label": "",
+            "count": 0,
+            "athletes": [],
+        }
+
+    int_codes: List[int] = []
+    str_codes: List[str] = []
+    for c in detected_codes:
+        try:
+            int_codes.append(int(c))
+        except (ValueError, TypeError):
+            pass
+        str_codes.append(str(c).strip())
+
+    raw_athletes = await db["athletes"].find(
+        {
+            "status": "Active",
+            "$or": [
+                {"fis_code": {"$in": int_codes}},
+                {"fis_code": {"$in": str_codes}},
+            ],
+        },
+        {"_id": 0, "fis_code": 1, "full_name": 1, "country_code": 1, "price": 1},
+    ).to_list(length=500)
+
+    target_cat = (competition_type or "WC").upper().strip()
+    is_coc = target_cat == "COC"
+    pk_prices_map = await fetch_pk_prices_map(db, detected_codes) if is_coc else {}
+
+    code_to_ath = {str(a.get("fis_code")): a for a in raw_athletes}
+    ordered_athletes: List[Dict[str, Any]] = []
+    seen = set()
+    for c in detected_codes:
+        str_c = str(c).strip()
+        if str_c in seen or str_c not in code_to_ath:
+            continue
+        seen.add(str_c)
+        ath = code_to_ath[str_c]
+        price_val = pk_prices_map.get(str_c, {}).get("price") if is_coc else ath.get("price")
+        ordered_athletes.append({
+            "fis_code": ath.get("fis_code"),
+            "full_name": ath.get("full_name") or f"#{str_c}",
+            "country_code": ath.get("country_code") or "",
+            "price": price_val,
+            "has_price": price_val is not None,
+        })
+
+    if not ordered_athletes:
+        return {
+            "found": False,
+            "source_label": "",
+            "count": 0,
+            "athletes": [],
+        }
+
+    return {
+        "found": True,
+        "source_label": detected_src,
+        "count": len(ordered_athletes),
+        "athletes": ordered_athletes,
+    }
+
+
 @router.get("/available-athletes")
 @limiter.limit("60/minute")
-async def get_available_athletes(request: Request):
+async def get_available_athletes(
+    request: Request,
+    competition_type: str = Query("WC", description="Kategoria zawodów (WC, GP, COC, FC)"),
+):
     """
     Zwraca listę aktywnych skoczków wraz z parametrem ceny (price), flagą Pucharu Świata
     oraz informacją, czy zawodnik punktował w AKTUALNYM sezonie (TOP 30 w konkursie).
+    Dla `competition_type=COC` ceny i punktujący pochodzą wyłącznie z kontekstu PK (`pk_athletes_prices` + `COC`).
     """
     db = request.app.database
+    target_cat = (competition_type or "WC").upper().strip()
+    is_coc = target_cat == "COC"
     manager = get_prediction_manager()
     wc_set = manager.feature_extractor.wc_athletes_fis
+
+    pk_prices_map = await fetch_pk_prices_map(db) if is_coc else {}
 
     # Znajdź zawodników, którzy zdobyli punkty (TOP 30) w bieżącym sezonie zimowym
     scored_set = set()
@@ -132,11 +232,18 @@ async def get_available_athletes(request: Request):
             month = int(latest_date[5:7]) if len(latest_date) >= 7 else 11
             winter_start = f"{season_year}-11-01" if month >= 10 else f"{season_year-1}-11-01"
 
-            comp_sessions = await db["sessions"].find({
+            scored_query: Dict[str, Any] = {
                 "date": {"$gte": winter_start},
                 "session_type": "COMPETITION",
                 "results_data.results": {"$exists": True, "$ne": []}
-            }, {"results_data.results": 1}).to_list(100)
+            }
+            if is_coc:
+                scored_query["category_code"] = "COC"
+
+            comp_sessions = await db["sessions"].find(
+                scored_query,
+                {"results_data.results": 1},
+            ).to_list(100)
 
             for s in comp_sessions:
                 for r in s.get("results_data", {}).get("results", []):
@@ -153,7 +260,7 @@ async def get_available_athletes(request: Request):
     result = []
     for a in athletes:
         code_str = str(a.get("fis_code", "")).strip()
-        price_val = a.get("price")
+        price_val = pk_prices_map.get(code_str, {}).get("price") if is_coc else a.get("price")
         result.append({
             "fis_code": a.get("fis_code"),
             "full_name": a.get("full_name"),
@@ -206,16 +313,21 @@ async def predict_competition(
     target_date_str = target_date.isoformat()
     date_minus_window_str = (target_date - datetime.timedelta(days=WEEKEND_LOOKBACK_DAYS)).isoformat()
 
+    target_tier = (payload.competition_type or "WC").upper().strip()
+    is_coc = target_tier == "COC"
+
     # 3. Automatyczne wykrycie sesji z bieżącego weekendu (kwalifikacje, treningi, wcześniejszy konkurs)
     weekend_sessions_info = []
     weekend_sessions = []
     try:
         clean_place = payload.hill_place.strip()
-        weekend_query = {
+        weekend_query: Dict[str, Any] = {
             "event_place": {"$regex": f"^{re.escape(clean_place)}$", "$options": "i"},
             "date": {"$gte": date_minus_window_str, "$lte": target_date_str},
             "results_data.results": {"$exists": True, "$ne": []}
         }
+        if is_coc:
+            weekend_query["category_code"] = "COC"
         cursor = db["sessions"].find(weekend_query).sort([("date", 1), ("time", 1)])
         found_sessions = await cursor.to_list(25)
 
@@ -246,7 +358,7 @@ async def predict_competition(
     start_list_source = ""
 
     effective_fis_codes = list(payload.fis_codes) if payload.fis_codes else []
-    if not effective_fis_codes:
+    if not effective_fis_codes and payload.use_official_start_list:
         detected_codes, detected_src = await detect_start_list_fis_codes_for_event(
             db,
             hill_place=payload.hill_place,
@@ -257,6 +369,8 @@ async def predict_competition(
             effective_fis_codes = detected_codes
             start_list_applied = True
             start_list_source = detected_src
+
+    pk_prices_map = await fetch_pk_prices_map(db) if is_coc else {}
 
     if effective_fis_codes and len(effective_fis_codes) > 0:
         int_codes = []
@@ -274,6 +388,8 @@ async def predict_competition(
                 {"fis_code": {"$in": str_codes}}
             ]
         }
+        if start_list_applied:
+            query["status"] = "Active"
         raw_athletes = await athletes_col.find(query).to_list(1000)
         # Zachowaj dokładną kolejność wyjścia na belkę podaną przez użytkownika / listę startową
         code_to_ath = {str(a.get("fis_code")): a for a in raw_athletes}
@@ -281,6 +397,30 @@ async def predict_competition(
             str_c = str(c).strip()
             if str_c in code_to_ath:
                 athletes.append(code_to_ath[str_c])
+    elif is_coc:
+        # W trybie PK (COC) domyślną listą są aktywni skoczkowie z `pk_athletes_prices` (bez mieszania cen PŚ!)
+        pk_int_codes: List[int] = []
+        pk_str_codes: List[str] = []
+        for str_c in pk_prices_map.keys():
+            pk_str_codes.append(str_c)
+            try:
+                pk_int_codes.append(int(str_c))
+            except ValueError:
+                pass
+
+        if pk_int_codes or pk_str_codes:
+            athletes = await athletes_col.find({
+                "status": "Active",
+                "$or": [
+                    {"fis_code": {"$in": pk_int_codes}},
+                    {"fis_code": {"$in": pk_str_codes}},
+                ],
+            }).to_list(1000)
+            athletes.sort(key=lambda a: float(pk_prices_map.get(str(a.get("fis_code", "")).strip(), {}).get("price") or 0.0))
+
+        # Fallback jeśli kolekcja pk_athletes_prices nie została jeszcze zasiana
+        if not athletes:
+            athletes = await athletes_col.find({"status": "Active"}).limit(100).to_list(100)
     else:
         # Domyślnie aktywni skoczkowie z wyceną:
         # W Pucharze Świata zawodnicy o niższym rankingu/cenie skaczą na początku, a liderzy na końcu
@@ -294,8 +434,14 @@ async def predict_competition(
         if not athletes:
             athletes = await athletes_col.find({"status": "Active"}).limit(100).to_list(100)
 
+    # Dla COC podpinamy wyłącznie ceny PK (nie mieszamy z cenami PŚ z kolekcji `athletes`)
+    if is_coc:
+        athletes = [
+            {**a, "price": pk_prices_map.get(str(a.get("fis_code", "")).strip(), {}).get("price")}
+            for a in athletes
+        ]
+
     # 5. Uruchom inferencję sieci neuronowej w wątku roboczym (nie blokuje pętli asyncio)
-    target_tier = (payload.competition_type or "WC").upper().strip()
     try:
         predictions = await run_in_ml_executor(
             manager.predict,
@@ -314,13 +460,43 @@ async def predict_competition(
         logger.exception("Błąd podczas generowania predykcji")
         raise HTTPException(status_code=500, detail="Błąd podczas generowania predykcji sieci neuronowej.")
 
+    if is_coc and predictions:
+        pred_codes = [p.get("fis_code") for p in predictions if p.get("fis_code") is not None]
+        pk_cards_map, fc_gem_map = await asyncio.gather(
+            fetch_pk_discipline_cards_map(db, fis_codes=pred_codes),
+            fetch_fc_gem_stats_map(db, fis_codes=pred_codes, pk_prices_map=pk_prices_map),
+        )
+        for pred in predictions:
+            code_str = str(pred.get("fis_code", "")).strip()
+            pred["price"] = pk_prices_map.get(code_str, {}).get("price")
+            pred["discipline_card"] = pk_cards_map.get(code_str)
+
+            # Usuń ewentualny badge PŚ 'lower_tier_gem' ("Perełka PK"), żeby nie mieszać z trybem PK
+            existing_profiles = [
+                prof for prof in (pred.get("profiles") or [])
+                if prof.get("code") != "lower_tier_gem"
+            ]
+            gem_info = fc_gem_map.get(code_str)
+            is_fc_gem = bool(gem_info and gem_info.get("fc_gem"))
+            pred["fc_gem"] = is_fc_gem
+            if gem_info:
+                pred["fc_gem_stats"] = {
+                    "fc_starts": gem_info["fc_starts"],
+                    "fc_top10_count": gem_info["fc_top10_count"],
+                    "fc_wins": gem_info["fc_wins"],
+                    "fc_best_rank": gem_info["fc_best_rank"],
+                }
+            if is_fc_gem and gem_info:
+                existing_profiles.insert(0, build_fc_gem_profile(gem_info))
+            pred["profiles"] = existing_profiles
+
     volatility_val = weather_dict.get("wind_volatility_index")
     if volatility_val is None:
         spd = float(weather_dict.get("wind_speed", 1.5))
         gst = float(weather_dict.get("wind_gusts", spd * 1.5))
         volatility_val = round(max(0.0, (gst - spd) / max(0.5, spd)), 2)
 
-    return {
+    response: Dict[str, Any] = {
         "hill": {
             "place": payload.hill_place,
             "size": payload.hill_size,
@@ -344,6 +520,9 @@ async def predict_competition(
         "predictions": predictions,
         "model_meta": manager.metadata
     }
+    if is_coc:
+        response["pk_prices_available"] = bool(pk_prices_map)
+    return response
 
 
 @router.get("/model-info")

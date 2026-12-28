@@ -170,6 +170,16 @@ def infer_hill_type(size: Optional[int]) -> str:
     return "SMALL"
 
 
+def normalize_hill_type(raw_type: Optional[str], size: Optional[int] = None) -> str:
+    """
+    Zwraca spójny typ skoczni. Jeśli podano rozmiar HS/K (> 0), wymusza fizycznie poprawną
+    klasyfikację (np. HS137 nie może być oznaczone jako FLYING / mamucia).
+    """
+    if size is not None and size > 0:
+        return infer_hill_type(int(size))
+    return (raw_type or "LARGE").strip().upper()
+
+
 def get_hill_type_label(htype: Optional[str]) -> str:
     """Zwraca czytelną polską nazwę rodzaju skoczni."""
     if not htype:
@@ -200,7 +210,7 @@ async def record_hill_version_from_session(
 
     canon_place = normalize_place_name(place, country_code)
     unit = (hill_unit or "HS").strip().upper()
-    effective_type = (hill_type or infer_hill_type(hill_size)).strip().upper()
+    effective_type = normalize_hill_type(hill_type, hill_size)
     hill_id = f"{canon_place.strip().upper()}_{unit}{hill_size}"
 
     hills_col = db["hills"]
@@ -293,7 +303,7 @@ async def bulk_record_hill_versions(db, hill_entries: List[Dict[str, Any]]) -> i
         if not place or not size:
             continue
 
-        htype = (entry.get("type") or infer_hill_type(size)).strip().upper()
+        htype = normalize_hill_type(entry.get("type"), size)
         hill_id = f"{place.upper()}_{unit}{size}"
         affected_complexes.add((place, htype))
 
@@ -444,7 +454,7 @@ async def get_hills_hierarchy(db, query: Optional[str] = None) -> List[Dict[str,
                 "types_map": {}
             }
 
-        htype = (h.get("type") or infer_hill_type(h.get("size"))).strip().upper()
+        htype = normalize_hill_type(h.get("type"), h.get("size"))
         if htype not in grouped_places[key]["types_map"]:
             grouped_places[key]["types_map"][htype] = []
 

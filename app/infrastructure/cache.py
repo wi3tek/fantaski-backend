@@ -1,5 +1,5 @@
 import time
-from typing import Any, Optional, Dict
+from typing import Any, Callable, Optional, Dict, List
 from cachetools import TTLCache
 
 # Globalne cache w pamięci RAM z czasem życia (TTL)
@@ -9,6 +9,11 @@ _caches: Dict[str, TTLCache] = {
     "medium": TTLCache(maxsize=100, ttl=300),     # 5 minut (np. klasyfikacje, słowniki)
     "long": TTLCache(maxsize=50, ttl=3600),       # 1 godzina (np. lista skoczni)
 }
+_clear_hooks: List[Callable[[Optional[str]], None]] = []
+
+def register_cache_clear_hook(hook: Callable[[Optional[str]], None]) -> None:
+    if hook not in _clear_hooks:
+        _clear_hooks.append(hook)
 
 def get_cached_value(cache_tier: str, key: str) -> Optional[Any]:
     cache = _caches.get(cache_tier)
@@ -27,3 +32,8 @@ def clear_cache(cache_tier: Optional[str] = None):
     else:
         for c in _caches.values():
             c.clear()
+    for hook in list(_clear_hooks):
+        try:
+            hook(cache_tier)
+        except Exception:
+            pass

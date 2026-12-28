@@ -417,7 +417,7 @@ async def is_calendar_sync_due(
     now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
     state = await db["system_events"].find_one(
         {"_id": CALENDAR_SYNC_STATE_ID},
-        {"next_run_at": 1, "season": 1},
+        {"next_run_at": 1, "season": 1, "categories": 1},
     )
     season_count = await db["sessions"].count_documents({"season": cur_season})
 
@@ -425,6 +425,10 @@ async def is_calendar_sync_due(
         return True, "missing_state", cur_season
     if season_count == 0:
         return True, "empty_season", cur_season
+    if settings.FANTASY_PK_ENABLED:
+        synced_cats = {str(c).strip().upper() for c in (state.get("categories") or []) if str(c).strip()}
+        if "COC" not in synced_cats:
+            return True, "fantasy_pk_coc_missing", cur_season
 
     next_run_at = parse_utc_datetime(state.get("next_run_at"))
     if next_run_at is None or now_dt >= next_run_at:
@@ -449,6 +453,8 @@ async def sync_season_calendar_metadata(
     cur_season = str(season or get_current_fis_season_code()).strip()
     if categories is None:
         cat_list = [c.strip().upper() for c in str(settings.AUTO_CALENDAR_CATEGORIES or "").split(",") if c.strip()]
+        if settings.FANTASY_PK_ENABLED and "COC" not in cat_list:
+            cat_list.append("COC")
     else:
         cat_list = [str(c).strip().upper() for c in categories if str(c).strip()]
 
@@ -638,6 +644,13 @@ async def sync_season_calendar_metadata(
         f"dodano {summary['inserted_count']} sesji PENDING, zaktualizowano metadane {summary['updated_meta_count']} sesji. "
         f"Następny sync: {next_run_at.isoformat()}."
     )
+    if settings.FANTASY_PK_ENABLED:
+        try:
+            from app.services.fantasy_pk.gameweek_service import sync_pk_gameweeks_from_sessions
+
+            await sync_pk_gameweeks_from_sessions(db, season=cur_season)
+        except Exception as pk_exc:
+            logger.warning(f"[Fantasy PK] Błąd synchronizacji kolejek PK po sync kalendarza: {pk_exc}")
     return summary
 
 
@@ -797,6 +810,7 @@ async def run_auto_refresh_cycle(
         target_training_session_ids: List[str] = []
         seen_training_ids = set()
         triggered_competition_session_id: Optional[str] = None
+        triggered_coc_official_session_ids: List[str] = []
 
         def _register_training_target(session_doc: Dict[str, Any], force_include: bool = False) -> None:
             sid = session_doc.get("_id")
@@ -999,6 +1013,7 @@ async def run_auto_refresh_cycle(
                             await notify_season_started_for_session(db, candidate_doc)
                             label = f"{candidate_doc.get('event_place') or ''} ({candidate_doc.get('date') or ''})".strip()
                             await mark_model_needs_retrain(db, session_label=label)
+                            clear_cache("short")
                             clear_cache("medium")
                             summary["updated"] += 1
                             summary["provisional"] += 1
@@ -1094,9 +1109,17 @@ async def run_auto_refresh_cycle(
                             candidate_doc.pop("live_diff_summary", None)
                             await db["sessions"].replace_one({"_id": session["_id"]}, candidate_doc, upsert=True)
                             await db["sessions_review"].delete_one({"_id": session["_id"]})
+                            clear_cache("short")
+                            clear_cache("medium")
                             summary["verified_official"] += 1
                             if str(candidate_doc.get("session_type") or "").strip().upper() == "COMPETITION":
                                 triggered_competition_session_id = str(candidate_doc.get("_id") or "")
+                                if (
+                                    settings.FANTASY_PK_ENABLED
+                                    and category == "COC"
+                                    and (candidate_doc.get("results_data") or {}).get("results")
+                                ):
+                                    triggered_coc_official_session_ids.append(str(candidate_doc.get("_id") or ""))
                         else:
                             review_doc = dict(candidate_doc)
                             review_doc["review_reason"] = "LIVE_VS_FIS_DIFF"
@@ -1177,7 +1200,16 @@ async def run_auto_refresh_cycle(
                             },
                         )
                         await db["sessions_review"].delete_one({"_id": session["_id"]})
+                        clear_cache("short")
+                        clear_cache("medium")
                         summary["verified_official"] += 1
+                        if (
+                            settings.FANTASY_PK_ENABLED
+                            and category == "COC"
+                            and str(candidate_doc.get("session_type") or "").strip().upper() == "COMPETITION"
+                            and (session.get("results_data") or {}).get("results")
+                        ):
+                            triggered_coc_official_session_ids.append(str(session.get("_id") or ""))
                     else:
                         candidate_doc["results_status"] = "OFFICIAL"
                         candidate_doc["results_verified_at"] = now_utc
@@ -1192,11 +1224,18 @@ async def run_auto_refresh_cycle(
                         await notify_season_started_for_session(db, candidate_doc)
                         label = f"{candidate_doc.get('event_place') or ''} ({candidate_doc.get('date') or ''})".strip()
                         await mark_model_needs_retrain(db, session_label=label)
+                        clear_cache("short")
                         clear_cache("medium")
                         summary["updated"] += 1
                         summary["verified_official"] += 1
                         if str(candidate_doc.get("session_type") or "").strip().upper() == "COMPETITION":
                             triggered_competition_session_id = str(candidate_doc.get("_id") or "")
+                            if (
+                                settings.FANTASY_PK_ENABLED
+                                and category == "COC"
+                                and (candidate_doc.get("results_data") or {}).get("results")
+                            ):
+                                triggered_coc_official_session_ids.append(str(candidate_doc.get("_id") or ""))
 
                 _register_training_target(candidate_doc, force_include=bool(new_pdf_urls))
             except Exception as e:
@@ -1216,6 +1255,17 @@ async def run_auto_refresh_cycle(
                 summary["esm_changed_count"] = int(esm_result.get("changed_count") or 0)
             except Exception as e:
                 logger.warning(f"[ESM] Nieoczekiwany błąd triggera cen po konkursie {triggered_competition_session_id}: {e}")
+
+        # Fantasy PK (BETA): przeliczenie cen PK + rozliczenie kolejki PK po oficjalnym konkursie COC
+        if settings.FANTASY_PK_ENABLED and triggered_coc_official_session_ids:
+            try:
+                from app.services.fantasy_pk.scoring_service import handle_official_coc_competitions
+
+                await handle_official_coc_competitions(db, triggered_coc_official_session_ids)
+            except Exception as pk_exc:
+                logger.warning(
+                    f"[Fantasy PK] Błąd rozliczania po konkursach COC {triggered_coc_official_session_ids}: {pk_exc}"
+                )
 
         # Celowane automatyczne dociąganie PDF treningowych / serii próbnych
         try:
@@ -1248,6 +1298,7 @@ async def run_auto_refresh_cycle(
                         summary["trainings_saved_direct"] = int(res.get("saved_direct") or 0)
                         if (res.get("saved_direct") or 0) > 0 or (res.get("saved_to_review") or 0) > 0:
                             await mark_model_needs_retrain(db, session_label="Nowe treningi / serie próbne (PDF)")
+                            clear_cache("short")
                             clear_cache("medium")
                 else:
                     # W trybie automatycznym ograniczamy się wyłącznie do konkretnych _id sesji
@@ -1288,6 +1339,7 @@ async def run_auto_refresh_cycle(
                         summary["trainings_saved_direct"] = int(res.get("saved_direct") or 0)
                         if (res.get("saved_direct") or 0) > 0 or (res.get("saved_to_review") or 0) > 0:
                             await mark_model_needs_retrain(db, session_label="Nowe treningi / serie próbne (PDF)")
+                            clear_cache("short")
                             clear_cache("medium")
         except Exception as e:
             logger.warning(f"Auto-refresh treningów PDF nie powiódł się: {e}")

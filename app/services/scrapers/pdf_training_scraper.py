@@ -14,6 +14,7 @@ from typing import Optional, List, Dict, Any, Tuple
 from cachetools import TTLCache
 from pymongo import ReplaceOne, UpdateOne
 from app.config import DEFAULT_HEADERS
+from app.infrastructure.cache import clear_cache
 from app.services.scrapers.data_validation import validate_session_payload
 from app.services.scrapers.results_job_manager import generate_full_checksum
 from app.services.scrapers.schedule_window import (
@@ -1397,6 +1398,8 @@ class PDFTrainingJobManager:
                     # Natychmiastowy zapis po każdej porcji (chroni postęp przy zatrzymaniu)
                     if chunk_direct_ops:
                         await db["sessions"].bulk_write(chunk_direct_ops)
+                        clear_cache("short")
+                        clear_cache("medium")
                     if chunk_review_delete_ids:
                         await db["sessions_review"].delete_many({"_id": {"$in": chunk_review_delete_ids}})
                     if chunk_review_ops:

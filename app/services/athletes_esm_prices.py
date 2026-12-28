@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup
 import asyncio
 from pymongo import UpdateOne
 from app import config
+from app.infrastructure.cache import clear_cache
 from app.services.season_utils import get_current_fis_season_code
 from app.services.scrapers.http_client import safe_get
 
@@ -523,6 +524,9 @@ async def update_esm_prices(
         try:
             write_result = await db["athletes"].bulk_write(bulk_operations, ordered=False)
             db_saved_count = write_result.matched_count
+            if price_changed_count > 0 or status_changed_count > 0:
+                clear_cache("short")
+                clear_cache("medium")
             print(f"[DEBUG] Pomyślnie wykonano bulk_write. Zmatchowano: {write_result.matched_count}")
         except Exception as e:
             print(f"[DEBUG] KRYTYCZNY BŁĄD PODCZAS ZAPISU DO BAZY (bulk_write): {e}")

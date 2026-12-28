@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     AUTO_CALENDAR_SYNC_ENABLED: bool = True
     AUTO_CALENDAR_SYNC_INTERVAL_HOURS: int = 24
     AUTO_CALENDAR_CATEGORIES: str = "WC,GP,OWG,WSC,SFWC"
+    # Fantasy PK (BETA) — w pełni odizolowany moduł Pucharu Kontynentalnego (COC)
+    FANTASY_PK_ENABLED: bool = False
+    PK_SEASON_START_UTC: str = ""
     # Automatyczna synchronizacja cen ESM (retry po konkursie + fallback dzienny)
     ESM_PRICE_RETRY_MINUTES: int = 40
     ESM_PRICE_MAX_ATTEMPTS: int = 5

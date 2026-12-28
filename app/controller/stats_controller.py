@@ -349,6 +349,7 @@ async def refresh_single_session(
             s_cat = category
             s_date = str(session.get("date") or "")[:10] or None
 
+        clear_cache("short")
         clear_cache("medium")
         session["_id"] = str(session["_id"])
     finally:
@@ -470,6 +471,7 @@ async def refresh_weekend_event(
             or stats.get("sent_to_review", 0) > 0
         ):
             await mark_model_needs_retrain(db, f"Weekend {payload.place or event_id}")
+        clear_cache("short")
         clear_cache("medium")
     finally:
         coordinator.release()
@@ -1574,7 +1576,7 @@ async def get_athletes_with_prices(
     user: dict = Depends(require_role(Role.USER_PRO, Role.ADMIN))
 ):
     """Pobiera listę skoczków z określoną ceną do porównywarki i narzędzi Fantasy (wymaga FantaSKI PRO, cache 1 min)."""
-    cached = get_cached_value("short", "athletes_with_prices_v2")
+    cached = get_cached_value("short", "athletes_with_prices_v3")
     if cached is not None:
         return cached
 
@@ -1606,10 +1608,12 @@ async def get_athletes_with_prices(
                 "price_updated_at": a.get("price_updated_at"),
                 "recent_ranks": form_info["recent_ranks"] if form_info else [],
                 "recent_form": form_info["recent_form"] if form_info else [],
+                "recent_ranks_wc": form_info["recent_ranks_wc"] if form_info else [],
+                "recent_form_wc": form_info["recent_form_wc"] if form_info else [],
                 "discipline_card": winter_cards_map.get(code_key),
             }
         )
-    set_cached_value("short", "athletes_with_prices_v2", result)
+    set_cached_value("short", "athletes_with_prices_v3", result)
     return result
 
 

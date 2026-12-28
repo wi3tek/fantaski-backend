@@ -85,13 +85,18 @@ async def detect_start_list_fis_codes_for_event(
     except ValueError:
         return [], ""
 
+    target_cat = (competition_type or "WC").upper().strip()
     min_date = (t_dt - datetime.timedelta(days=3)).isoformat()
+    sess_query: Dict[str, Any] = {
+        "event_place": {"$regex": f"^{re.escape(clean_place)}$", "$options": "i"},
+        "date": {"$gte": min_date, "$lte": target_date_str[:10]},
+        "documents.0": {"$exists": True},
+    }
+    if target_cat == "COC":
+        sess_query["category_code"] = "COC"
+
     sessions = await db["sessions"].find(
-        {
-            "event_place": {"$regex": f"^{re.escape(clean_place)}$", "$options": "i"},
-            "date": {"$gte": min_date, "$lte": target_date_str[:10]},
-            "documents.0": {"$exists": True},
-        },
+        sess_query,
         {"date": 1, "time": 1, "session_type": 1, "category_code": 1, "documents": 1},
     ).sort([("date", -1), ("time", -1)]).to_list(length=20)
 
@@ -99,6 +104,14 @@ async def detect_start_list_fis_codes_for_event(
     for s in sessions:
         s_date = str(s.get("date") or "")[:10]
         s_type = str(s.get("session_type") or "").upper()
+        s_cat = str(s.get("category_code") or "").upper().strip()
+
+        # Nie mieszaj list startowych między kategoriami (np. COC nie może trafić do WC ani odwrotnie)
+        if target_cat == "COC" and s_cat != "COC":
+            continue
+        if target_cat and s_cat and s_cat != target_cat:
+            continue
+
         for doc in s.get("documents") or []:
             doc_type = str(doc.get("type") or "")
             doc_name = str(doc.get("filename_and_size") or "")
@@ -107,8 +120,10 @@ async def detect_start_list_fis_codes_for_event(
             if not url or "start list" not in combined:
                 continue
 
-            # Priorytet: dzisiejsza lista startowa do konkursu/kwalifikacji > lista startowa treningu
+            # Priorytet: zgodna kategoria + dzisiejsza lista startowa do konkursu/kwalifikacji > lista startowa treningu
             score = 0
+            if target_cat and s_cat == target_cat:
+                score += 20
             if s_date == target_date_str[:10]:
                 score += 10
             if s_type == "COMPETITION" or "1st round" in combined or "competition" in combined:

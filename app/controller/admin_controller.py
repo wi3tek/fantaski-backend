@@ -14,6 +14,7 @@ import httpx
 import pdfplumber
 
 from app import config
+from app.infrastructure.cache import clear_cache
 from app.infrastructure.limiter import limiter
 from app.auth import require_role
 from app.services.auth_service import Role
@@ -951,6 +952,8 @@ async def approve_session_review(request: Request, session_id: str):
     review_session["checksum"] = generate_full_checksum(review_session)
     await db["sessions"].replace_one({"_id": session_id}, review_session, upsert=True)
     await db["sessions_review"].delete_one({"_id": session_id})
+    clear_cache("short")
+    clear_cache("medium")
     await notify_season_started_for_session(db, review_session)
 
     results_list = (review_session.get("results_data") or {}).get("results")
@@ -970,6 +973,18 @@ async def approve_session_review(request: Request, session_id: str):
             )
         except Exception as exc:
             print(f"[ESM] Błąd triggera cen po zatwierdzeniu sesji {session_id}: {exc}")
+
+        if (
+            settings.FANTASY_PK_ENABLED
+            and str(review_session.get("category_code") or "").strip().upper() == "COC"
+            and str(review_session.get("results_status") or "").strip().upper() == "OFFICIAL"
+        ):
+            try:
+                from app.services.fantasy_pk.scoring_service import handle_official_coc_competitions
+
+                await handle_official_coc_competitions(db, [session_id])
+            except Exception as pk_exc:
+                print(f"[Fantasy PK] Błąd rozliczania po zatwierdzeniu sesji {session_id}: {pk_exc}")
 
     return {"message": f"Zmiany dla sesji {session_id} zostały zatwierdzone i zapisane w bazie."}
 
@@ -1115,6 +1130,8 @@ async def approve_all_session_reviews(request: Request):
         for i in range(0, len(sessions_ops), batch_size):
             await db["sessions"].bulk_write(sessions_ops[i:i + batch_size], ordered=False)
         await db["sessions_review"].delete_many({"_id": {"$in": review_ids_to_del}})
+        clear_cache("short")
+        clear_cache("medium")
         for approved_doc in reviews:
             if str(approved_doc.get("session_type") or "").strip().upper() == "COMPETITION":
                 await notify_season_started_for_session(db, approved_doc)

@@ -14,6 +14,7 @@ from app.services.hill_service import (
     get_hills_hierarchy,
     set_current_version,
     infer_hill_type,
+    normalize_hill_type,
     merge_hills,
 )
 
@@ -97,6 +98,7 @@ async def get_all_hills(request: Request):
 
     for hill in hills:
         hill["hill_id"] = str(hill.pop("_id"))
+        hill["type"] = normalize_hill_type(hill.get("type"), hill.get("size"))
         if "is_current" not in hill:
             hill["is_current"] = True
 
@@ -115,6 +117,7 @@ async def get_hill(request: Request, hill_id: str):
         raise HTTPException(status_code=404, detail="Nie znaleziono skoczni")
 
     hill["hill_id"] = str(hill.pop("_id"))
+    hill["type"] = normalize_hill_type(hill.get("type"), hill.get("size"))
     if "is_current" not in hill:
         hill["is_current"] = True
     return hill

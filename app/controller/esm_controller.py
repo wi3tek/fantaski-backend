@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
 
 from app.auth import get_current_user, require_role
+from app.infrastructure.cache import clear_cache
 from app.infrastructure.limiter import limiter
 from app.services.auth_service import Role
 from app.services.esm_user_service import (
@@ -73,6 +74,8 @@ async def sync_my_and_friends_esm(request: Request, current_user: dict = Depends
             countries_dict=countries_dict,
             refresh_friends_live=True,
         )
+        clear_cache("short")
+        clear_cache("medium")
         return {"message": "Składy z esmManager zostały zaktualizowane.", **status_payload}
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
@@ -115,6 +118,8 @@ async def admin_assign_esm_team(
             strict_league_check=True,
         )
         my_team = esm_doc.get("my_team") or {}
+        clear_cache("short")
+        clear_cache("medium")
         return {
             "message": f"Przypisano drużynę ESM '{my_team.get('team_name')}' do konta {target_user.get('email')}.",
             "user_id": str(target_oid),
@@ -147,6 +152,8 @@ async def admin_unlink_esm_team(
     res = await db["users"].update_one({"_id": target_oid}, {"$unset": {"esm_integration": ""}})
     if res.matched_count == 0:
         raise HTTPException(status_code=404, detail="Nie znaleziono użytkownika.")
+    clear_cache("short")
+    clear_cache("medium")
     return {"message": "Odpięto integrację ESM od wybranego użytkownika.", "user_id": str(target_oid)}
 
 

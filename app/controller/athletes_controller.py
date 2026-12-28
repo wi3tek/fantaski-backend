@@ -143,6 +143,8 @@ async def get_athletes_list(
         form_info = recent_form_map.get(code_key)
         athlete["recent_ranks"] = form_info["recent_ranks"] if form_info else []
         athlete["recent_form"] = form_info["recent_form"] if form_info else []
+        athlete["recent_ranks_wc"] = form_info["recent_ranks_wc"] if form_info else []
+        athlete["recent_form_wc"] = form_info["recent_form_wc"] if form_info else []
         athlete["discipline_card"] = winter_cards_map.get(code_key)
 
     return athletes

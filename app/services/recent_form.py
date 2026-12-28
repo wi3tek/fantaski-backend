@@ -4,8 +4,12 @@ Lekki helper pobierający ostatnie wyniki COMPETITION (max 5 startów na zawodni
 jednym zoptymalizowanym zapytaniem do kolekcji `sessions` (zero N+1!).
 """
 
+import asyncio
 from typing import Any, Iterable, Optional
 from app.services.season_utils import get_current_fis_season_code
+
+WC_TIER_CATEGORIES: tuple[str, ...] = ("WC", "OWG", "WSC", "SFWC")
+_WC_TIER_SET = set(WC_TIER_CATEGORIES)
 
 _KNOWN_STATUS_MAP = {
     "DSQ": "DSQ",
@@ -60,83 +64,25 @@ def _season_variants(seasons: Iterable[str]) -> list[str | int]:
     return vals
 
 
-async def fetch_recent_form_map(
-    db,
-    fis_codes: Optional[Iterable[Any]] = None,
-    seasons: Optional[Iterable[str]] = None,
-    limit_competitions: int = 10,
-    max_items: int = 5,
-) -> dict[str, dict[str, list[Any]]]:
-    """
-    Zwraca słownik `{str(fis_code): {"recent_ranks": [...], "recent_form": [...]}}`
-    dla ostatnich `max_items` konkursów `COMPETITION` w kolejności od najstarszego do najnowszego.
-
-    Zapytanie wykonywane jest JEDEN raz (z lekką projekcją ostatnich ~10 sesji).
-    Jeśli `fis_codes` jest podane, wyniki filtrowane są wyłącznie do tych zawodników.
-    """
-    target_codes: Optional[set[str]] = None
-    if fis_codes is not None:
-        target_codes = {
-            str(code).strip()
-            for code in fis_codes
-            if code is not None and str(code).strip() != ""
-        }
-        if not target_codes:
-            return {}
-
-    base_query: dict[str, Any] = {
-        "session_type": "COMPETITION",
-        "results_data.results.0": {"$exists": True},
-    }
-
-    explicit_seasons = [str(s).strip() for s in (seasons or []) if str(s).strip()]
-    query = dict(base_query)
-    if explicit_seasons:
-        query["season"] = {"$in": _season_variants(explicit_seasons)}
-    else:
-        current_season = get_current_fis_season_code()
-        query["season"] = {"$in": _season_variants([current_season])}
-
-    projection = {
-        "_id": 0,
-        "date": 1,
-        "event_place": 1,
-        "season": 1,
-        "results_data.results.fis_code": 1,
-        "results_data.results.rank": 1,
-        "results_data.results.status": 1,
-    }
-
-    sessions = await (
-        db["sessions"]
-        .find(query, projection)
-        .sort([("date", -1), ("time", -1)])
-        .limit(limit_competitions)
-        .to_list(length=limit_competitions)
-    )
-
-    # Fallback wyłącznie gdy brak jakichkolwiek konkursów w domyślnym bieżącym sezonie
-    if not sessions and not explicit_seasons:
-        sessions = await (
-            db["sessions"]
-            .find(base_query, projection)
-            .sort([("date", -1), ("time", -1)])
-            .limit(limit_competitions)
-            .to_list(length=limit_competitions)
-        )
-
-    if not sessions:
-        return {}
-
-    # Deduplikacja ewentualnych zduplikowanych dokumentów tej samej daty+miejsca
+def _collect_form_entries(
+    sessions: list[dict[str, Any]],
+    target_codes: Optional[set[str]],
+    max_items: int,
+    allowed_categories: Optional[set[str]] = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Zbiera do `max_items` najnowszych wpisów na zawodnika i zwraca kolejność od najstarszego do najnowszego."""
     collected: dict[str, list[dict[str, Any]]] = {}
-    seen_session_keys: set[tuple[str, str]] = set()
+    seen_session_keys: set[tuple[str, str, str]] = set()
     remaining_targets = set(target_codes) if target_codes is not None else None
 
     for sess in sessions:
+        cat_code = str(sess.get("category_code") or "").strip().upper()
+        if allowed_categories is not None and cat_code not in allowed_categories:
+            continue
+
         date_str = str(sess.get("date") or "")[:10]
         place_str = str(sess.get("event_place") or "").strip()
-        dedup_key = (date_str, place_str.lower())
+        dedup_key = (date_str, place_str.lower(), cat_code)
         if date_str and dedup_key in seen_session_keys:
             continue
         seen_session_keys.add(dedup_key)
@@ -175,6 +121,7 @@ async def fetch_recent_form_map(
                 "rank": norm_rank,
                 "date": date_str,
                 "place": place_str,
+                "category_code": cat_code,
             })
 
             if remaining_targets is not None and len(entry_list) >= max_items:
@@ -183,19 +130,142 @@ async def fetch_recent_form_map(
         if remaining_targets is not None and not remaining_targets:
             break
 
-    # Odwracamy kolejność na: od najstarszego do najnowszego (lewa -> prawa w FormStrip)
+    return {code_str: list(reversed(items)) for code_str, items in collected.items()}
+
+
+async def fetch_recent_form_map(
+    db,
+    fis_codes: Optional[Iterable[Any]] = None,
+    seasons: Optional[Iterable[str]] = None,
+    limit_competitions: int = 10,
+    max_items: int = 5,
+    categories: Optional[Iterable[str]] = None,
+) -> dict[str, dict[str, list[Any]]]:
+    """
+    Zwraca słownik:
+    `{str(fis_code): {"recent_ranks": [...], "recent_form": [...], "recent_ranks_wc": [...], "recent_form_wc": [...]}}`
+    dla ostatnich `max_items` konkursów `COMPETITION` w kolejności od najstarszego do najnowszego.
+
+    - `recent_ranks` / `recent_form`: pełny przekrój (z polem `category_code` w każdym elemencie).
+    - `recent_ranks_wc` / `recent_form_wc`: wyłącznie najwyższa ranga (`WC`, `OWG`, `WSC`, `SFWC`).
+    Zapytania wykonywane są równolegle z lekką projekcją (zero N+1!).
+    Jeśli `fis_codes` jest podane, wyniki filtrowane są wyłącznie do tych zawodników.
+    """
+    target_codes: Optional[set[str]] = None
+    if fis_codes is not None:
+        target_codes = {
+            str(code).strip()
+            for code in fis_codes
+            if code is not None and str(code).strip() != ""
+        }
+        if not target_codes:
+            return {}
+
+    explicit_categories = [
+        str(c).strip().upper()
+        for c in (categories or [])
+        if c is not None and str(c).strip() != ""
+    ]
+
+    base_query: dict[str, Any] = {
+        "session_type": "COMPETITION",
+        "results_data.results.0": {"$exists": True},
+    }
+    if explicit_categories:
+        base_query["category_code"] = {"$in": explicit_categories}
+
+    explicit_seasons = [str(s).strip() for s in (seasons or []) if str(s).strip()]
+    query = dict(base_query)
+    if explicit_seasons:
+        query["season"] = {"$in": _season_variants(explicit_seasons)}
+    else:
+        current_season = get_current_fis_season_code()
+        query["season"] = {"$in": _season_variants([current_season])}
+
+    projection = {
+        "_id": 0,
+        "date": 1,
+        "event_place": 1,
+        "season": 1,
+        "category_code": 1,
+        "results_data.results.fis_code": 1,
+        "results_data.results.rank": 1,
+        "results_data.results.status": 1,
+    }
+
+    scan_limit = max(limit_competitions, 20)
+
+    if explicit_categories:
+        sessions_all = await (
+            db["sessions"]
+            .find(query, projection)
+            .sort([("date", -1), ("time", -1)])
+            .limit(scan_limit)
+            .to_list(length=scan_limit)
+        )
+        sessions_wc = sessions_all
+    else:
+        wc_query = dict(query)
+        wc_query["category_code"] = {"$in": list(WC_TIER_CATEGORIES)}
+        sessions_all, sessions_wc = await asyncio.gather(
+            db["sessions"]
+            .find(query, projection)
+            .sort([("date", -1), ("time", -1)])
+            .limit(scan_limit)
+            .to_list(length=scan_limit),
+            db["sessions"]
+            .find(wc_query, projection)
+            .sort([("date", -1), ("time", -1)])
+            .limit(limit_competitions)
+            .to_list(length=limit_competitions),
+        )
+
+    # Fallback wyłącznie gdy brak jakichkolwiek konkursów w domyślnym bieżącym sezonie
+    if not sessions_all and not explicit_seasons:
+        sessions_all = await (
+            db["sessions"]
+            .find(base_query, projection)
+            .sort([("date", -1), ("time", -1)])
+            .limit(scan_limit)
+            .to_list(length=scan_limit)
+        )
+        if not explicit_categories:
+            wc_base_query = dict(base_query)
+            wc_base_query["category_code"] = {"$in": list(WC_TIER_CATEGORIES)}
+            sessions_wc = await (
+                db["sessions"]
+                .find(wc_base_query, projection)
+                .sort([("date", -1), ("time", -1)])
+                .limit(limit_competitions)
+                .to_list(length=limit_competitions)
+            )
+        else:
+            sessions_wc = sessions_all
+
+    if not sessions_all and not sessions_wc:
+        return {}
+
+    collected_all = _collect_form_entries(sessions_all, target_codes, max_items)
+    collected_wc = _collect_form_entries(
+        sessions_wc, target_codes, max_items, allowed_categories=_WC_TIER_SET
+    )
+
+    all_codes = set(collected_all.keys()) | set(collected_wc.keys())
     result: dict[str, dict[str, list[Any]]] = {}
-    for code_str, items in collected.items():
-        ordered = list(reversed(items))
+    for code_str in all_codes:
+        ordered_all = collected_all.get(code_str, [])
+        ordered_wc = collected_wc.get(code_str, [])
         result[code_str] = {
-            "recent_ranks": [item["rank"] for item in ordered],
-            "recent_form": ordered,
+            "recent_ranks": [item["rank"] for item in ordered_all],
+            "recent_form": ordered_all,
+            "recent_ranks_wc": [item["rank"] for item in ordered_wc],
+            "recent_form_wc": ordered_wc,
         }
 
     return result
 
 
-_WINTER_CARD_CATEGORIES = ["WC", "OWG", "WSC", "SFWC"]
+_WINTER_CARD_CATEGORIES = list(WC_TIER_CATEGORIES)
 _WINTER_CARD_SESSION_TYPES = ["QUA", "COMPETITION"]
 _CARD_STATUSES = {"DSQ", "DQ", "NPS"}
 

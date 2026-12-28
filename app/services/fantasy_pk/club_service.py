@@ -1,0 +1,757 @@
+import asyncio
+import datetime
+from typing import Any, Dict, List, Optional
+
+from fastapi import HTTPException
+from pymongo.errors import DuplicateKeyError
+
+from app.infrastructure.cache import get_cached_value, set_cached_value
+from app.services.fantasy_pk.constants import (
+    PK_ALLOWED_BONUSES,
+    PK_BONUS_CAPTAIN,
+    PK_BONUS_LIMITS,
+    PK_BONUS_WILDCARD,
+    PK_BUDGET_START,
+    PK_CATEGORY_CODE,
+    PK_CLUB_NAME_MAX_LEN,
+    PK_CLUB_NAME_MIN_LEN,
+    PK_FREE_TRANSFERS_PER_GW,
+    PK_GAMEWEEK_LOCKED,
+    PK_GAMEWEEK_SCORED,
+    PK_GAMEWEEK_UPCOMING,
+    normalize_fis_code,
+    round_pk_money,
+    utc_now,
+)
+from app.services.fantasy_pk.gameweek_service import get_editing_window_state, get_pk_gameweeks
+from app.services.fantasy_pk.pricing_engine import seed_pk_prices
+from app.services.fantasy_pk.scoring_service import (
+    ensure_clubs_locked_for_gameweek,
+    validate_squad_composition,
+)
+from app.services.prediction.start_list_service import detect_start_list_fis_codes_for_event
+from app.services.recent_form import fetch_recent_form_map
+
+
+def _serialize_dt(val: Any) -> Optional[str]:
+    if isinstance(val, datetime.datetime):
+        if val.tzinfo is None:
+            val = val.replace(tzinfo=datetime.timezone.utc)
+        return val.isoformat()
+    if val is None:
+        return None
+    return str(val)
+
+
+def _serialize_gw(gw: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": str(gw["_id"]),
+        "season": str(gw.get("season") or ""),
+        "event_id": str(gw.get("event_id") or ""),
+        "place": str(gw.get("place") or ""),
+        "country": str(gw.get("country") or ""),
+        "start_date": str(gw.get("start_date") or ""),
+        "deadline_utc": _serialize_dt(gw.get("deadline_utc")),
+        "status": str(gw.get("status") or PK_GAMEWEEK_UPCOMING),
+        "session_ids": list(gw.get("session_ids") or []),
+        "processed_at": _serialize_dt(gw.get("processed_at")),
+    }
+
+
+async def _ensure_locked_gameweeks_processed(db, gameweeks: List[Dict[str, Any]]) -> None:
+    for gw in gameweeks:
+        if gw.get("status") == PK_GAMEWEEK_LOCKED:
+            await ensure_clubs_locked_for_gameweek(db, gw)
+
+
+async def _detect_active_coc_start_list(db, gameweeks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Sprawdza oficjalną listę startową PDF dla najbliższego/aktywnego weekendu COC."""
+    target_gw = next(
+        (g for g in gameweeks if g.get("status") == PK_GAMEWEEK_LOCKED),
+        None,
+    ) or next(
+        (g for g in gameweeks if g.get("status") == PK_GAMEWEEK_UPCOMING),
+        None,
+    )
+    if not target_gw:
+        return {"found": False, "source_label": "", "codes": set(), "gameweek_id": None}
+
+    place = str(target_gw.get("place") or "").strip()
+    start_date = str(target_gw.get("start_date") or "").strip()
+    if not place or not start_date:
+        return {"found": False, "source_label": "", "codes": set(), "gameweek_id": str(target_gw["_id"])}
+
+    # Konkurs w weekendzie może być od start_date do start_date + 3 dni
+    try:
+        base_dt = datetime.date.fromisoformat(start_date[:10])
+        target_end = (base_dt + datetime.timedelta(days=2)).isoformat()
+    except ValueError:
+        target_end = start_date
+
+    codes, label = await detect_start_list_fis_codes_for_event(
+        db,
+        hill_place=place,
+        target_date_str=target_end,
+        competition_type=PK_CATEGORY_CODE,
+    )
+    if not codes and target_end != start_date:
+        codes, label = await detect_start_list_fis_codes_for_event(
+            db,
+            hill_place=place,
+            target_date_str=start_date,
+            competition_type=PK_CATEGORY_CODE,
+        )
+
+    return {
+        "found": bool(codes),
+        "source_label": label or "",
+        "codes": {int(c) for c in codes if normalize_fis_code(c) is not None},
+        "gameweek_id": str(target_gw["_id"]),
+    }
+
+
+async def get_transfer_market(db) -> Dict[str, Any]:
+    """
+    Zwraca listę skoczków Fantasy PK z cenami PK, formą z `COC` (`recent_ranks`)
+    oraz flagą oficjalnej listy startowej PDF jeśli istnieje.
+    """
+    cached = get_cached_value("short", "pk_transfer_market_v1")
+    if cached is not None:
+        return cached
+
+    if await db["pk_athletes_prices"].count_documents({}, limit=1) == 0:
+        await seed_pk_prices(db)
+
+    price_docs, gameweeks = await asyncio.gather(
+        db["pk_athletes_prices"]
+        .find({}, {"price_history": 0})
+        .sort([("price", -1), ("full_name", 1)])
+        .to_list(length=1000),
+        get_pk_gameweeks(db),
+    )
+
+    fis_codes = [d["fis_code"] for d in price_docs if d.get("fis_code") is not None]
+    recent_form_map, start_list_info = await asyncio.gather(
+        fetch_recent_form_map(db, fis_codes=fis_codes, categories=[PK_CATEGORY_CODE]),
+        _detect_active_coc_start_list(db, gameweeks),
+    )
+
+    start_codes = start_list_info["codes"]
+    athletes: List[Dict[str, Any]] = []
+    for doc in price_docs:
+        fc = normalize_fis_code(doc.get("_id") or doc.get("fis_code"))
+        if fc is None:
+            continue
+        form = recent_form_map.get(str(fc)) or {}
+        athletes.append({
+            "fis_code": fc,
+            "full_name": str(doc.get("full_name") or ""),
+            "country_code": str(doc.get("country_code") or ""),
+            "price": round_pk_money(float(doc.get("price", 0.1))),
+            "previous_price": round_pk_money(float(doc.get("previous_price", doc.get("price", 0.1)))),
+            "price_delta": round_pk_money(float(doc.get("price_delta", 0.0))),
+            "price_updated_at": _serialize_dt(doc.get("price_updated_at")),
+            "wc_bonus_flag": bool(doc.get("wc_bonus_flag", False)),
+            "last_coc_points_avg": float(doc.get("last_coc_points_avg") or 0.0),
+            "recent_ranks": form.get("recent_ranks") or [],
+            "recent_form": form.get("recent_form") or [],
+            "on_start_list": fc in start_codes if start_list_info["found"] else False,
+        })
+
+    payload = {
+        "start_list": {
+            "found": start_list_info["found"],
+            "source_label": start_list_info["source_label"],
+            "count": len(start_codes),
+            "gameweek_id": start_list_info["gameweek_id"],
+        },
+        "athletes": athletes,
+    }
+    set_cached_value("short", "pk_transfer_market_v1", payload)
+    return payload
+
+
+async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any]:
+    """Zwraca szczegóły klubu zalogowanego użytkownika (lub has_club=False)."""
+    uid = str(current_user["_id"])
+    window = await get_editing_window_state(db)
+    await _ensure_locked_gameweeks_processed(db, window["gameweeks"])
+
+    club = await db["pk_clubs"].find_one({"user_id": uid})
+    next_gw = window.get("next_upcoming_gw")
+    active_locked_gw = window.get("active_locked_gw")
+
+    if not club:
+        return {
+            "has_club": False,
+            "club": None,
+            "is_locked": window["is_locked"],
+            "lock_reason": window["reason"],
+            "next_gameweek": _serialize_gw(next_gw) if next_gw else None,
+            "active_locked_gameweek": _serialize_gw(active_locked_gw) if active_locked_gw else None,
+            "bonus_limits": dict(PK_BONUS_LIMITS),
+        }
+
+    starters = [fc for fc in (normalize_fis_code(x) for x in (club.get("starters") or [])) if fc is not None]
+    bench = [fc for fc in (normalize_fis_code(x) for x in (club.get("bench") or [])) if fc is not None]
+    all_8 = starters + bench
+
+    price_docs = await db["pk_athletes_prices"].find(
+        {"_id": {"$in": all_8}},
+        {"price_history": 0},
+    ).to_list(length=16)
+    price_by_fc = {int(d["_id"]): d for d in price_docs}
+
+    recent_form_map, start_list_info, ledger_docs = await asyncio.gather(
+        fetch_recent_form_map(db, fis_codes=all_8, categories=[PK_CATEGORY_CODE]),
+        _detect_active_coc_start_list(db, window["gameweeks"]),
+        db["pk_score_ledger"]
+        .find({"club_id": str(club["_id"])}, {"_id": 0})
+        .sort("scored_at", -1)
+        .to_list(length=100),
+    )
+
+    start_codes = start_list_info["codes"]
+
+    def _enrich_player(fc: int) -> Dict[str, Any]:
+        doc = price_by_fc.get(fc) or {}
+        form = recent_form_map.get(str(fc)) or {}
+        return {
+            "fis_code": fc,
+            "full_name": str(doc.get("full_name") or f"Athlete {fc}"),
+            "country_code": str(doc.get("country_code") or ""),
+            "price": round_pk_money(float(doc.get("price", 0.1))),
+            "previous_price": round_pk_money(float(doc.get("previous_price", doc.get("price", 0.1)))),
+            "price_delta": round_pk_money(float(doc.get("price_delta", 0.0))),
+            "wc_bonus_flag": bool(doc.get("wc_bonus_flag", False)),
+            "recent_ranks": form.get("recent_ranks") or [],
+            "recent_form": form.get("recent_form") or [],
+            "on_start_list": fc in start_codes if start_list_info["found"] else False,
+        }
+
+    enriched_starters = [_enrich_player(fc) for fc in starters]
+    enriched_bench = [_enrich_player(fc) for fc in bench]
+    squad_value = round_pk_money(sum(p["price"] for p in enriched_starters + enriched_bench))
+    bank_balance = round_pk_money(float(club.get("bank_balance", max(0.0, PK_BUDGET_START - squad_value))))
+    total_budget = round_pk_money(bank_balance + squad_value)
+
+    bonuses_used = {
+        key: int((club.get("bonuses_used") or {}).get(key, 0))
+        for key in PK_ALLOWED_BONUSES
+    }
+    bonuses_remaining = {
+        key: max(0, PK_BONUS_LIMITS[key] - bonuses_used[key])
+        for key in PK_ALLOWED_BONUSES
+    }
+
+    has_played_gw = bool(club.get("locked_snapshot_by_gw"))
+    target_gw_id = str(next_gw["_id"]) if next_gw else None
+    gw_start_squad = (
+        list((club.get("gw_start_squad_by_gw") or {}).get(target_gw_id) or [])
+        if target_gw_id
+        else []
+    )
+    transfers_used_this_gw = len(set(all_8) - set(gw_start_squad)) if gw_start_squad else 0
+
+    history = [
+        {
+            "gameweek_id": str(item.get("gameweek_id") or ""),
+            "raw_starters_pts": int(item.get("raw_starters_pts") or 0),
+            "auto_subs": list(item.get("auto_subs") or []),
+            "bonus_applied": item.get("bonus_applied"),
+            "final_pts": int(item.get("final_pts") or 0),
+            "scored_at": _serialize_dt(item.get("scored_at")),
+        }
+        for item in ledger_docs
+    ]
+
+    return {
+        "has_club": True,
+        "club": {
+            "id": str(club["_id"]),
+            "user_id": uid,
+            "name": str(club.get("name") or ""),
+            "starters": starters,
+            "bench": bench,
+            "starters_details": enriched_starters,
+            "bench_details": enriched_bench,
+            "captain_fis_code": normalize_fis_code(club.get("captain_fis_code")),
+            "active_bonus": club.get("active_bonus"),
+            "bonuses_used": bonuses_used,
+            "bonuses_remaining": bonuses_remaining,
+            "free_transfers_available": int(club.get("free_transfers_available", PK_FREE_TRANSFERS_PER_GW)),
+            "unlimited_transfers": not has_played_gw,
+            "transfers_used_this_gw": transfers_used_this_gw,
+            "gw_start_squad": gw_start_squad or all_8,
+            "bank_balance": bank_balance,
+            "squad_value": squad_value,
+            "total_budget": total_budget,
+            "total_points": int(club.get("total_points") or 0),
+            "best_gameweek_points": int(club.get("best_gameweek_points") or 0),
+            "created_at": _serialize_dt(club.get("created_at")),
+            "updated_at": _serialize_dt(club.get("updated_at")),
+        },
+        "history": history,
+        "is_locked": window["is_locked"],
+        "lock_reason": window["reason"],
+        "next_gameweek": _serialize_gw(next_gw) if next_gw else None,
+        "active_locked_gameweek": _serialize_gw(active_locked_gw) if active_locked_gw else None,
+        "start_list": {
+            "found": start_list_info["found"],
+            "source_label": start_list_info["source_label"],
+            "count": len(start_codes),
+        },
+        "bonus_limits": dict(PK_BONUS_LIMITS),
+    }
+
+
+async def save_my_club(
+    db,
+    current_user: Dict[str, Any],
+    *,
+    name: str,
+    starters: List[int],
+    bench: List[int],
+    captain_fis_code: Optional[int] = None,
+    active_bonus: Optional[str] = None,
+    gameweek_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Tworzy lub aktualizuje klub Fantasy PK przed deadlinem kolejki:
+    - Po deadlinie / w trakcie zablokowanej kolejki zwraca HTTP 409.
+    - Pilnuje limitu 8 skoczków (4+4), max 3/kraj, budżetu, limitu transferów i bonusów.
+    """
+    uid = str(current_user["_id"])
+    window = await get_editing_window_state(db, requested_gameweek_id=gameweek_id)
+    await _ensure_locked_gameweeks_processed(db, window["gameweeks"])
+
+    if window["is_locked"]:
+        raise HTTPException(status_code=409, detail=window["reason"])
+
+    clean_name = " ".join(str(name or "").strip().split())
+    if len(clean_name) < PK_CLUB_NAME_MIN_LEN or len(clean_name) > PK_CLUB_NAME_MAX_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Nazwa klubu musi mieć od {PK_CLUB_NAME_MIN_LEN} do {PK_CLUB_NAME_MAX_LEN} znaków.",
+        )
+
+    clean_bonus: Optional[str] = str(active_bonus).strip().upper() if active_bonus else None
+    if clean_bonus == "":
+        clean_bonus = None
+    if clean_bonus is not None and clean_bonus not in PK_ALLOWED_BONUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Nieznany bonus. Dozwolone: {', '.join(PK_ALLOWED_BONUSES)}.",
+        )
+
+    if await db["pk_athletes_prices"].count_documents({}, limit=1) == 0:
+        await seed_pk_prices(db)
+
+    existing = await db["pk_clubs"].find_one({"user_id": uid})
+    old_8: List[int] = []
+    if existing:
+        old_8 = [
+            fc
+            for fc in (normalize_fis_code(x) for x in (list(existing.get("starters") or []) + list(existing.get("bench") or [])))
+            if fc is not None
+        ]
+
+    requested_8 = [fc for fc in (normalize_fis_code(x) for x in (list(starters) + list(bench))) if fc is not None]
+    lookup_codes = list(set(requested_8) | set(old_8))
+
+    price_docs = await db["pk_athletes_prices"].find(
+        {"_id": {"$in": lookup_codes}},
+        {"_id": 1, "price": 1, "country_code": 1},
+    ).to_list(length=len(lookup_codes) + 5)
+    price_map = {int(d["_id"]): round_pk_money(float(d.get("price", 0.1))) for d in price_docs}
+    country_map = {int(d["_id"]): str(d.get("country_code") or "").strip().upper() for d in price_docs}
+
+    try:
+        norm_starters, norm_bench = validate_squad_composition(starters, bench, country_map)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    all_8 = norm_starters + norm_bench
+    missing_priced = [fc for fc in all_8 if fc not in price_map]
+    if missing_priced:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Wybrani skoczkowie nie są dostępni na rynku Fantasy PK: {missing_priced}.",
+        )
+
+    norm_captain = normalize_fis_code(captain_fis_code)
+    if norm_captain is not None and norm_captain not in norm_starters:
+        raise HTTPException(
+            status_code=400,
+            detail="Kapitan musi znajdować się w podstawowej 4-ce składu.",
+        )
+    if clean_bonus == PK_BONUS_CAPTAIN and norm_captain is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Aktywacja bonusu Kapitan wymaga wskazania kapitana z podstawowego składu.",
+        )
+    if norm_captain is None:
+        norm_captain = norm_starters[0]
+
+    now = utc_now()
+    next_gw = window["next_upcoming_gw"]
+    target_gw_id = str(next_gw["_id"])
+
+    if existing:
+        bonuses_used = {
+            key: int((existing.get("bonuses_used") or {}).get(key, 0))
+            for key in PK_ALLOWED_BONUSES
+        }
+        if clean_bonus is not None and bonuses_used[clean_bonus] >= PK_BONUS_LIMITS[clean_bonus]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Wykorzystano już wszystkie użycia bonusu {clean_bonus} ({PK_BONUS_LIMITS[clean_bonus]}/{PK_BONUS_LIMITS[clean_bonus]}).",
+            )
+
+        has_played_gw = bool(existing.get("locked_snapshot_by_gw"))
+        new_cost = round_pk_money(sum(price_map[fc] for fc in all_8))
+
+        if not has_played_gw:
+            if new_cost > PK_BUDGET_START:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Koszt składu ({new_cost:.1f} mln) przekracza budżet startowy {PK_BUDGET_START:.1f} mln.",
+                )
+            bank_balance = round_pk_money(PK_BUDGET_START - new_cost)
+            free_transfers = PK_FREE_TRANSFERS_PER_GW
+            gw_start_map = dict(existing.get("gw_start_squad_by_gw") or {})
+        else:
+            old_bank = round_pk_money(float(existing.get("bank_balance", 0.0)))
+            old_value = round_pk_money(sum(price_map.get(fc, 0.1) for fc in old_8))
+            available_funds = round_pk_money(old_bank + old_value)
+            if new_cost > available_funds:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Koszt nowego składu ({new_cost:.1f} mln) przekracza dostępny budżet ({available_funds:.1f} mln).",
+                )
+            bank_balance = round_pk_money(available_funds - new_cost)
+
+            gw_start_map = dict(existing.get("gw_start_squad_by_gw") or {})
+            if target_gw_id not in gw_start_map:
+                gw_start_map[target_gw_id] = list(old_8)
+            baseline_8 = [
+                fc for fc in (normalize_fis_code(x) for x in gw_start_map[target_gw_id]) if fc is not None
+            ]
+            transfers_used = len(set(all_8) - set(baseline_8))
+            if clean_bonus != PK_BONUS_WILDCARD and transfers_used > PK_FREE_TRANSFERS_PER_GW:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Przekroczono limit {PK_FREE_TRANSFERS_PER_GW} darmowych transferów w tej kolejce "
+                        f"(zmieniono {transfers_used} skoczków). Aktywuj Dziką Kartę, aby wykonać więcej transferów."
+                    ),
+                )
+            free_transfers = (
+                PK_FREE_TRANSFERS_PER_GW
+                if clean_bonus == PK_BONUS_WILDCARD
+                else max(0, PK_FREE_TRANSFERS_PER_GW - transfers_used)
+            )
+
+        await db["pk_clubs"].update_one(
+            {"_id": existing["_id"]},
+            {
+                "$set": {
+                    "name": clean_name,
+                    "starters": norm_starters,
+                    "bench": norm_bench,
+                    "captain_fis_code": norm_captain,
+                    "active_bonus": clean_bonus,
+                    "free_transfers_available": free_transfers,
+                    "bank_balance": bank_balance,
+                    "gw_start_squad_by_gw": gw_start_map,
+                    "updated_at": now,
+                }
+            },
+        )
+    else:
+        new_cost = round_pk_money(sum(price_map[fc] for fc in all_8))
+        if new_cost > PK_BUDGET_START:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Koszt składu ({new_cost:.1f} mln) przekracza budżet startowy {PK_BUDGET_START:.1f} mln.",
+            )
+        bank_balance = round_pk_money(PK_BUDGET_START - new_cost)
+        doc = {
+            "user_id": uid,
+            "name": clean_name,
+            "starters": norm_starters,
+            "bench": norm_bench,
+            "captain_fis_code": norm_captain,
+            "active_bonus": clean_bonus,
+            "bonuses_used": {key: 0 for key in PK_ALLOWED_BONUSES},
+            "free_transfers_available": PK_FREE_TRANSFERS_PER_GW,
+            "bank_balance": bank_balance,
+            "total_points": 0,
+            "best_gameweek_points": 0,
+            "created_at": now,
+            "updated_at": now,
+            "locked_snapshot_by_gw": {},
+            "gw_start_squad_by_gw": {},
+        }
+        try:
+            await db["pk_clubs"].insert_one(doc)
+        except DuplicateKeyError:
+            raise HTTPException(status_code=409, detail="Twój klub Fantasy PK został już utworzony.")
+
+    return await get_my_club_details(db, current_user)
+
+
+async def get_general_standings(
+    db,
+    *,
+    limit: int = 50,
+    skip: int = 0,
+    current_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Zwraca klasyfikację generalną Fantasy PK z tie-breakerem:
+    suma pkt (desc) -> najwyższy wynik w pojedynczej kolejce (desc) -> wcześniejsza data założenia klubu (asc).
+    """
+    safe_limit = max(1, min(100, int(limit)))
+    safe_skip = max(0, int(skip))
+    sort_spec = [("total_points", -1), ("best_gameweek_points", -1), ("created_at", 1)]
+
+    total_clubs = await db["pk_clubs"].count_documents({})
+    clubs = await (
+        db["pk_clubs"]
+        .find(
+            {},
+            {
+                "_id": 1,
+                "user_id": 1,
+                "name": 1,
+                "total_points": 1,
+                "best_gameweek_points": 1,
+                "created_at": 1,
+            },
+        )
+        .sort(sort_spec)
+        .skip(safe_skip)
+        .limit(safe_limit)
+        .to_list(length=safe_limit)
+    )
+
+    from bson import ObjectId
+
+    user_oids = []
+    for c in clubs:
+        try:
+            user_oids.append(ObjectId(str(c["user_id"])))
+        except Exception:
+            pass
+    users = (
+        await db["users"].find({"_id": {"$in": user_oids}}, {"_id": 1, "name": 1}).to_list(length=len(user_oids))
+        if user_oids
+        else []
+    )
+    user_name_by_id = {str(u["_id"]): str(u.get("name") or "Gracz") for u in users}
+
+    items = []
+    for idx, c in enumerate(clubs):
+        uid = str(c.get("user_id") or "")
+        items.append({
+            "rank": safe_skip + idx + 1,
+            "club_id": str(c["_id"]),
+            "user_id": uid,
+            "club_name": str(c.get("name") or ""),
+            "owner_name": user_name_by_id.get(uid, "Gracz"),
+            "total_points": int(c.get("total_points") or 0),
+            "best_gameweek_points": int(c.get("best_gameweek_points") or 0),
+            "created_at": _serialize_dt(c.get("created_at")),
+        })
+
+    my_standing = None
+    if current_user_id:
+        my_club = await db["pk_clubs"].find_one({"user_id": str(current_user_id)})
+        if my_club:
+            my_total = int(my_club.get("total_points") or 0)
+            my_best = int(my_club.get("best_gameweek_points") or 0)
+            my_created = my_club.get("created_at")
+            better_count = await db["pk_clubs"].count_documents({
+                "$or": [
+                    {"total_points": {"$gt": my_total}},
+                    {"total_points": my_total, "best_gameweek_points": {"$gt": my_best}},
+                    {
+                        "total_points": my_total,
+                        "best_gameweek_points": my_best,
+                        "created_at": {"$lt": my_created},
+                    },
+                ]
+            })
+            my_standing = {
+                "rank": int(better_count) + 1,
+                "club_id": str(my_club["_id"]),
+                "club_name": str(my_club.get("name") or ""),
+                "total_points": my_total,
+                "best_gameweek_points": my_best,
+            }
+
+    return {
+        "total_clubs": total_clubs,
+        "items": items,
+        "my_standing": my_standing,
+    }
+
+
+async def get_club_snapshot(
+    db,
+    club_id: str,
+    *,
+    gameweek_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Zwraca zablokowany snapshot składu 4+4, kapitana i użytego bonusu wybranego klubu
+    wyłącznie dla kolejki o statusie LOCKED lub SCORED (nigdy nie zwraca niewysłanego draftu
+    na nadchodzącą kolejkę przed deadlinem).
+    """
+    from bson import ObjectId
+
+    clean_club_id = str(club_id or "").strip()
+    try:
+        oid = ObjectId(clean_club_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Nieprawidłowy identyfikator klubu.")
+
+    club = await db["pk_clubs"].find_one({"_id": oid})
+    if not club:
+        raise HTTPException(status_code=404, detail="Nie znaleziono klubu Fantasy PK.")
+
+    gameweeks = await get_pk_gameweeks(db)
+    await _ensure_locked_gameweeks_processed(db, gameweeks)
+
+    # Odśwież klub po ewentualnym zablokowaniu kolejki powyżej
+    club = await db["pk_clubs"].find_one({"_id": oid}) or club
+    locked_map = dict(club.get("locked_snapshot_by_gw") or {})
+
+    eligible_gws = [
+        g for g in gameweeks if g.get("status") in (PK_GAMEWEEK_LOCKED, PK_GAMEWEEK_SCORED)
+    ]
+    # Najnowsza zablokowana/rozliczona kolejka pierwsza
+    eligible_gws.sort(
+        key=lambda g: (str(g.get("start_date") or ""), str(g.get("deadline_utc") or "")),
+        reverse=True,
+    )
+
+    owner_name = "Gracz"
+    try:
+        user_doc = await db["users"].find_one({"_id": ObjectId(str(club.get("user_id") or ""))}, {"name": 1})
+        if user_doc and user_doc.get("name"):
+            owner_name = str(user_doc["name"])
+    except Exception:
+        pass
+
+    available_gameweeks = [
+        {
+            "id": str(g["_id"]),
+            "place": str(g.get("place") or ""),
+            "country": str(g.get("country") or ""),
+            "start_date": str(g.get("start_date") or ""),
+            "status": str(g.get("status") or ""),
+        }
+        for g in eligible_gws
+        if str(g["_id"]) in locked_map
+    ]
+
+    target_gw: Optional[Dict[str, Any]] = None
+    if gameweek_id:
+        req_id = str(gameweek_id).strip()
+        matched = next((g for g in gameweeks if str(g["_id"]) == req_id), None)
+        if not matched:
+            raise HTTPException(status_code=404, detail=f"Nie znaleziono kolejki PK: {req_id}")
+        if matched.get("status") not in (PK_GAMEWEEK_LOCKED, PK_GAMEWEEK_SCORED):
+            raise HTTPException(
+                status_code=403,
+                detail="Skład rywala będzie dostępny dopiero po deadlinie kolejki.",
+            )
+        target_gw = matched
+    else:
+        target_gw = next((g for g in eligible_gws if str(g["_id"]) in locked_map), None)
+        if target_gw is None and eligible_gws:
+            target_gw = eligible_gws[0]
+
+    base_meta = {
+        "club_id": str(club["_id"]),
+        "club_name": str(club.get("name") or ""),
+        "owner_name": owner_name,
+        "total_points": int(club.get("total_points") or 0),
+        "best_gameweek_points": int(club.get("best_gameweek_points") or 0),
+        "available_gameweeks": available_gameweeks,
+    }
+
+    if not target_gw:
+        return {
+            **base_meta,
+            "has_snapshot": False,
+            "reason": "no_locked_gameweek",
+            "gameweek": None,
+            "snapshot": None,
+            "score": None,
+        }
+
+    target_gw_id = str(target_gw["_id"])
+    raw_snap = locked_map.get(target_gw_id)
+    if not isinstance(raw_snap, dict):
+        return {
+            **base_meta,
+            "has_snapshot": False,
+            "reason": "club_joined_after_deadline",
+            "gameweek": _serialize_gw(target_gw),
+            "snapshot": None,
+            "score": None,
+        }
+
+    starters = [fc for fc in (normalize_fis_code(x) for x in (raw_snap.get("starters") or [])) if fc is not None]
+    bench = [fc for fc in (normalize_fis_code(x) for x in (raw_snap.get("bench") or [])) if fc is not None]
+    all_8 = starters + bench
+
+    price_docs = (
+        await db["pk_athletes_prices"]
+        .find({"_id": {"$in": all_8}}, {"_id": 1, "full_name": 1, "country_code": 1, "price": 1})
+        .to_list(length=16)
+        if all_8
+        else []
+    )
+    price_by_fc = {int(d["_id"]): d for d in price_docs}
+
+    def _serialize_snap_athlete(fc: int) -> Dict[str, Any]:
+        doc = price_by_fc.get(fc) or {}
+        return {
+            "fis_code": fc,
+            "full_name": str(doc.get("full_name") or f"Athlete {fc}"),
+            "country_code": str(doc.get("country_code") or ""),
+            "price": round_pk_money(float(doc.get("price", 0.1))),
+        }
+
+    ledger_doc = await db["pk_score_ledger"].find_one(
+        {"club_id": str(club["_id"]), "gameweek_id": target_gw_id},
+        {"_id": 0},
+    )
+    score_summary = None
+    if ledger_doc:
+        score_summary = {
+            "raw_starters_pts": int(ledger_doc.get("raw_starters_pts") or 0),
+            "auto_subs": list(ledger_doc.get("auto_subs") or []),
+            "bonus_applied": ledger_doc.get("bonus_applied"),
+            "final_pts": int(ledger_doc.get("final_pts") or 0),
+            "scored_at": _serialize_dt(ledger_doc.get("scored_at")),
+        }
+
+    return {
+        **base_meta,
+        "has_snapshot": True,
+        "reason": None,
+        "gameweek": _serialize_gw(target_gw),
+        "snapshot": {
+            "starters": [_serialize_snap_athlete(fc) for fc in starters],
+            "bench": [_serialize_snap_athlete(fc) for fc in bench],
+            "captain_fis_code": normalize_fis_code(raw_snap.get("captain_fis_code")),
+            "active_bonus": raw_snap.get("active_bonus"),
+            "locked_at": _serialize_dt(raw_snap.get("locked_at")),
+        },
+        "score": score_summary,
+    }

@@ -181,6 +181,7 @@ def run_check_only(force: bool = False) -> bool:
                     esm_daily_reason = "not_due"
 
         auto_cal_sync = os.getenv("AUTO_CALENDAR_SYNC_ENABLED", "true").lower() in {"1", "true", "yes"}
+        fantasy_pk_enabled = os.getenv("FANTASY_PK_ENABLED", "false").lower() in {"1", "true", "yes"}
         calendar_sync_due = False
         calendar_sync_reason = "disabled"
         cur_season_count = -1
@@ -188,7 +189,7 @@ def run_check_only(force: bool = False) -> bool:
             now_utc = datetime.datetime.now(datetime.timezone.utc)
             cal_doc = db["system_events"].find_one(
                 {"_id": "calendar_sync_state"},
-                {"next_run_at": 1, "season": 1},
+                {"next_run_at": 1, "season": 1, "categories": 1},
             )
             cur_season_count = int(db["sessions"].count_documents({"season": cur_season}))
             if cal_doc is None:
@@ -197,6 +198,11 @@ def run_check_only(force: bool = False) -> bool:
             elif cur_season_count == 0:
                 calendar_sync_due = True
                 calendar_sync_reason = "empty_season"
+            elif fantasy_pk_enabled and "COC" not in {
+                str(c).strip().upper() for c in (cal_doc.get("categories") or []) if str(c).strip()
+            }:
+                calendar_sync_due = True
+                calendar_sync_reason = "fantasy_pk_coc_missing"
             else:
                 next_run = parse_utc_datetime(cal_doc.get("next_run_at"))
                 if next_run is None or now_utc >= next_run:
