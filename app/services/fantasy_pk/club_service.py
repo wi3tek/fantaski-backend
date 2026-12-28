@@ -197,16 +197,23 @@ async def get_transfer_market(db) -> Dict[str, Any]:
     )
 
     fis_codes = [d["fis_code"] for d in price_docs if d.get("fis_code") is not None]
-    recent_form_map, start_list_info = await asyncio.gather(
+    recent_form_map, start_list_info, active_ath_docs = await asyncio.gather(
         fetch_recent_form_map(db, fis_codes=fis_codes, categories=[PK_CATEGORY_CODE]),
         _detect_active_coc_start_list(db, gameweeks),
+        db["athletes"]
+        .find({"fis_code": {"$in": fis_codes}, "status": "Active", "isDisabled": {"$ne": True}}, {"_id": 0, "fis_code": 1})
+        .to_list(length=len(fis_codes) + 10),
     )
+    active_fis_set = {normalize_fis_code(d.get("fis_code")) for d in active_ath_docs}
 
     start_codes = start_list_info["codes"]
     athletes: List[Dict[str, Any]] = []
     for doc in price_docs:
         fc = normalize_fis_code(doc.get("_id") or doc.get("fis_code"))
         if fc is None:
+            continue
+        # Nigdy nie proponuj skoczków, którzy zakończyli karierę lub są wyłączeni
+        if active_fis_set and fc not in active_fis_set:
             continue
         form = recent_form_map.get(str(fc)) or {}
         athletes.append({

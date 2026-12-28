@@ -383,13 +383,13 @@ async def predict_competition(
             str_codes.append(str(c).strip())
 
         query = {
+            "status": "Active",
+            "isDisabled": {"$ne": True},
             "$or": [
                 {"fis_code": {"$in": int_codes}},
                 {"fis_code": {"$in": str_codes}}
             ]
         }
-        if start_list_applied:
-            query["status"] = "Active"
         raw_athletes = await athletes_col.find(query).to_list(1000)
         # Zachowaj dokładną kolejność wyjścia na belkę podaną przez użytkownika / listę startową
         code_to_ath = {str(a.get("fis_code")): a for a in raw_athletes}
@@ -411,6 +411,7 @@ async def predict_competition(
         if pk_int_codes or pk_str_codes:
             athletes = await athletes_col.find({
                 "status": "Active",
+                "isDisabled": {"$ne": True},
                 "$or": [
                     {"fis_code": {"$in": pk_int_codes}},
                     {"fis_code": {"$in": pk_str_codes}},
@@ -420,19 +421,20 @@ async def predict_competition(
 
         # Fallback jeśli kolekcja pk_athletes_prices nie została jeszcze zasiana
         if not athletes:
-            athletes = await athletes_col.find({"status": "Active"}).limit(100).to_list(100)
+            athletes = await athletes_col.find({"status": "Active", "isDisabled": {"$ne": True}}).limit(100).to_list(100)
     else:
         # Domyślnie aktywni skoczkowie z wyceną:
         # W Pucharze Świata zawodnicy o niższym rankingu/cenie skaczą na początku, a liderzy na końcu
         query = {
             "status": "Active",
+            "isDisabled": {"$ne": True},
             "price": {"$ne": None}
         }
         athletes = await athletes_col.find(query).sort("price", 1).to_list(500)
 
         # Fallback jeśli brak wycenionych
         if not athletes:
-            athletes = await athletes_col.find({"status": "Active"}).limit(100).to_list(100)
+            athletes = await athletes_col.find({"status": "Active", "isDisabled": {"$ne": True}}).limit(100).to_list(100)
 
     # Dla COC podpinamy wyłącznie ceny PK (nie mieszamy z cenami PŚ z kolekcji `athletes`)
     if is_coc:

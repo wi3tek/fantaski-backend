@@ -922,6 +922,67 @@ def _parse_primary_json(
             "status": status_val,
         })
 
+    # Dołącz brakujących zawodników z listy startowej (Ci którzy jeszcze nie skoczyli -> na dole bez pozycji)
+    seen_entry_fis = {str(e["fis_code"]) for e in entries if e.get("fis_code")}
+    seen_entry_bib = {e["bib"] for e in entries if isinstance(e.get("bib"), int)}
+    for sj in startlist_jumpers:
+        s_bib = _to_int(_first_of(sj, "bib", "bibno", "bib_no", "startno", "start_no"))
+        s_fis = _extract_fis_code(sj)
+        if (s_fis and str(s_fis) in seen_entry_fis) or (s_bib is not None and s_bib in seen_entry_bib):
+            continue
+        s_name = _extract_athlete_name(sj)
+        s_country = str(_first_of(sj, "nsa", "country", "country_code", "nation", "nat") or "").strip().upper()
+        ath = _match_athlete(s_fis, s_name, s_country, by_fis, by_name_country)
+        if ath:
+            if not s_fis and ath.get("fis_code"):
+                s_fis = ath["fis_code"]
+            if ath.get("name"):
+                s_name = ath["name"]
+            if not s_country and ath.get("country"):
+                s_country = ath["country"]
+        if not s_name and s_bib is None and not s_fis:
+            continue
+        if s_fis:
+            seen_entry_fis.add(str(s_fis))
+        if s_bib is not None:
+            seen_entry_bib.add(s_bib)
+        entries.append({
+            "rank": None,
+            "bib": s_bib,
+            "fis_code": s_fis,
+            "name": s_name,
+            "country": s_country,
+            "price": ath.get("price") if ath else None,
+            "jumps": [],
+            "total_points": None,
+            "competition_points": None,
+            "status": "",
+        })
+
+    entries = _sort_entries(entries)
+
+    # Wylicz pozycje (competition ranking 1, 2, 2, 4...) dla zawodników z wynikiem, gdy JSON nie podał `rank`
+    scored_entries = [
+        e for e in entries
+        if isinstance(e.get("total_points"), (int, float))
+        and str(e.get("status") or "").upper() not in {"DSQ", "DNS", "DNF"}
+    ]
+    if scored_entries:
+        scored_entries.sort(key=lambda e: (-float(e["total_points"]), e.get("bib") or 9999))
+        prev_pts: Optional[float] = None
+        current_rank = 0
+        for idx, entry in enumerate(scored_entries, start=1):
+            pts_val = round(float(entry["total_points"]), 2)
+            if prev_pts is None or abs(pts_val - prev_pts) > 1e-6:
+                current_rank = idx
+                prev_pts = pts_val
+            if not (isinstance(entry.get("rank"), int) and entry["rank"] > 0):
+                entry["rank"] = current_rank
+            if is_competition and not entry.get("competition_points"):
+                entry["competition_points"] = _compute_competition_points(
+                    entry["rank"], is_competition, is_team, raceinfo.get("discipline")
+                )
+
     entries = _sort_entries(entries)
 
     # Uzupełnij diff_points względem lidera (jak w FIS LIVE)
@@ -1852,15 +1913,17 @@ async def persist_live_session_provisional(
     db,
     session_doc: Dict[str, Any],
     snapshot: Dict[str, Any],
+    force_finish: bool = False,
 ) -> Dict[str, Any]:
     """
     Zapisuje ukończony snapshot LIVE do kolekcji `sessions` jako PROVISIONAL (results_source='LIVE')
-    po przejściu Validation Gate. Nigdy nie zapisuje niepełnych wyników ani nie nadpisuje sesji OFFICIAL.
+    po przejściu Validation Gate. Nigdy nie zapisuje niepełnych wyników (chyba że admin jawnie
+    kliknie 'Zakończ sesję' z `force_finish=True`) ani nie nadpisuje sesji OFFICIAL.
     """
     if db is None or not isinstance(session_doc, dict) or not session_doc.get("_id"):
         return {"status": "skipped_invalid_args", "saved": False, "quarantined": False}
 
-    if not is_live_session_complete(snapshot):
+    if not force_finish and not is_live_session_complete(snapshot):
         return {"status": "skipped_incomplete", "saved": False, "quarantined": False}
 
     from app.infrastructure.cache import clear_cache
@@ -1927,7 +1990,7 @@ async def persist_live_session_provisional(
         return {"status": "unchanged", "saved": False, "quarantined": False, "session_id": str(target_id)}
 
     is_valid, anomaly_flags = validate_session_payload(candidate_doc, existing_doc)
-    if not is_valid:
+    if not is_valid and not force_finish:
         review_doc = dict(candidate_doc)
         review_doc["review_reason"] = "ANOMALY"
         review_doc["anomaly_flags"] = anomaly_flags
@@ -1977,3 +2040,38 @@ async def persist_live_session_provisional(
         "session_id": str(target_id),
         "checksum": new_checksum,
     }
+
+
+async def finish_live_session_manually(
+    db,
+    session_id: Optional[str] = None,
+    codex_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Ręczne zakończenie bieżącej sesji LIVE przez administratora:
+    zapisuje aktualne wyniki jako PROVISIONAL (results_source='LIVE') i czyści cache LIVE,
+    dzięki czemu ekran oczekuje już na kolejne zawody.
+    """
+    selection = await find_active_or_next_live_session(
+        db=db,
+        session_id=session_id,
+        codex_override=codex_override,
+    )
+    selected_session = selection.get("selected_session")
+    if not selected_session:
+        return {"status": "no_active_session", "saved": False}
+
+    snapshot = await get_live_results_snapshot(
+        db=db,
+        session_id=str(selected_session.get("_id")),
+        codex_override=codex_override,
+    )
+    res = await persist_live_session_provisional(
+        db,
+        selected_session,
+        snapshot,
+        force_finish=True,
+    )
+    _get_live_cache().clear()
+    _clear_live_status_cache_hook()
+    return res

@@ -21,7 +21,11 @@ from app.infrastructure.cache import clear_cache, get_cached_value, set_cached_v
 from app.services.prediction.retrain_state import mark_model_needs_retrain
 from app.services.scrapers.event_scraper import fetch_event_details, is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race
-from app.services.scrapers.live_results_service import get_live_results_snapshot, get_live_status
+from app.services.scrapers.live_results_service import (
+    finish_live_session_manually,
+    get_live_results_snapshot,
+    get_live_status,
+)
 from app.config import settings
 from app.services.scrapers.github_dispatch import trigger_github_sync_worker
 from app.services.scrapers.results_job_manager import save_scraped_events_to_db
@@ -1540,6 +1544,19 @@ async def get_live_results_endpoint(
             )
     db = request.app.database
     return await get_live_results_snapshot(db, session_id=session_id, codex_override=codex_override)
+
+
+@router.post("/live-results/finish")
+@limiter.limit("20/minute")
+async def finish_live_results_endpoint(
+    request: Request,
+    session_id: Optional[str] = Query(default=None),
+    codex_override: Optional[str] = Query(default=None),
+    _admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """Ręcznie kończy sesję LIVE, zapisuje wyniki jako PROVISIONAL i czyści widok LIVE."""
+    db = request.app.database
+    return await finish_live_session_manually(db, session_id=session_id, codex_override=codex_override)
 
 
 # Dodaj na górze pliku, jeśli brakuje

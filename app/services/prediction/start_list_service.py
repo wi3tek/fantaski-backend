@@ -2,6 +2,7 @@ import datetime
 import gc
 import io
 import re
+import unicodedata
 from typing import Any, Dict, List, Tuple
 
 import pymupdf
@@ -9,6 +10,13 @@ import pymupdf
 from app.infrastructure.cache import get_cached_value, set_cached_value
 from app.services.scrapers.http_client import safe_get
 from app.services.scrapers.sync_coordinator import run_in_scraper_executor
+
+
+def _norm_ascii(text: str) -> str:
+    s = str(text or "").strip().upper()
+    s = s.replace("Ł", "L").replace("Ø", "O").replace("ß", "SS").replace("Æ", "AE")
+    decomposed = unicodedata.normalize("NFKD", s)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
 def _extract_and_match_start_list_sync(pdf_bytes: bytes, active_athletes: List[Dict[str, Any]]) -> List[int]:
@@ -29,6 +37,7 @@ def _extract_and_match_start_list_sync(pdf_bytes: bytes, active_athletes: List[D
     positions: List[Tuple[int, int]] = []
     seen_codes = set()
     pdf_upper = pdf_text.upper()
+    pdf_ascii = _norm_ascii(pdf_text)
 
     for ath in active_athletes:
         raw_fc = ath.get("fis_code")
@@ -53,6 +62,23 @@ def _extract_and_match_start_list_sync(pdf_bytes: bytes, active_athletes: List[D
             if idx != -1:
                 seen_codes.add(fc_int)
                 positions.append((idx, fc_int))
+                continue
+
+            ascii_name = _norm_ascii(full_name)
+            idx_ascii = pdf_ascii.find(ascii_name)
+            if idx_ascii != -1:
+                seen_codes.add(fc_int)
+                positions.append((idx_ascii, fc_int))
+                continue
+
+            # Dopasuj odwrócony układ "IMIE NAZWISKO" jeśli w PDF lub bazie kolejność jest inna
+            parts = ascii_name.split()
+            if len(parts) == 2:
+                rev = f"{parts[1]} {parts[0]}"
+                idx_rev = pdf_ascii.find(rev)
+                if idx_rev != -1:
+                    seen_codes.add(fc_int)
+                    positions.append((idx_rev, fc_int))
 
     if len(positions) < 10:
         return []
@@ -69,7 +95,8 @@ async def detect_start_list_fis_codes_for_event(
 ) -> Tuple[List[int], str]:
     """
     Sprawdza czy w bazie dla danego weekendu/konkursu opublikowano oficjalną listę startową PDF
-    ('Start List'). Jeśli tak, zwraca uporządkowaną listę fis_code potwierdzonych zawodników.
+    ('Start List' w type lub filename_and_size). Zapisuje sparsowaną listę na dokumencie sesji,
+    aby uniknąć wielokrotnego pobierania i parsowania tego samego PDF-a.
     """
     if db is None or not hill_place or not target_date_str:
         return [], ""
@@ -86,10 +113,11 @@ async def detect_start_list_fis_codes_for_event(
         return [], ""
 
     target_cat = (competition_type or "WC").upper().strip()
-    min_date = (t_dt - datetime.timedelta(days=3)).isoformat()
+    min_date = (t_dt - datetime.timedelta(days=4)).isoformat()
+    max_date = (t_dt + datetime.timedelta(days=2)).isoformat()
     sess_query: Dict[str, Any] = {
         "event_place": {"$regex": f"^{re.escape(clean_place)}$", "$options": "i"},
-        "date": {"$gte": min_date, "$lte": target_date_str[:10]},
+        "date": {"$gte": min_date, "$lte": max_date},
         "documents.0": {"$exists": True},
     }
     if target_cat == "COC":
@@ -97,16 +125,25 @@ async def detect_start_list_fis_codes_for_event(
 
     sessions = await db["sessions"].find(
         sess_query,
-        {"date": 1, "time": 1, "session_type": 1, "category_code": 1, "documents": 1},
-    ).sort([("date", -1), ("time", -1)]).to_list(length=20)
+        {
+            "_id": 1,
+            "date": 1,
+            "time": 1,
+            "session_type": 1,
+            "category_code": 1,
+            "documents": 1,
+            "start_list_fis_codes": 1,
+            "start_list_label": 1,
+            "start_list_source_url": 1,
+        },
+    ).sort([("date", -1), ("time", -1)]).to_list(length=25)
 
-    candidates: List[Tuple[int, Dict[str, Any]]] = []
+    candidates: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []
     for s in sessions:
         s_date = str(s.get("date") or "")[:10]
         s_type = str(s.get("session_type") or "").upper()
         s_cat = str(s.get("category_code") or "").upper().strip()
 
-        # Nie mieszaj list startowych między kategoriami (np. COC nie może trafić do WC ani odwrotnie)
         if target_cat == "COC" and s_cat != "COC":
             continue
         if target_cat and s_cat and s_cat != target_cat:
@@ -120,7 +157,6 @@ async def detect_start_list_fis_codes_for_event(
             if not url or "start list" not in combined:
                 continue
 
-            # Priorytet: zgodna kategoria + dzisiejsza lista startowa do konkursu/kwalifikacji > lista startowa treningu
             score = 0
             if target_cat and s_cat == target_cat:
                 score += 20
@@ -130,24 +166,33 @@ async def detect_start_list_fis_codes_for_event(
                 score += 6
             elif s_type == "QUA" or "qualification" in combined:
                 score += 4
-            if "training" in combined or "trial" in combined:
+            if "training" in combined and "qualification" not in combined:
                 score -= 3
-            candidates.append((score, doc))
+            candidates.append((score, doc, s))
 
     if not candidates:
         return [], ""
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    best_doc = candidates[0][1]
+    _, best_doc, best_sess = candidates[0]
     pdf_url = str(best_doc.get("url") or "").strip()
-    source_label = str(best_doc.get("type") or "Start List").strip()
+    source_label = str(best_doc.get("filename_and_size") or best_doc.get("type") or "Start List").strip()
+
+    # Użyj zapisanej listy z MongoDB jeśli pochodzi z tego samego URL PDF (0 ms, bez ponownego parsowania!)
+    saved_codes = best_sess.get("start_list_fis_codes")
+    saved_url = str(best_sess.get("start_list_source_url") or "").strip()
+    if isinstance(saved_codes, list) and len(saved_codes) >= 10 and saved_url == pdf_url:
+        saved_label = str(best_sess.get("start_list_label") or source_label).strip()
+        result = ([int(c) for c in saved_codes if c is not None], saved_label)
+        set_cached_value("medium", cache_key, result)
+        return result
 
     resp = await _fetch_pdf_async(pdf_url)
     if not resp:
         return [], ""
 
     active_athletes = await db["athletes"].find(
-        {"status": "Active"},
+        {"status": "Active", "isDisabled": {"$ne": True}},
         {"_id": 0, "fis_code": 1, "full_name": 1},
     ).to_list(length=2000)
 
@@ -158,6 +203,22 @@ async def detect_start_list_fis_codes_for_event(
 
     if not ordered_codes:
         return [], ""
+
+    # Zapisz sparsowaną listę na sesji w MongoDB
+    try:
+        await db["sessions"].update_one(
+            {"_id": best_sess["_id"]},
+            {
+                "$set": {
+                    "start_list_fis_codes": ordered_codes,
+                    "start_list_label": source_label,
+                    "start_list_source_url": pdf_url,
+                    "start_list_parsed_at": datetime.datetime.now(datetime.timezone.utc),
+                }
+            },
+        )
+    except Exception:
+        pass
 
     result = (ordered_codes, source_label)
     set_cached_value("medium", cache_key, result)
