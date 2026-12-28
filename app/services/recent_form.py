@@ -193,3 +193,127 @@ async def fetch_recent_form_map(
         }
 
     return result
+
+
+_WINTER_CARD_CATEGORIES = ["WC", "OWG", "WSC", "SFWC"]
+_WINTER_CARD_SESSION_TYPES = ["QUA", "COMPETITION"]
+_CARD_STATUSES = {"DSQ", "DQ", "NPS"}
+
+
+async def fetch_winter_cards_map(
+    db,
+    fis_codes: Optional[Iterable[Any]] = None,
+    seasons: Optional[Iterable[str]] = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    Zlicza zimowe dyskwalifikacje (`DSQ`/`DQ`) i zawieszenia (`NPS`) w zawodach najwyższej rangi
+    (`WC`, `OWG`, `WSC`, `SFWC` — `QUA` i `COMPETITION`) bieżącego sezonu FIS:
+    - 1× DSQ -> żółta kartka (`"yellow"`)
+    - >=2× DSQ lub >=1× NPS -> czerwona kartka / zawieszony (`"red"`)
+    """
+    target_codes: Optional[set[str]] = None
+    if fis_codes is not None:
+        target_codes = {
+            str(code).strip()
+            for code in fis_codes
+            if code is not None and str(code).strip() != ""
+        }
+        if not target_codes:
+            return {}
+
+    explicit_seasons = [str(s).strip() for s in (seasons or []) if str(s).strip()]
+    target_season = explicit_seasons[0] if len(explicit_seasons) == 1 else get_current_fis_season_code()
+
+    query: dict[str, Any] = {
+        "season": {"$in": _season_variants([target_season])},
+        "category_code": {"$in": _WINTER_CARD_CATEGORIES},
+        "session_type": {"$in": _WINTER_CARD_SESSION_TYPES},
+        "is_cancelled": {"$ne": True},
+        "results_data.results.status": {"$in": list(_CARD_STATUSES)},
+    }
+
+    projection = {
+        "_id": 0,
+        "date": 1,
+        "event_place": 1,
+        "session_type": 1,
+        "category_code": 1,
+        "results_data.results.fis_code": 1,
+        "results_data.results.status": 1,
+    }
+
+    sessions = await (
+        db["sessions"]
+        .find(query, projection)
+        .sort([("date", 1), ("time", 1)])
+        .to_list(length=500)
+    )
+    if not sessions:
+        return {}
+
+    by_athlete: dict[str, dict[str, Any]] = {}
+    seen_session_keys: set[tuple[str, str, str]] = set()
+
+    for sess in sessions:
+        date_str = str(sess.get("date") or "")[:10]
+        place_str = str(sess.get("event_place") or "").strip()
+        stype_str = str(sess.get("session_type") or "").strip().upper()
+        cat_str = str(sess.get("category_code") or "").strip().upper()
+        dedup_key = (date_str, place_str.lower(), stype_str)
+        if date_str and dedup_key in seen_session_keys:
+            continue
+        seen_session_keys.add(dedup_key)
+
+        results = (sess.get("results_data") or {}).get("results") or []
+        if not isinstance(results, list):
+            continue
+
+        seen_in_session: set[str] = set()
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            raw_status = str(row.get("status") or "").strip().upper()
+            if raw_status not in _CARD_STATUSES:
+                continue
+            norm_status = "DSQ" if raw_status in {"DSQ", "DQ"} else "NPS"
+
+            raw_code = row.get("fis_code")
+            if raw_code is None:
+                continue
+            code_str = str(raw_code).strip()
+            if not code_str or code_str in seen_in_session:
+                continue
+            if target_codes is not None and code_str not in target_codes:
+                continue
+            seen_in_session.add(code_str)
+
+            entry = by_athlete.setdefault(
+                code_str,
+                {"dsq_count": 0, "nps_count": 0, "events": []},
+            )
+            if norm_status == "DSQ":
+                entry["dsq_count"] += 1
+            else:
+                entry["nps_count"] += 1
+            entry["events"].append({
+                "date": date_str,
+                "place": place_str,
+                "session_type": stype_str,
+                "category_code": cat_str,
+                "status": norm_status,
+            })
+
+    out: dict[str, dict[str, Any]] = {}
+    for code_str, info in by_athlete.items():
+        dsq_cnt = info["dsq_count"]
+        nps_cnt = info["nps_count"]
+        if dsq_cnt == 0 and nps_cnt == 0:
+            continue
+        card_type = "red" if (dsq_cnt >= 2 or nps_cnt >= 1) else "yellow"
+        out[code_str] = {
+            "card": card_type,
+            "dsq_count": dsq_cnt,
+            "nps_count": nps_cnt,
+            "events": info["events"],
+        }
+    return out

@@ -45,7 +45,7 @@ from app.services.draft_service import (
     notify_season_started_for_session,
 )
 from app.services.season_utils import get_current_fis_season_code
-from app.services.recent_form import fetch_recent_form_map
+from app.services.recent_form import fetch_recent_form_map, fetch_winter_cards_map
 
 router = APIRouter(
     prefix="/stats",
@@ -1574,7 +1574,7 @@ async def get_athletes_with_prices(
     user: dict = Depends(require_role(Role.USER_PRO, Role.ADMIN))
 ):
     """Pobiera listę skoczków z określoną ceną do porównywarki i narzędzi Fantasy (wymaga FantaSKI PRO, cache 1 min)."""
-    cached = get_cached_value("short", "athletes_with_prices")
+    cached = get_cached_value("short", "athletes_with_prices_v2")
     if cached is not None:
         return cached
 
@@ -1589,11 +1589,15 @@ async def get_athletes_with_prices(
     athletes = await cursor.to_list(length=1000)
 
     fis_codes = [a.get("fis_code") for a in athletes if a.get("fis_code") is not None]
-    recent_form_map = await fetch_recent_form_map(db, fis_codes=fis_codes)
+    recent_form_map, winter_cards_map = await asyncio.gather(
+        fetch_recent_form_map(db, fis_codes=fis_codes),
+        fetch_winter_cards_map(db, fis_codes=fis_codes),
+    )
 
     result = []
     for a in athletes:
-        form_info = recent_form_map.get(str(a.get("fis_code") or "").strip())
+        code_key = str(a.get("fis_code") or "").strip()
+        form_info = recent_form_map.get(code_key)
         result.append(
             {
                 "name": a.get("full_name"),
@@ -1602,9 +1606,10 @@ async def get_athletes_with_prices(
                 "price_updated_at": a.get("price_updated_at"),
                 "recent_ranks": form_info["recent_ranks"] if form_info else [],
                 "recent_form": form_info["recent_form"] if form_info else [],
+                "discipline_card": winter_cards_map.get(code_key),
             }
         )
-    set_cached_value("short", "athletes_with_prices", result)
+    set_cached_value("short", "athletes_with_prices_v2", result)
     return result
 
 
