@@ -102,6 +102,7 @@ def run_check_only(force: bool = False) -> bool:
                     "$or": [
                         {"date": {"$in": window_dates}, "results_data.results.0": {"$exists": False}},
                         {"results_status": "PROVISIONAL"},
+                        {"results_source": "LIVE", "results_status": {"$ne": "OFFICIAL"}},
                     ],
                 },
                 {

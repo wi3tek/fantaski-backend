@@ -87,22 +87,115 @@ def _extract_and_match_start_list_sync(pdf_bytes: bytes, active_athletes: List[D
     return [fc for _, fc in positions]
 
 
+_DISQUALIFIED_QUA_STATUSES = {"DNS", "DSQ", "DQ", "DNF", "NPS", "SCR", "DISQ", "DISQUALIFIED"}
+
+
+async def detect_qualified_fis_codes_from_qua(
+    db,
+    hill_place: str,
+    target_date_str: str,
+    competition_type: str = "WC",
+    hill_type: str = "LARGE",
+) -> Tuple[List[int], str]:
+    """
+    Jeśli kwalifikacje (QUA) dla danego konkursu już się odbyły i mają wyniki w bazie,
+    zwraca wyłącznie zawodników, którzy awansowali do konkursu (TOP 50 na skoczni normalnej/dużej,
+    TOP 40 na skoczni mamuciej — wykluczając DNS/DSQ/DNF oraz tych spoza limitu awansu, np. >50).
+    """
+    if db is None or not hill_place or not target_date_str:
+        return [], ""
+
+    try:
+        t_dt = datetime.date.fromisoformat(target_date_str[:10])
+    except ValueError:
+        return [], ""
+
+    clean_place = hill_place.strip()
+    target_cat = (competition_type or "WC").upper().strip()
+    min_date = (t_dt - datetime.timedelta(days=2)).isoformat()
+    max_date = t_dt.isoformat()
+
+    q: Dict[str, Any] = {
+        "event_place": {"$regex": f"^{re.escape(clean_place)}$", "$options": "i"},
+        "date": {"$gte": min_date, "$lte": max_date},
+        "session_type": {"$in": ["QUA", "QUALIFICATION"]},
+        "is_cancelled": {"$ne": True},
+        "results_data.is_cancelled": {"$ne": True},
+        "results_data.results.19": {"$exists": True},
+    }
+    if target_cat:
+        q["category_code"] = target_cat
+
+    qua_doc = await db["sessions"].find_one(
+        q,
+        {"_id": 1, "date": 1, "title": 1, "results_data.results": 1},
+        sort=[("date", -1), ("time", -1)],
+    )
+    if not qua_doc:
+        return [], ""
+
+    rows = (qua_doc.get("results_data") or {}).get("results") or []
+    cutoff = 40 if str(hill_type or "").upper() == "FLYING" else 50
+
+    qualified: List[Tuple[int, int]] = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        status_up = str(row.get("status") or "").strip().upper()
+        if status_up in _DISQUALIFIED_QUA_STATUSES:
+            continue
+        rk_raw = row.get("rank")
+        if rk_raw is None:
+            continue
+        try:
+            rk = int(str(rk_raw).strip().rstrip("."))
+        except (TypeError, ValueError):
+            continue
+        if rk < 1 or rk > cutoff:
+            continue
+        fc_raw = row.get("fis_code")
+        if fc_raw is None:
+            continue
+        try:
+            fc = int(str(fc_raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if fc in seen:
+            continue
+        seen.add(fc)
+        qualified.append((rk, fc))
+
+    if len(qualified) < 20:
+        return [], ""
+
+    # Odwrotna kolejność miejsc z kwalifikacji (50 -> 1, jak na liście startowej konkursu)
+    qualified.sort(key=lambda item: -item[0])
+    label = f"Kwalifikacje {str(qua_doc.get('date') or '')[:10]} (TOP {cutoff})".strip()
+    return [fc for _, fc in qualified], label
+
+
 async def detect_start_list_fis_codes_for_event(
     db,
     hill_place: str,
     target_date_str: str,
     competition_type: str = "WC",
+    hill_type: str = "LARGE",
 ) -> Tuple[List[int], str]:
     """
     Sprawdza czy w bazie dla danego weekendu/konkursu opublikowano oficjalną listę startową PDF
-    ('Start List' w type lub filename_and_size). Zapisuje sparsowaną listę na dokumencie sesji,
-    aby uniknąć wielokrotnego pobierania i parsowania tego samego PDF-a.
+    ('Start List' w type lub filename_and_size) lub wyniki zakończonych kwalifikacji (QUA).
+    Kolejność priorytetów dla konkursu:
+    1) Oficjalny PDF Start List 1st Round / Competition
+    2) Zakończone wyniki QUA (ściśle TOP 50 / TOP 40, wyklucza zawodników, którzy odpadli!)
+    3) Zapisany / sparsowany PDF Start List Training & Qualification
     """
     if db is None or not hill_place or not target_date_str:
         return [], ""
 
     clean_place = hill_place.strip()
-    cache_key = f"start_list_{clean_place.lower()}_{target_date_str}_{competition_type.upper()}"
+    ht_key = str(hill_type or "LARGE").upper()
+    cache_key = f"start_list_{clean_place.lower()}_{target_date_str}_{competition_type.upper()}_{ht_key}"
     cached = get_cached_value("medium", cache_key)
     if cached is not None:
         return cached
@@ -138,7 +231,8 @@ async def detect_start_list_fis_codes_for_event(
         },
     ).sort([("date", -1), ("time", -1)]).to_list(length=25)
 
-    candidates: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []
+    comp_pdf_candidates: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []
+    other_pdf_candidates: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []
     for s in sessions:
         s_date = str(s.get("date") or "")[:10]
         s_type = str(s.get("session_type") or "").upper()
@@ -157,19 +251,42 @@ async def detect_start_list_fis_codes_for_event(
             if not url or "start list" not in combined:
                 continue
 
+            is_comp_pdf = (
+                "1st round" in combined
+                or "first round" in combined
+                or ("competition" in combined and "qualification" not in combined)
+                or (s_type == "COMPETITION" and "qualification" not in combined and "training" not in combined)
+            )
             score = 0
             if target_cat and s_cat == target_cat:
                 score += 20
             if s_date == target_date_str[:10]:
                 score += 10
-            if s_type == "COMPETITION" or "1st round" in combined or "competition" in combined:
-                score += 6
-            elif s_type == "QUA" or "qualification" in combined:
-                score += 4
-            if "training" in combined and "qualification" not in combined:
-                score -= 3
-            candidates.append((score, doc, s))
+            if is_comp_pdf:
+                score += 8
+                comp_pdf_candidates.append((score, doc, s))
+            else:
+                if s_type == "QUA" or "qualification" in combined:
+                    score += 4
+                if "training" in combined and "qualification" not in combined:
+                    score -= 3
+                other_pdf_candidates.append((score, doc, s))
 
+    # 1) Jeśli nie ma dedykowanego PDF-a 1. serii konkursu, a kwalifikacje QUA już się zakończyły -> użyj strictly TOP 50 / TOP 40 z QUA!
+    if not comp_pdf_candidates:
+        qua_codes, qua_label = await detect_qualified_fis_codes_from_qua(
+            db,
+            hill_place=clean_place,
+            target_date_str=target_date_str,
+            competition_type=target_cat,
+            hill_type=ht_key,
+        )
+        if qua_codes:
+            result = (qua_codes, qua_label)
+            set_cached_value("medium", cache_key, result)
+            return result
+
+    candidates = comp_pdf_candidates or other_pdf_candidates
     if not candidates:
         return [], ""
 

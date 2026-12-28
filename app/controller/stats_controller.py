@@ -1554,7 +1554,7 @@ async def finish_live_results_endpoint(
     codex_override: Optional[str] = Query(default=None),
     _admin: dict = Depends(require_role(Role.ADMIN)),
 ):
-    """Ręcznie kończy sesję LIVE, zapisuje wyniki jako PROVISIONAL i czyści widok LIVE."""
+    """Ręcznie kończy sesję LIVE, zapisuje wyniki jeśli ich jeszcze nie ma i przełącza LIVE na oczekiwanie na kolejną sesję."""
     db = request.app.database
     return await finish_live_session_manually(db, session_id=session_id, codex_override=codex_override)
 

@@ -21,7 +21,10 @@ from app.services.prediction.hyperparams_service import (
 from app.services.prediction.prediction_config import WEEKEND_LOOKBACK_DAYS
 from app.services.prediction.calendar_service import get_next_upcoming_competition
 from app.services.prediction.retrain_state import clear_model_needs_retrain, get_model_retrain_state
-from app.services.prediction.start_list_service import detect_start_list_fis_codes_for_event
+from app.services.prediction.start_list_service import (
+    detect_qualified_fis_codes_from_qua,
+    detect_start_list_fis_codes_for_event,
+)
 from app.services.prediction.pk_gem import (
     build_fc_gem_profile,
     fetch_fc_gem_stats_map,
@@ -364,11 +367,34 @@ async def predict_competition(
             hill_place=payload.hill_place,
             target_date_str=target_date_str,
             competition_type=payload.competition_type or "WC",
+            hill_type=payload.hill_type or "LARGE",
         )
         if detected_codes:
             effective_fis_codes = detected_codes
             start_list_applied = True
             start_list_source = detected_src
+
+    # Jeśli kwalifikacje (QUA) już się odbyły, nigdy nie wpuszczaj do prognozy konkursu
+    # zawodnika, który odpadł w kwalifikacjach (np. >50 na dużej/normalnej lub >40 na mamucie).
+    if payload.use_official_start_list:
+        qua_codes, qua_label = await detect_qualified_fis_codes_from_qua(
+            db,
+            hill_place=payload.hill_place,
+            target_date_str=target_date_str,
+            competition_type=payload.competition_type or "WC",
+            hill_type=payload.hill_type or "LARGE",
+        )
+        if qua_codes:
+            qua_set = {str(c) for c in qua_codes}
+            if effective_fis_codes:
+                filtered = [c for c in effective_fis_codes if str(c).strip() in qua_set]
+                if filtered:
+                    effective_fis_codes = filtered
+            else:
+                effective_fis_codes = qua_codes
+            if not start_list_applied:
+                start_list_applied = True
+                start_list_source = qua_label
 
     pk_prices_map = await fetch_pk_prices_map(db) if is_coc else {}
 

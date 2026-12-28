@@ -85,6 +85,7 @@ _SESSION_PROJECTION = {
     "raceId": 1,
     "gender": 1,
     "is_cancelled": 1,
+    "live_finished_at": 1,
     "results_status": 1,
     "results_data.is_cancelled": 1,
     "results_data.results": {"$slice": 1},
@@ -437,7 +438,7 @@ async def find_active_or_next_live_session(
     now_pl = datetime.datetime.now(WARSAW_TZ)
     today_pl = now_pl.date()
     date_from = (today_pl - datetime.timedelta(days=1)).isoformat()
-    date_to = (today_pl + datetime.timedelta(days=2)).isoformat()
+    date_to = (today_pl + datetime.timedelta(days=10)).isoformat()
 
     active_session: Optional[Dict[str, Any]] = None
     next_session: Optional[Dict[str, Any]] = None
@@ -474,21 +475,24 @@ async def find_active_or_next_live_session(
                 win_end = start_dt + datetime.timedelta(hours=3)
                 soft_start = start_dt - datetime.timedelta(hours=3)
 
-                if win_start <= now_pl <= win_end:
-                    raw_res_status = str(doc.get("results_status") or "").strip().upper()
-                    is_official = raw_res_status == "OFFICIAL"
+                is_finished_live = bool(doc.get("live_finished_at"))
+                raw_res_status = str(doc.get("results_status") or "").strip().upper()
+                has_saved_results = bool((doc.get("results_data") or {}).get("results"))
+                is_done = is_finished_live or raw_res_status == "OFFICIAL" or has_saved_results
+
+                if not is_done and win_start <= now_pl <= win_end:
                     dist_sec = abs((start_dt - now_pl).total_seconds())
-                    # Preferuj sesje nieoficjalne i najbliższe chwili obecnej
-                    active_hits.append((1 if is_official else 0, dist_sec, doc))
-                elif soft_start <= now_pl < win_start:
+                    active_hits.append((0, dist_sec, doc))
+                elif not is_done and soft_start <= now_pl < win_start:
                     has_soft_pre = True
 
-                if start_dt > now_pl and start_dt.date() in {today_pl, today_pl + datetime.timedelta(days=1)}:
+                if start_dt > now_pl and not is_done:
                     future_hits.append((start_dt, doc))
             elif stype in _TRAINING_SESSION_TYPES:
                 win_start = start_dt - datetime.timedelta(hours=3)
                 win_end = start_dt + datetime.timedelta(hours=3)
-                if win_start <= now_pl <= win_end and _normalize_codex(doc.get("codex")):
+                is_finished_live = bool(doc.get("live_finished_at"))
+                if not is_finished_live and win_start <= now_pl <= win_end and _normalize_codex(doc.get("codex")):
                     training_in_window.append((abs((start_dt - now_pl).total_seconds()), doc))
 
         if active_hits:
@@ -2049,8 +2053,10 @@ async def finish_live_session_manually(
 ) -> Dict[str, Any]:
     """
     Ręczne zakończenie bieżącej sesji LIVE przez administratora:
-    zapisuje aktualne wyniki jako PROVISIONAL (results_source='LIVE') i czyści cache LIVE,
-    dzięki czemu ekran oczekuje już na kolejne zawody.
+    - Jeśli sesja nie ma jeszcze wyników w bazie -> zapisuje wyniki z LIVE (bez etykiety PROVISIONAL).
+    - Jeśli sesja ma już wyniki -> NIE nadpisuje ich.
+    - Zawsze oznacza `live_finished_at`, dzięki czemu widok LIVE natychmiast przechodzi w tryb
+      oczekiwania na następną sesję z kalendarza FIS.
     """
     selection = await find_active_or_next_live_session(
         db=db,
@@ -2058,20 +2064,78 @@ async def finish_live_session_manually(
         codex_override=codex_override,
     )
     selected_session = selection.get("selected_session")
-    if not selected_session:
+    if not selected_session or not selected_session.get("_id"):
         return {"status": "no_active_session", "saved": False}
+
+    target_id = selected_session["_id"]
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    existing_doc = await db["sessions"].find_one({"_id": target_id}) or selected_session
+    existing_results = (existing_doc.get("results_data") or {}).get("results")
+    has_existing_results = isinstance(existing_results, list) and len(existing_results) > 0
+
+    if has_existing_results:
+        # Nie nadpisuj istniejących wyników — wyłącznie zakończ śledzenie LIVE tej sesji
+        await db["sessions"].update_one(
+            {"_id": target_id},
+            {"$set": {"live_finished_at": now_utc, "last_checked": now_utc}},
+        )
+        _get_live_cache().clear()
+        _clear_live_status_cache_hook()
+        return {"status": "skipped_already_exists", "saved": False, "session_id": str(target_id)}
 
     snapshot = await get_live_results_snapshot(
         db=db,
-        session_id=str(selected_session.get("_id")),
+        session_id=str(target_id),
         codex_override=codex_override,
     )
-    res = await persist_live_session_provisional(
-        db,
-        selected_session,
+    converted_results = _convert_live_entries_to_session_results(
+        snapshot.get("entries") or [],
+        existing_doc,
         snapshot,
-        force_finish=True,
     )
+
+    from app.infrastructure.cache import clear_cache
+    from app.services.draft_service import notify_season_started_for_session
+    from app.services.prediction.retrain_state import mark_model_needs_retrain
+    from app.services.scrapers.results_job_manager import generate_full_checksum
+
+    if converted_results:
+        candidate_doc = copy.deepcopy(existing_doc)
+        existing_results_data = candidate_doc.get("results_data")
+        results_data = dict(existing_results_data) if isinstance(existing_results_data, dict) else {}
+        results_data["results"] = converted_results
+        results_data["is_cancelled"] = False
+        candidate_doc["results_data"] = results_data
+        candidate_doc["is_cancelled"] = False
+        # Usuwamy PROVISIONAL — czyste wyniki wstępnie zapisane z LIVE; oficjalny scrapper zaktualizuje później jeśli przyjdą nowe
+        candidate_doc.pop("results_status", None)
+        candidate_doc["results_source"] = "LIVE"
+        candidate_doc["live_finished_at"] = now_utc
+        candidate_doc["results_first_seen_at"] = existing_doc.get("results_first_seen_at") or now_utc
+        candidate_doc["auto_refresh_exhausted"] = False
+        candidate_doc["last_checked"] = now_utc
+        candidate_doc["scrape_status"] = "OK"
+        candidate_doc["checksum"] = generate_full_checksum(candidate_doc)
+
+        await db["sessions"].replace_one({"_id": target_id}, candidate_doc, upsert=True)
+        await db["sessions_review"].delete_one({"_id": target_id})
+
+        if _normalize_session_type(candidate_doc) == "COMPETITION":
+            await notify_season_started_for_session(db, candidate_doc)
+            label = f"{candidate_doc.get('event_place') or ''} ({candidate_doc.get('date') or ''})".strip()
+            await mark_model_needs_retrain(db, session_label=label)
+        saved = True
+        status_str = "saved_live"
+    else:
+        await db["sessions"].update_one(
+            {"_id": target_id},
+            {"$set": {"live_finished_at": now_utc, "last_checked": now_utc}},
+        )
+        saved = False
+        status_str = "finished_no_results"
+
+    clear_cache("short")
+    clear_cache("medium")
     _get_live_cache().clear()
     _clear_live_status_cache_hook()
-    return res
+    return {"status": status_str, "saved": saved, "session_id": str(target_id)}
