@@ -11,6 +11,7 @@ from app.services.auth_service import Role, is_pro_role
 from app.services.prediction.calendar_service import parse_date_range_end, parse_date_range_start
 from app.services.scrapers.scraper import fetch_fis_calendar
 from app.services.scrapers.sync_coordinator import run_in_scraper_executor
+from app.services.season_utils import get_current_fis_season_code
 
 ALLOWED_DRAFT_CATEGORIES = {
     "WC",
@@ -32,7 +33,7 @@ PLANICA_7_VENUES = {"planica"}
 DEFAULT_PICKS_PER_PLAYER = 6
 MIN_PICKS_PER_PLAYER = 3
 MAX_PICKS_PER_PLAYER = 8
-DEFAULT_DRAFT_SEASON = "2027"
+DEFAULT_DRAFT_SEASON = get_current_fis_season_code()
 
 
 class DraftEventBroker:
@@ -1050,12 +1051,6 @@ def make_random_order(user_ids: List[str]) -> List[str]:
     shuffled = list(user_ids)
     random.shuffle(shuffled)
     return shuffled
-
-
-def get_current_fis_season_code() -> str:
-    """Zwraca kod bieżącego sezonu PŚ FIS (lipiec–czerwiec -> rok zakończenia sezonu)."""
-    today = datetime.date.today()
-    return str(today.year + (1 if today.month >= 7 else 0))
 
 
 async def get_current_wc_season_points_map(db) -> Tuple[str, Dict[int, float]]:

@@ -3,14 +3,127 @@ import urllib.parse
 import unicodedata
 import re
 import logging
+import math
+import uuid
 from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 import asyncio
 from pymongo import UpdateOne
 from app import config
+from app.services.season_utils import get_current_fis_season_code
 from app.services.scrapers.http_client import safe_get
 
 logger = logging.getLogger(__name__)
+
+_ESM_SKIP_EXTRA_KEYS = {
+    "_id",
+    "id",
+    "name",
+    "surname",
+    "team",
+    "price",
+    "isdisabled",
+    "isinjured",
+    "email",
+    "password",
+    "token",
+    "auth",
+    "secret",
+    "phone",
+    "address",
+    "cookie",
+    "session",
+    "apikey",
+    "api_key",
+}
+_ESM_SENSITIVE_SUBSTRINGS = ("email", "pass", "token", "secret", "auth", "cookie", "phone")
+
+
+def _extract_esm_player_id(player: dict) -> str | None:
+    raw_id = player.get("_id")
+    if raw_id is None:
+        raw_id = player.get("id")
+    if raw_id is None:
+        return None
+    if isinstance(raw_id, (str, int)):
+        val = str(raw_id).strip()
+        return val[:120] if val else None
+    return None
+
+
+def _extract_safe_esm_raw_extra(player: dict) -> dict:
+    extra: dict = {}
+    for key, val in player.items():
+        if not isinstance(key, str):
+            continue
+        key_clean = key.strip()
+        key_low = key_clean.lower()
+        if not key_clean or key_low in _ESM_SKIP_EXTRA_KEYS:
+            continue
+        if any(s in key_low for s in _ESM_SENSITIVE_SUBSTRINGS):
+            continue
+        if isinstance(val, bool):
+            extra[key_clean] = val
+        elif isinstance(val, int):
+            extra[key_clean] = val
+        elif isinstance(val, float):
+            if math.isfinite(val):
+                extra[key_clean] = val
+        elif isinstance(val, str):
+            s = val.strip()
+            if len(s) <= 120:
+                extra[key_clean] = s
+    return extra
+
+
+async def _resolve_competition_context(
+    db,
+    now_utc: datetime,
+    prev_run_captured_at: datetime | None,
+) -> tuple[str | None, list[str]]:
+    today_iso = now_utc.strftime("%Y-%m-%d")
+    context_session_id: str | None = None
+    try:
+        latest_comp = await db["sessions"].find_one(
+            {
+                "session_type": "COMPETITION",
+                "results_data.results.0": {"$exists": True},
+                "date": {"$lte": today_iso},
+            },
+            {"_id": 1},
+            sort=[("date", -1), ("time", -1), ("_id", -1)],
+        )
+        if latest_comp and latest_comp.get("_id") is not None:
+            context_session_id = str(latest_comp["_id"])
+    except Exception as exc:
+        logger.warning(f"[ESM Snapshot] Nie udało się ustalić context_session_id: {exc}")
+
+    competitions_since_prev: list[str] = []
+    try:
+        if prev_run_captured_at is not None:
+            if prev_run_captured_at.tzinfo is None:
+                prev_run_captured_at = prev_run_captured_at.replace(tzinfo=timezone.utc)
+            prev_date_iso = prev_run_captured_at.strftime("%Y-%m-%d")
+            cursor = db["sessions"].find(
+                {
+                    "session_type": "COMPETITION",
+                    "results_data.results.0": {"$exists": True},
+                    "$or": [
+                        {"results_first_seen_at": {"$gt": prev_run_captured_at, "$lte": now_utc}},
+                        {"date": {"$gt": prev_date_iso, "$lte": today_iso}},
+                    ],
+                },
+                {"_id": 1},
+                sort=[("date", 1), ("time", 1), ("_id", 1)],
+            )
+            docs = await cursor.to_list(length=200)
+            competitions_since_prev = [str(d["_id"]) for d in docs if d.get("_id") is not None]
+        elif context_session_id is not None:
+            competitions_since_prev = [context_session_id]
+    except Exception as exc:
+        logger.warning(f"[ESM Snapshot] Nie udało się ustalić competitions_since_prev_run: {exc}")
+
+    return context_session_id, competitions_since_prev
 
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
@@ -144,18 +257,24 @@ async def update_esm_prices(
     countries_dict: dict,
     dry_run: bool = False,
     session_id: str | None = None,
+    trigger_source: str | None = None,
+    force_snapshot: bool = False,
 ):
-    if not (config.ESM_AUTH_URL and config.ESM_DATA_URL and config.CONFIG_EMAIL and config.CONFIG_PASS):
+    missing_env_keys = config.get_missing_esm_env_keys()
+    if missing_env_keys:
         logger.warning(
-            "[ESM] Brak konfiguracji ESM_AUTH_URL / ESM_DATA_URL / CONFIG_EMAIL / CONFIG_PASS — pomijam aktualizację cen."
+            f"[ESM] Brak konfiguracji ({', '.join(missing_env_keys)}) — pomijam aktualizację cen."
         )
         return {
             "status": "skipped_no_config",
+            "missing_env_keys": missing_env_keys,
             "summary": {
                 "total_esm_players": 0,
                 "filtered_active_players": 0,
                 "successfully_saved_to_db": 0,
                 "changed_count": 0,
+                "price_changed_count": 0,
+                "status_changed_count": 0,
                 "not_found_in_db_count": 0,
                 "duplicate_in_fis_count": 0,
                 "not_scraped_count": 0,
@@ -163,6 +282,7 @@ async def update_esm_prices(
             },
             "details": {
                 "updated_and_saved": [],
+                "changed_athletes": [],
                 "esm_updates": {},
                 "not_found_in_db": [],
                 "duplicate_in_fis_error": [],
@@ -211,15 +331,21 @@ async def update_esm_prices(
 
     now_utc = datetime.now(timezone.utc)
     iso_utc = now_utc.isoformat().replace("+00:00", "Z")
+    season_code = get_current_fis_season_code(now_utc.date())
 
     bulk_operations = []
     esm_updates = {}
     updated_athletes = []
+    changed_athletes = []
     not_found_in_db_athletes = []
     not_scraped_athletes = []
     no_ioc_code_athletes = []
     duplicate_in_fis_athletes = []
-    changed_count = 0
+    price_changed_count = 0
+    status_changed_count = 0
+    snapshot_candidates = []
+    esm_extra_keys_set: set[str] = set()
+    active_prices: list[float] = []
 
     for player in all_players:
         name = player.get("name", "")
@@ -270,7 +396,41 @@ async def update_esm_prices(
                 "isInjured": is_injured,
             }
             if status_changed:
+                status_changed_count += 1
                 updated_athletes.append(full_name)
+                changed_athletes.append(full_name)
+                try:
+                    p_val = round(float(preserved_price), 2)
+                except (TypeError, ValueError):
+                    p_val = 0.0
+                try:
+                    old_p_val = round(float(old_price_raw), 2) if old_price_raw is not None else None
+                except (TypeError, ValueError):
+                    old_p_val = None
+                delta_val = round(p_val - old_p_val, 2) if old_p_val is not None else None
+                pct_val = (
+                    round((delta_val / old_p_val) * 100.0, 4)
+                    if delta_val is not None and old_p_val not in (None, 0)
+                    else None
+                )
+                raw_extra = _extract_safe_esm_raw_extra(player)
+                esm_extra_keys_set.update(raw_extra.keys())
+                snapshot_candidates.append({
+                    "captured_at": now_utc,
+                    "season": season_code,
+                    "fis_code": fis_code,
+                    "esm_player_id": _extract_esm_player_id(player),
+                    "full_name": full_name,
+                    "country_code": ioc_code,
+                    "price": p_val,
+                    "previous_price": old_p_val,
+                    "delta": delta_val,
+                    "pct_change": pct_val,
+                    "is_disabled": is_disabled,
+                    "is_injured": is_injured,
+                    "status_changed": status_changed,
+                    "esm_raw_extra": raw_extra,
+                })
             continue
 
         new_price_raw = player.get("price", 0.0)
@@ -280,6 +440,7 @@ async def update_esm_prices(
             new_price = 0.0
 
         price_changed = False
+        old_price: float | None = None
         set_doc = {
             "price": new_price,
             "isDisabled": is_disabled,
@@ -315,7 +476,9 @@ async def update_esm_prices(
                 }
 
         if price_changed:
-            changed_count += 1
+            price_changed_count += 1
+        if status_changed:
+            status_changed_count += 1
 
         if (price_changed or status_changed) and not dry_run:
             bulk_operations.append(UpdateOne({"fis_code": fis_code}, update_doc))
@@ -326,6 +489,34 @@ async def update_esm_prices(
             "isInjured": is_injured,
         }
         updated_athletes.append(full_name)
+        if price_changed or status_changed:
+            changed_athletes.append(full_name)
+
+        active_prices.append(new_price)
+        delta_val = round(new_price - old_price, 2) if old_price is not None else None
+        pct_val = (
+            round((delta_val / old_price) * 100.0, 4)
+            if delta_val is not None and old_price not in (None, 0)
+            else None
+        )
+        raw_extra = _extract_safe_esm_raw_extra(player)
+        esm_extra_keys_set.update(raw_extra.keys())
+        snapshot_candidates.append({
+            "captured_at": now_utc,
+            "season": season_code,
+            "fis_code": fis_code,
+            "esm_player_id": _extract_esm_player_id(player),
+            "full_name": full_name,
+            "country_code": ioc_code,
+            "price": new_price,
+            "previous_price": old_price,
+            "delta": delta_val,
+            "pct_change": pct_val,
+            "is_disabled": is_disabled,
+            "is_injured": is_injured,
+            "status_changed": status_changed,
+            "esm_raw_extra": raw_extra,
+        })
 
     db_saved_count = 0
     if bulk_operations and not dry_run:
@@ -337,13 +528,64 @@ async def update_esm_prices(
             print(f"[DEBUG] KRYTYCZNY BŁĄD PODCZAS ZAPISU DO BAZY (bulk_write): {e}")
             raise Exception(f"Błąd zapisu danych zawodników do bazy: {e}")
 
+    # Etap 5: Bezstratna archiwizacja pełnej fali zmian cen (append-only, poza athletes.price_history)
+    if not dry_run and (price_changed_count > 0 or status_changed_count > 0 or force_snapshot):
+        try:
+            runs_col = db["esm_price_sync_runs"]
+            snaps_col = db["esm_price_snapshots"]
+
+            prev_run = await runs_col.find_one(
+                {},
+                {"captured_at": 1},
+                sort=[("captured_at", -1)],
+            )
+            prev_captured_at = prev_run.get("captured_at") if prev_run else None
+            context_session_id, competitions_since_prev = await _resolve_competition_context(
+                db, now_utc, prev_captured_at
+            )
+
+            run_id = f"{now_utc.strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+            esm_extra_keys_sorted = sorted(esm_extra_keys_set)
+
+            run_doc = {
+                "_id": run_id,
+                "captured_at": now_utc,
+                "season": season_code,
+                "trigger_source": trigger_source,
+                "triggered_by_session_id": session_id,
+                "context_session_id": context_session_id,
+                "competitions_since_prev_run": competitions_since_prev,
+                "total_active": len(active_prices),
+                "price_changed_count": price_changed_count,
+                "status_changed_count": status_changed_count,
+                "total_active_price_sum": round(sum(active_prices), 2) if active_prices else 0.0,
+                "min_price": min(active_prices) if active_prices else None,
+                "max_price": max(active_prices) if active_prices else None,
+                "esm_extra_keys": esm_extra_keys_sorted,
+            }
+            await runs_col.insert_one(run_doc)
+
+            if snapshot_candidates:
+                for doc in snapshot_candidates:
+                    doc["run_id"] = run_id
+                    doc["context_session_id"] = context_session_id
+                await snaps_col.insert_many(snapshot_candidates, ordered=False)
+                logger.info(
+                    f"[ESM Snapshot] Zapisano run={run_id} ({len(snapshot_candidates)} wierszy, "
+                    f"price_changed={price_changed_count}, status_changed={status_changed_count})."
+                )
+        except Exception as exc:
+            logger.warning(f"[ESM Snapshot] Błąd archiwizacji snapshotu cen (główna aktualizacja zachowana): {exc}")
+
     return {
         "status": "success",
         "summary": {
             "total_esm_players": len(all_players),
             "filtered_active_players": len(active_players),
             "successfully_saved_to_db": db_saved_count,
-            "changed_count": changed_count,
+            "changed_count": price_changed_count,
+            "price_changed_count": price_changed_count,
+            "status_changed_count": status_changed_count,
             "not_found_in_db_count": len(not_found_in_db_athletes),
             "duplicate_in_fis_count": len(duplicate_in_fis_athletes),
             "not_scraped_count": len(not_scraped_athletes),
@@ -351,6 +593,7 @@ async def update_esm_prices(
         },
         "details": {
             "updated_and_saved": updated_athletes,
+            "changed_athletes": changed_athletes,
             "esm_updates": esm_updates,
             "not_found_in_db": not_found_in_db_athletes,
             "duplicate_in_fis_error": duplicate_in_fis_athletes,

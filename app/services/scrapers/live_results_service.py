@@ -1,34 +1,1705 @@
+import asyncio
+import copy
 import datetime
-from typing import Any, Dict, Optional
+import logging
+import math
+import re
+import time
+import xml.etree.ElementTree as ET
+from typing import Any, Dict, List, Optional, Tuple
 
-from app.services.scrapers.event_scraper import WARSAW_TZ
+import httpx
+from bs4 import BeautifulSoup
+from cachetools import TTLCache
+
+from app.config import (
+    COMPETITION_POINTS,
+    DEFAULT_HEADERS,
+    SUPER_TEAM_POINTS,
+    TEAM_POINTS,
+    settings,
+)
+from app.services.scrapers.schedule_window import WARSAW_TZ, parse_session_start_dt
+
+logger = logging.getLogger(__name__)
+
+# Pamięć podręczna wyników LIVE (TTL z konfiguracji) i blokady single-flight per codex
+_LIVE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 6)))
+_LIVE_CACHE_TTL_CONFIGURED: int = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 6))
+_LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=4, ttl=30)
+_ATHLETE_BY_FIS_CACHE: TTLCache = TTLCache(maxsize=2, ttl=6 * 3600)
+_CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
+
+_PRIMARY_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
+_FALLBACK_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
+
+_ACTIVE_SESSION_TYPES = {"QUA", "QUALIFICATION", "COMPETITION"}
+_TRAINING_SESSION_TYPES = {"TRAINING", "TRIAL"}
+_ACTIVE_ROUND_CODES = {
+    "t1", "t2", "t3", "t4", "tr", "trial",
+    "q", "q1", "qua", "qualification",
+    "r1", "r2", "r3", "r4", "1", "2", "3", "4",
+}
+_FINISHED_STATUS_TOKENS = (
+    "official", "finished", "ended", "final", "complete", "cancelled", "canceled",
+)
+_COMPLETED_ONLY_TOKENS = (
+    "official", "finished", "ended", "final", "complete",
+)
+_CANCELLED_STATUS_TOKENS = ("cancelled", "canceled")
+_INTERMEDIATE_MESSAGE_TOKENS = (
+    "round 1", "1st round", "first round", "pause", "break", "delay", "delayed", "interrupted",
+)
+_UNSCORED_FINAL_STATUSES = {"DSQ", "DNS", "DNF", "NPS", "SCR"}
+_LIVE_TELEMETRY_KEYS = ("speed", "wind", "wind_comp", "gate", "gate_comp")
+_LIVE_STATUS_TOKENS = (
+    "live", "in progress", "running", "interrupted", "delay", "delayed", "break",
+)
+_STARTING_STATUS_TOKENS = (
+    "start", "scheduled", "countdown", "waiting", "ready", "upcoming", "open",
+)
+_DISALLOWED_META_KEYS = {"url", "href", "link", "src", "endpoint", "source_url", "live_url"}
+
+_SESSION_PROJECTION = {
+    "_id": 1,
+    "title": 1,
+    "event_place": 1,
+    "event_country": 1,
+    "session_type": 1,
+    "type": 1,
+    "category_code": 1,
+    "date": 1,
+    "time": 1,
+    "codex": 1,
+    "raceId": 1,
+    "gender": 1,
+    "is_cancelled": 1,
+    "results_status": 1,
+    "results_data.is_cancelled": 1,
+    "results_data.results": {"$slice": 1},
+}
 
 
-async def get_live_results_snapshot(
+# ==========================================
+# POMOCNICZE: CACHE, BLOKADY, URL I KONWERSJE
+# ==========================================
+def _get_live_cache() -> TTLCache:
+    global _LIVE_CACHE, _LIVE_CACHE_TTL_CONFIGURED
+    desired_ttl = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 6))
+    if desired_ttl != _LIVE_CACHE_TTL_CONFIGURED:
+        _LIVE_CACHE = TTLCache(maxsize=64, ttl=desired_ttl)
+        _LIVE_CACHE_TTL_CONFIGURED = desired_ttl
+    return _LIVE_CACHE
+
+
+def _get_codex_lock(codex: str) -> asyncio.Lock:
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    key = (loop_id, codex)
+    lock = _CODEX_LOCKS.get(key)
+    if lock is None:
+        # Ogranicz rozmiar słownika blokad
+        if len(_CODEX_LOCKS) > 128:
+            _CODEX_LOCKS.clear()
+        lock = asyncio.Lock()
+        _CODEX_LOCKS[key] = lock
+    return lock
+
+
+def _normalize_codex(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    digits = re.sub(r"\D", "", str(raw).strip())
+    if not digits:
+        return None
+    try:
+        codex_int = int(digits)
+    except ValueError:
+        return None
+    if codex_int <= 0 or codex_int > 99999:
+        return None
+    return str(codex_int)
+
+
+def _build_url(template: str, codex: str, sector_lower: str = "jp") -> Optional[str]:
+    """Buduje wewnętrzny URL ze zmiennych środowiskowych (nigdy nie trafia do odpowiedzi API)."""
+    tpl = str(template or "").strip()
+    norm_codex = _normalize_codex(codex)
+    if not tpl or not norm_codex:
+        return None
+    codex_int = int(norm_codex)
+    try:
+        built = tpl.format(
+            codex=norm_codex,
+            codex_pad4=f"{codex_int:04d}",
+            sector_lower=sector_lower.lower(),
+        )
+    except (KeyError, ValueError, IndexError):
+        logger.warning("Nieprawidłowy szablon URL LIVE (błędny placeholder).")
+        return None
+    if not built.startswith(("https://", "http://")):
+        return None
+    sep = "&" if "?" in built else "?"
+    return f"{built}{sep}t={int(time.time() * 1000)}"
+
+
+def _to_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return round(float(val), 2)
+    text = str(val).strip().replace(",", ".")
+    if not text or text in {"-", "--", "N/A", "n/a"}:
+        return None
+    # Obsłuż znak np. "+1.2" lub jednostki "132.5 m"
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", text)
+    if not m:
+        return None
+    try:
+        return round(float(m.group(0)), 2)
+    except ValueError:
+        return None
+
+
+def _to_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    text = str(val).strip()
+    if not text or text in {"-", "--"}:
+        return None
+    m = re.match(r"^[=*#]*\s*(\d+)", text)
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def _first_of(obj: Dict[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if k in obj and obj[k] is not None and obj[k] != "":
+            return obj[k]
+    lower_map = {str(k).lower(): v for k, v in obj.items()}
+    for k in keys:
+        lk = k.lower()
+        if lk in lower_map and lower_map[lk] is not None and lower_map[lk] != "":
+            return lower_map[lk]
+    return None
+
+
+def _sanitize_for_output(value: Any) -> Any:
+    """Usuwa ewentualne klucze z URL-ami źródłowymi z zagnieżdżonych struktur zewnętrznych."""
+    if isinstance(value, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in value.items():
+            kl = str(k).lower()
+            if kl in _DISALLOWED_META_KEYS or kl.endswith("_url") or kl.endswith("href"):
+                continue
+            if isinstance(v, str) and v.strip().startswith(("http://", "https://")):
+                continue
+            cleaned[k] = _sanitize_for_output(v)
+        return cleaned
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            if isinstance(item, str) and item.strip().startswith(("http://", "https://")):
+                continue
+            out.append(_sanitize_for_output(item))
+        return out
+    return value
+
+
+def _normalize_name_key(name: str) -> str:
+    clean = re.sub(r"[^A-Z\s]", " ", str(name or "").upper())
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def _extract_fis_code(row: Dict[str, Any]) -> Optional[str]:
+    raw = _first_of(row, "fiscode", "fis_code", "fisid", "fis_id", "competitorid")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text
+
+
+def _is_session_cancelled(doc: Dict[str, Any]) -> bool:
+    has_results = bool((doc.get("results_data") or {}).get("results"))
+    if has_results:
+        return False
+    return bool(
+        doc.get("is_cancelled") is True
+        or (doc.get("results_data") or {}).get("is_cancelled") is True
+    )
+
+
+def _normalize_session_type(doc: Dict[str, Any]) -> str:
+    return str(doc.get("session_type") or "").strip().upper()
+
+
+def _is_competition_context(session_doc: Optional[Dict[str, Any]], round_code: Optional[str], raceinfo: Dict[str, Any]) -> bool:
+    if session_doc:
+        stype = _normalize_session_type(session_doc)
+        if stype == "COMPETITION":
+            return True
+        if stype in {"QUA", "QUALIFICATION", "TRAINING", "TRIAL"}:
+            return False
+    rc = str(round_code or "").strip().lower()
+    if rc in {"t1", "t2", "t3", "t4", "tr", "trial", "q", "q1", "qua", "qualification"}:
+        return False
+    disc = str(raceinfo.get("discipline") or "").strip().lower()
+    if "qualif" in disc or "training" in disc or "trial" in disc:
+        return False
+    if rc in {"r1", "r2", "r3", "r4", "1", "2", "3", "4", "final", "official"}:
+        return True
+    return False
+
+
+def _compute_competition_points(
+    rank: Optional[int],
+    is_competition: bool,
+    is_team: bool,
+    discipline: Optional[str],
+) -> Optional[int]:
+    if not is_competition:
+        return None
+    if rank is None or rank <= 0:
+        return 0
+    if is_team:
+        disc_low = str(discipline or "").lower()
+        if "super" in disc_low or "duet" in disc_low or "pair" in disc_low:
+            return SUPER_TEAM_POINTS.get(rank, 0)
+        return TEAM_POINTS.get(rank, 0)
+    return COMPETITION_POINTS.get(rank, 0)
+
+
+def _normalize_round_code(raw_status: Any, runno: Any = None) -> Optional[str]:
+    candidate: Any = None
+    if isinstance(raw_status, dict):
+        candidate = _first_of(raw_status, "code", "round", "round_code", "state", "phase", "short")
+    elif isinstance(raw_status, str):
+        candidate = raw_status
+    if not candidate and runno is not None:
+        r_str = str(runno).strip()
+        if r_str.isdigit():
+            return f"r{r_str}"
+        candidate = r_str
+    if not candidate:
+        return None
+    text = str(candidate).strip().lower()
+    if not text:
+        return None
+    if re.fullmatch(r"[tq]\d?|[r]\d|tr|final|official|unofficial|trial|qua|live", text):
+        return text
+    if "qualif" in text:
+        return "q"
+    if "trial" in text:
+        return "tr"
+    m_train = re.search(r"training\s*(\d)", text)
+    if m_train:
+        return f"t{m_train.group(1)}"
+    m_round = re.search(r"round\s*(\d)", text)
+    if m_round:
+        return f"r{m_round.group(1)}"
+    return text[:20]
+
+
+def _extract_status_label(raw_status: Any, event: Dict[str, Any]) -> Optional[str]:
+    if isinstance(raw_status, dict):
+        lbl = _first_of(raw_status, "label", "text", "name", "description", "title", "status")
+        if lbl:
+            return str(lbl).strip()
+    elif isinstance(raw_status, str) and raw_status.strip():
+        return raw_status.strip()
+    ev_st = _first_of(event, "status_label", "status")
+    return str(ev_st).strip() if ev_st else None
+
+
+# ==========================================
+# CACHE ZAWODNIKÓW (fis_code -> athletes)
+# ==========================================
+async def _get_athletes_lookup(db) -> Tuple[Dict[str, Dict[str, Any]], Dict[Tuple[str, str], Dict[str, Any]]]:
+    """Ładuje lekką mapę zawodników z db['athletes'] z cache TTL 6h (jak w pdf_training_scraper)."""
+    cached = _ATHLETE_BY_FIS_CACHE.get("lookup")
+    if cached is not None:
+        return cached
+    if db is None:
+        return {}, {}
+
+    by_fis: Dict[str, Dict[str, Any]] = {}
+    by_name_country: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    try:
+        cursor = db["athletes"].find(
+            {},
+            {"_id": 0, "fis_code": 1, "full_name": 1, "country_code": 1, "price": 1},
+        ).batch_size(500)
+        async for a in cursor:
+            fc_raw = a.get("fis_code")
+            full_name = str(a.get("full_name") or "").strip()
+            country = str(a.get("country_code") or "").strip().upper()
+            price_val = a.get("price")
+            try:
+                price_num = float(price_val) if price_val is not None and float(price_val) > 0 else None
+            except (TypeError, ValueError):
+                price_num = None
+            info = {
+                "fis_code": str(fc_raw).strip() if fc_raw is not None else None,
+                "name": full_name,
+                "country": country,
+                "price": price_num,
+            }
+            if fc_raw is not None:
+                fc_str = str(fc_raw).strip()
+                if fc_str:
+                    by_fis[fc_str] = info
+                    if fc_str.isdigit():
+                        by_fis[str(int(fc_str))] = info
+            if full_name and country:
+                by_name_country[(_normalize_name_key(full_name), country)] = info
+    except Exception as exc:
+        logger.warning("Nie udało się załadować cache zawodników dla LIVE: %s", type(exc).__name__)
+        return {}, {}
+
+    result = (by_fis, by_name_country)
+    _ATHLETE_BY_FIS_CACHE["lookup"] = result
+    return result
+
+
+def _match_athlete(
+    fis_code: Optional[str],
+    name: str,
+    country: str,
+    by_fis: Dict[str, Dict[str, Any]],
+    by_name_country: Dict[Tuple[str, str], Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if fis_code:
+        fc = str(fis_code).strip()
+        if fc in by_fis:
+            return by_fis[fc]
+        if fc.isdigit() and str(int(fc)) in by_fis:
+            return by_fis[str(int(fc))]
+    if name and country:
+        return by_name_country.get((_normalize_name_key(name), country.upper()))
+    return None
+
+
+# ==========================================
+# DYNAMICZNY WYBÓR SESJI Z BAZY
+# ==========================================
+def _serialize_session_summary(
+    doc: Optional[Dict[str, Any]],
+    round_code: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if not doc:
+        return None
+    return {
+        "id": str(doc.get("_id") or ""),
+        "event_place": doc.get("event_place") or "",
+        "title": doc.get("title") or "",
+        "session_type": _normalize_session_type(doc),
+        "date": str(doc.get("date") or "")[:10],
+        "time": str(doc.get("time") or ""),
+        "codex": _normalize_codex(doc.get("codex")),
+        "round_code": round_code,
+    }
+
+
+async def find_active_or_next_live_session(
     db,
-    live_url: Optional[str] = None,
     session_id: Optional[str] = None,
+    codex_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Moduł przygotowany pod wyniki LIVE z dedykowanego endpointu FIS.
-    Po dostarczeniu docelowego URL oraz reguł korelacji zostanie tu podpięty parser live.
+    Dynamicznie wybiera aktywną lub najbliższą sesję LIVE z bazy:
+    - okno aktywne [start-3h, start+3h] w strefie Europe/Warsaw dla QUA / COMPETITION
+    - okno miękkie: 0–60 min przed oknem ([start-4h, start-3h)) lub dzień z TRAINING/TRIAL/QUA
+    - next_session: najbliższa przyszła sesja QUA / COMPETITION na dziś lub jutro
     """
-    now_pl = datetime.datetime.now(WARSAW_TZ).isoformat()
-    if not live_url:
-        return {
-            "configured": False,
-            "status": "AWAITING_LIVE_URL",
-            "live_url": None,
-            "session_id": session_id,
-            "updated_at": now_pl,
-            "entries": [],
-        }
+    now_pl = datetime.datetime.now(WARSAW_TZ)
+    today_pl = now_pl.date()
+    date_from = (today_pl - datetime.timedelta(days=1)).isoformat()
+    date_to = (today_pl + datetime.timedelta(days=2)).isoformat()
+
+    active_session: Optional[Dict[str, Any]] = None
+    next_session: Optional[Dict[str, Any]] = None
+    selected_session: Optional[Dict[str, Any]] = None
+    training_probe_session: Optional[Dict[str, Any]] = None
+    window_state = "none"
+
+    if db is not None:
+        cursor = db["sessions"].find(
+            {"date": {"$gte": date_from, "$lte": date_to}},
+            _SESSION_PROJECTION,
+        )
+        candidates = await cursor.to_list(length=200)
+
+        active_hits: List[Tuple[int, float, Dict[str, Any]]] = []
+        future_hits: List[Tuple[datetime.datetime, Dict[str, Any]]] = []
+        training_in_window: List[Tuple[float, Dict[str, Any]]] = []
+        has_soft_pre = False
+        has_today_training_or_qua = False
+
+        for doc in candidates:
+            if _is_session_cancelled(doc):
+                continue
+            stype = _normalize_session_type(doc)
+            start_dt = parse_session_start_dt(doc)
+            if start_dt is None:
+                continue
+
+            if start_dt.date() == today_pl and stype in (_TRAINING_SESSION_TYPES | {"QUA", "QUALIFICATION"}):
+                has_today_training_or_qua = True
+
+            if stype in _ACTIVE_SESSION_TYPES:
+                win_start = start_dt - datetime.timedelta(hours=3)
+                win_end = start_dt + datetime.timedelta(hours=3)
+                soft_start = start_dt - datetime.timedelta(hours=4)
+
+                if win_start <= now_pl <= win_end:
+                    raw_res_status = str(doc.get("results_status") or "").strip().upper()
+                    is_official = raw_res_status == "OFFICIAL"
+                    dist_sec = abs((start_dt - now_pl).total_seconds())
+                    # Preferuj sesje nieoficjalne i najbliższe chwili obecnej
+                    active_hits.append((1 if is_official else 0, dist_sec, doc))
+                elif soft_start <= now_pl < win_start:
+                    has_soft_pre = True
+
+                if start_dt > now_pl and start_dt.date() in {today_pl, today_pl + datetime.timedelta(days=1)}:
+                    future_hits.append((start_dt, doc))
+            elif stype in _TRAINING_SESSION_TYPES:
+                win_start = start_dt - datetime.timedelta(hours=3)
+                win_end = start_dt + datetime.timedelta(hours=3)
+                if win_start <= now_pl <= win_end and _normalize_codex(doc.get("codex")):
+                    training_in_window.append((abs((start_dt - now_pl).total_seconds()), doc))
+
+        if active_hits:
+            active_hits.sort(key=lambda item: (item[0], item[1]))
+            active_session = active_hits[0][2]
+            window_state = "active"
+        elif has_soft_pre:
+            window_state = "soft_pre"
+        elif has_today_training_or_qua:
+            window_state = "training_day"
+
+        if training_in_window:
+            training_in_window.sort(key=lambda item: item[0])
+            training_probe_session = training_in_window[0][1]
+
+        if future_hits:
+            future_hits.sort(key=lambda item: item[0])
+            active_id = str(active_session.get("_id")) if active_session else None
+            for _, cand in future_hits:
+                if active_id is None or str(cand.get("_id")) != active_id:
+                    next_session = cand
+                    break
+
+        if session_id:
+            clean_sid = str(session_id).strip()
+            if clean_sid:
+                selected_session = await db["sessions"].find_one({"_id": clean_sid}, _SESSION_PROJECTION)
+
+    norm_override = _normalize_codex(codex_override)
+    if selected_session is None:
+        selected_session = active_session
+
+    if norm_override and selected_session is None and db is not None:
+        codex_int = int(norm_override)
+        selected_session = await db["sessions"].find_one(
+            {"codex": {"$in": [norm_override, f"{codex_int:04d}", codex_int]}},
+            _SESSION_PROJECTION,
+            sort=[("date", -1), ("time", -1)],
+        )
+
+    final_codex = norm_override or (_normalize_codex(selected_session.get("codex")) if selected_session else None)
 
     return {
-        "configured": True,
-        "status": "READY",
-        "live_url": live_url,
-        "session_id": session_id,
-        "updated_at": now_pl,
+        "active_session": active_session,
+        "next_session": next_session,
+        "selected_session": selected_session,
+        "training_probe_session": training_probe_session,
+        "codex": final_codex,
+        "window_state": window_state,
+    }
+
+
+# ==========================================
+# PARSERY: PRIMARY JSON & FALLBACK XML/HTML
+# ==========================================
+def _extract_gate(val: Any) -> Optional[Any]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return int(val) if float(val).is_integer() else val
+    text = str(val).strip()
+    if not text or text in {"-", "--"}:
+        return None
+    if text.isdigit():
+        return int(text)
+    return text[:12]
+
+
+def _normalize_jump_dict(j: Dict[str, Any], default_round: Any = 1) -> Dict[str, Any]:
+    rnd = _first_of(j, "round", "runno", "run", "round_code", "series", "no")
+    return {
+        "round": rnd if rnd is not None else default_round,
+        "distance": _to_float(_first_of(j, "distance", "dist", "length", "meters", "m")),
+        "points": _to_float(_first_of(j, "points", "pts", "score", "note", "total")),
+        "rank": _to_int(_first_of(j, "rank", "pos", "position", "place", "rk")),
+        "speed": _to_float(_first_of(j, "speed", "vspeed", "inrun_speed", "takeoff_speed")),
+        "wind": _to_float(_first_of(j, "wind", "wind_avg", "wind_ms", "windspeed")),
+        "wind_comp": _to_float(_first_of(j, "wind_comp", "windcomp", "wind_pts", "windpts", "wind_points")),
+        "gate": _extract_gate(_first_of(j, "gate", "gate_no", "startgate", "start_gate")),
+        "gate_comp": _to_float(_first_of(j, "gate_comp", "gatecomp", "gate_pts", "gatepts", "gate_points")),
+    }
+
+
+def _extract_jumps_from_row(row: Dict[str, Any], default_round: Any = 1) -> List[Dict[str, Any]]:
+    raw_jumps = _first_of(row, "jumps", "rounds", "runs", "attempts")
+    jumps: List[Dict[str, Any]] = []
+    if isinstance(raw_jumps, list):
+        for idx, item in enumerate(raw_jumps, start=1):
+            if isinstance(item, dict):
+                jumps.append(_normalize_jump_dict(item, default_round=idx))
+        return jumps
+    if isinstance(raw_jumps, dict):
+        for k, item in raw_jumps.items():
+            if isinstance(item, dict):
+                jumps.append(_normalize_jump_dict(item, default_round=k))
+        return jumps
+
+    # Sprawdź pola numerowane np. dist1/pts1/speed1/wind1/gate1
+    found_numbered = False
+    for r_num in (1, 2, 3, 4):
+        dist = _first_of(row, f"dist{r_num}", f"distance{r_num}", f"dist_{r_num}", f"distance_{r_num}")
+        pts = _first_of(row, f"pts{r_num}", f"points{r_num}", f"pts_{r_num}", f"points_{r_num}")
+        if dist is not None or pts is not None:
+            found_numbered = True
+            jumps.append({
+                "round": r_num,
+                "distance": _to_float(dist),
+                "points": _to_float(pts),
+                "rank": _to_int(_first_of(row, f"rank{r_num}", f"rank_{r_num}", f"pos{r_num}")),
+                "speed": _to_float(_first_of(row, f"speed{r_num}", f"vspeed{r_num}", f"speed_{r_num}")),
+                "wind": _to_float(_first_of(row, f"wind{r_num}", f"wind_{r_num}")),
+                "wind_comp": _to_float(_first_of(row, f"windcomp{r_num}", f"wind_comp{r_num}", f"windpts{r_num}")),
+                "gate": _extract_gate(_first_of(row, f"gate{r_num}", f"gate_{r_num}")),
+                "gate_comp": _to_float(_first_of(row, f"gatecomp{r_num}", f"gate_comp{r_num}", f"gatepts{r_num}")),
+            })
+    if found_numbered:
+        return jumps
+
+    # Pojedynczy płaski rekord skoku
+    has_flat_jump = any(
+        _first_of(row, k) is not None
+        for k in ("distance", "dist", "length", "speed", "vspeed", "wind", "wind_comp", "windcomp", "gate", "gate_comp", "gatecomp")
+    )
+    if has_flat_jump:
+        jumps.append(_normalize_jump_dict(row, default_round=default_round))
+    return jumps
+
+
+def _normalize_jumper_ref(
+    raw: Any,
+    by_fis: Dict[str, Dict[str, Any]],
+    by_name_country: Dict[Tuple[str, str], Dict[str, Any]],
+    startlist_by_bib: Dict[int, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    if not isinstance(raw, dict) or not raw:
+        return None
+    bib = _to_int(_first_of(raw, "bib", "bibno", "bib_no", "startno", "start_no"))
+    sl_ref = startlist_by_bib.get(bib, {}) if bib is not None else {}
+    fis_code = _extract_fis_code(raw) or _extract_fis_code(sl_ref)
+    name = _extract_athlete_name(raw) or _extract_athlete_name(sl_ref)
+    country = str(_first_of(raw, "nsa", "country", "country_code", "nation", "nat") or _first_of(sl_ref, "nsa", "country", "nation") or "").strip().upper()
+
+    ath = _match_athlete(fis_code, name, country, by_fis, by_name_country)
+    if ath:
+        if not fis_code and ath.get("fis_code"):
+            fis_code = ath["fis_code"]
+        if ath.get("name"):
+            name = ath["name"]
+        if not country and ath.get("country"):
+            country = ath["country"]
+
+    if not name and bib is None and not fis_code:
+        return None
+
+    return _sanitize_for_output({
+        "bib": bib,
+        "fis_code": fis_code,
+        "name": name,
+        "country": country,
+        "price": ath.get("price") if ath else None,
+        "rank": _to_int(_first_of(raw, "rank", "pos", "position", "place", "rk")),
+        "distance": _to_float(_first_of(raw, "distance", "dist", "length")),
+        "points": _to_float(_first_of(raw, "points", "pts", "total", "total_points")),
+        "speed": _to_float(_first_of(raw, "speed", "vspeed", "inrun_speed")),
+        "wind": _to_float(_first_of(raw, "wind", "wind_avg")),
+        "wind_comp": _to_float(_first_of(raw, "wind_comp", "windcomp", "windpts")),
+        "gate": _extract_gate(_first_of(raw, "gate", "gate_no", "startgate")),
+        "gate_comp": _to_float(_first_of(raw, "gate_comp", "gatecomp", "gatepts")),
+        "status": str(_first_of(raw, "status", "remark", "note") or "").strip(),
+    })
+
+
+def _extract_athlete_name(row: Dict[str, Any]) -> str:
+    full = _first_of(row, "name", "fullname", "full_name", "competitor", "athlete")
+    if isinstance(full, str) and full.strip():
+        return re.sub(r"\s+", " ", full.strip())
+    first = str(_first_of(row, "firstname", "first_name", "givenname") or "").strip()
+    last = str(_first_of(row, "lastname", "last_name", "familyname", "surname") or "").strip()
+    return re.sub(r"\s+", " ", f"{first} {last}".strip())
+
+
+def _normalize_entry_status(raw_status: Any, has_score: bool) -> str:
+    text = str(raw_status or "").strip().upper()
+    if not text:
+        return "OK" if has_score else ""
+    if text in {"DSQ", "DQ", "DISQ", "DISQUALIFIED"}:
+        return "DSQ"
+    if text in {"DNS", "DID NOT START"}:
+        return "DNS"
+    if text in {"DNF", "DID NOT FINISH"}:
+        return "DNF"
+    if text in {"NPS", "NS", "OK", "FINISHED"}:
+        return text
+    return text[:16]
+
+
+def _sort_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _key(e: Dict[str, Any]) -> Tuple[int, int, float, int]:
+        rank = e.get("rank")
+        status_up = str(e.get("status") or "").upper()
+        if status_up in {"DSQ", "DNS", "DNF"}:
+            return (3, 9999, 0.0, e.get("bib") or 9999)
+        if isinstance(rank, int) and rank > 0:
+            return (0, rank, -(e.get("total_points") or 0.0), e.get("bib") or 9999)
+        if e.get("total_points") is not None:
+            return (1, 9999, -(e.get("total_points") or 0.0), e.get("bib") or 9999)
+        return (2, 9999, 0.0, e.get("bib") or 9999)
+
+    return sorted(entries, key=_key)
+
+
+def _derive_state(
+    round_code: Optional[str],
+    status_label: Optional[str],
+    entries: List[Dict[str, Any]],
+    current_jumper: Optional[Dict[str, Any]],
+    messages: List[Any],
+    startlist_count: int,
+    has_active_session_window: bool,
+) -> str:
+    lbl_low = str(status_label or "").strip().lower()
+    rc_low = str(round_code or "").strip().lower()
+
+    if any(tok in lbl_low for tok in _FINISHED_STATUS_TOKENS) or rc_low in {"official", "final"}:
+        return "FINISHED"
+
+    has_data = bool(entries or current_jumper or messages)
+    if current_jumper is not None:
+        return "LIVE"
+    if rc_low in _ACTIVE_ROUND_CODES and has_data:
+        return "LIVE"
+    if any(tok in lbl_low for tok in _LIVE_STATUS_TOKENS) and has_data:
+        return "LIVE"
+    if "unofficial" in lbl_low:
+        return "LIVE" if has_data else "FINISHED"
+
+    if has_active_session_window or startlist_count > 0 or any(tok in lbl_low for tok in _STARTING_STATUS_TOKENS):
+        return "STARTING_SOON"
+    return "IDLE"
+
+
+def _empty_snapshot(
+    *,
+    enabled: bool,
+    session_doc: Optional[Dict[str, Any]] = None,
+    codex: Optional[str] = None,
+    state: str = "IDLE",
+    source_used: str = "none",
+) -> Dict[str, Any]:
+    return {
+        "enabled": enabled,
+        "state": state,
+        "session_id": str(session_doc.get("_id")) if session_doc else None,
+        "codex": _normalize_codex(codex) or (_normalize_codex(session_doc.get("codex")) if session_doc else None),
+        "event_place": session_doc.get("event_place") if session_doc else None,
+        "date": str(session_doc.get("date") or "")[:10] if session_doc and session_doc.get("date") else None,
+        "time": str(session_doc.get("time") or "") if session_doc and session_doc.get("time") else None,
+        "round_code": None,
+        "status_label": None,
+        "available_states": [],
+        "messages": [],
+        "current_jumper": None,
+        "next_jumper": None,
+        "startlist_count": 0,
+        "raceinfo": {
+            "discipline": None,
+            "mvalue": None,
+            "gender": session_doc.get("gender") if session_doc else None,
+            "team": bool(session_doc and str(session_doc.get("type") or "").upper() == "TEAM"),
+            "judges": [],
+        },
         "entries": [],
+        "updated_at": datetime.datetime.now(WARSAW_TZ).isoformat(),
+        "source_used": source_used,
+    }
+
+
+def _parse_primary_json(
+    payload: Dict[str, Any],
+    codex: str,
+    by_fis: Dict[str, Dict[str, Any]],
+    by_name_country: Dict[Tuple[str, str], Dict[str, Any]],
+    session_doc: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return None
+    event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return None
+
+    startlist_raw = data.get("startlist")
+    runno = None
+    startlist_jumpers: List[Dict[str, Any]] = []
+    if isinstance(startlist_raw, dict):
+        runno = startlist_raw.get("runno")
+        jumpers = startlist_raw.get("jumpers")
+        if isinstance(jumpers, list):
+            startlist_jumpers = [j for j in jumpers if isinstance(j, dict)]
+    elif isinstance(startlist_raw, list):
+        startlist_jumpers = [j for j in startlist_raw if isinstance(j, dict)]
+
+    startlist_by_bib: Dict[int, Dict[str, Any]] = {}
+    startlist_by_fis: Dict[str, Dict[str, Any]] = {}
+    for j in startlist_jumpers:
+        b = _to_int(_first_of(j, "bib", "bibno", "bib_no", "startno"))
+        if b is not None:
+            startlist_by_bib[b] = j
+        fc = _extract_fis_code(j)
+        if fc:
+            startlist_by_fis[fc] = j
+
+    raw_status = data.get("status")
+    round_code = _normalize_round_code(raw_status, runno=runno)
+    status_label = _extract_status_label(raw_status, event)
+
+    raw_available = data.get("available_states")
+    available_states = _sanitize_for_output(raw_available) if isinstance(raw_available, list) else []
+
+    raw_messages = data.get("messages")
+    messages = _sanitize_for_output(raw_messages) if isinstance(raw_messages, list) else []
+
+    raceinfo_raw = data.get("raceinfo") if isinstance(data.get("raceinfo"), dict) else {}
+    judges_raw = raceinfo_raw.get("judges")
+    is_team = bool(
+        raceinfo_raw.get("team") is True
+        or str(raceinfo_raw.get("team") or "").lower() in {"true", "1", "yes"}
+        or (session_doc and str(session_doc.get("type") or "").upper() == "TEAM")
+    )
+    raceinfo = {
+        "discipline": _first_of(raceinfo_raw, "discipline", "category", "event_type") or (session_doc.get("title") if session_doc else None),
+        "mvalue": _to_float(_first_of(raceinfo_raw, "mvalue", "metervalue", "meter_value")),
+        "gender": _first_of(raceinfo_raw, "gender", "sex") or (session_doc.get("gender") if session_doc else None),
+        "team": is_team,
+        "judges": _sanitize_for_output(judges_raw) if isinstance(judges_raw, list) else [],
+    }
+
+    current_jumper = _normalize_jumper_ref(data.get("current"), by_fis, by_name_country, startlist_by_bib)
+    next_jumper = _normalize_jumper_ref(data.get("next"), by_fis, by_name_country, startlist_by_bib)
+
+    raw_results = data.get("results")
+    result_rows: List[Dict[str, Any]] = []
+    if isinstance(raw_results, list):
+        result_rows = [r for r in raw_results if isinstance(r, dict)]
+    elif isinstance(raw_results, dict):
+        nested = _first_of(raw_results, "rows", "items", "athletes", "results", "list")
+        if isinstance(nested, list):
+            result_rows = [r for r in nested if isinstance(r, dict)]
+        else:
+            result_rows = [v for v in raw_results.values() if isinstance(v, dict)]
+
+    is_competition = _is_competition_context(session_doc, round_code, raceinfo)
+    default_round = _to_int(runno) or round_code or 1
+
+    entries: List[Dict[str, Any]] = []
+    for row in result_rows:
+        bib = _to_int(_first_of(row, "bib", "bibno", "bib_no", "startno", "start_no"))
+        fis_code = _extract_fis_code(row)
+        sl_ref = (
+            startlist_by_fis.get(fis_code) if fis_code else None
+        ) or (
+            startlist_by_bib.get(bib) if bib is not None else None
+        ) or {}
+        if not fis_code:
+            fis_code = _extract_fis_code(sl_ref)
+        if bib is None:
+            bib = _to_int(_first_of(sl_ref, "bib", "bibno", "bib_no", "startno"))
+
+        name = _extract_athlete_name(row) or _extract_athlete_name(sl_ref)
+        country = str(_first_of(row, "nsa", "country", "country_code", "nation", "nat") or _first_of(sl_ref, "nsa", "country", "nation") or "").strip().upper()
+
+        ath = _match_athlete(fis_code, name, country, by_fis, by_name_country)
+        if ath:
+            if not fis_code and ath.get("fis_code"):
+                fis_code = ath["fis_code"]
+            if ath.get("name"):
+                name = ath["name"]
+            if not country and ath.get("country"):
+                country = ath["country"]
+
+        jumps = _extract_jumps_from_row(row, default_round=default_round)
+        total_points = _to_float(_first_of(row, "total_points", "total", "points", "pts", "score", "note"))
+        if total_points is None and jumps:
+            pts_vals = [j["points"] for j in jumps if isinstance(j.get("points"), (int, float))]
+            if pts_vals:
+                total_points = round(sum(pts_vals), 2)
+
+        rank = _to_int(_first_of(row, "rank", "pos", "position", "place", "rk"))
+        status_val = _normalize_entry_status(
+            _first_of(row, "status", "remark", "note_status", "disq"),
+            has_score=(total_points is not None or bool(jumps)),
+        )
+        comp_pts = _compute_competition_points(rank, is_competition, is_team, raceinfo.get("discipline"))
+
+        entries.append({
+            "rank": rank,
+            "bib": bib,
+            "fis_code": fis_code,
+            "name": name,
+            "country": country,
+            "price": ath.get("price") if ath else None,
+            "jumps": jumps,
+            "total_points": total_points,
+            "competition_points": comp_pts,
+            "status": status_val,
+        })
+
+    entries = _sort_entries(entries)
+
+    # Uznaj odpowiedź primary za pustą (trigger fallback) jeśli brak wyników, startlisty, aktualnego skoczka i komunikatów
+    has_meaningful_payload = bool(entries or startlist_jumpers or current_jumper or next_jumper or messages or round_code)
+    if not has_meaningful_payload:
+        return None
+
+    state = _derive_state(
+        round_code=round_code,
+        status_label=status_label,
+        entries=entries,
+        current_jumper=current_jumper,
+        messages=messages,
+        startlist_count=len(startlist_jumpers),
+        has_active_session_window=session_doc is not None,
+    )
+
+    event_place = _first_of(event, "place", "venue", "location", "city") or (session_doc.get("event_place") if session_doc else None)
+    ev_date = _first_of(event, "date", "event_date") or (str(session_doc.get("date") or "")[:10] if session_doc and session_doc.get("date") else None)
+    ev_time = _first_of(event, "time", "start_time") or (str(session_doc.get("time") or "") if session_doc and session_doc.get("time") else None)
+
+    return {
+        "enabled": True,
+        "state": state,
+        "session_id": str(session_doc.get("_id")) if session_doc else None,
+        "codex": _normalize_codex(codex),
+        "event_place": str(event_place).strip() if event_place else None,
+        "date": str(ev_date)[:10] if ev_date else None,
+        "time": str(ev_time).strip() if ev_time else None,
+        "round_code": round_code,
+        "status_label": status_label,
+        "available_states": available_states,
+        "messages": messages,
+        "current_jumper": current_jumper,
+        "next_jumper": next_jumper,
+        "startlist_count": len(startlist_jumpers),
+        "raceinfo": raceinfo,
+        "entries": entries,
+        "updated_at": datetime.datetime.now(WARSAW_TZ).isoformat(),
+        "source_used": "primary",
+    }
+
+
+def _parse_fallback_status_xml(xml_text: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "round_code": None,
+        "status_label": None,
+        "messages": [],
+        "event_place": None,
+        "date": None,
+        "time": None,
+    }
+    raw = str(xml_text or "").strip()
+    if not raw or "<!ENTITY" in raw.upper():
+        return out
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return out
+
+    def _collect(elem: ET.Element) -> None:
+        tag = elem.tag.split("}")[-1].lower()
+        text = (elem.text or "").strip()
+        for k, v in elem.attrib.items():
+            kl = k.lower()
+            val = str(v).strip()
+            if not val or val.startswith(("http://", "https://")):
+                continue
+            if kl in {"status", "state", "phase"} and not out["status_label"]:
+                out["status_label"] = val
+            if kl in {"round", "runno", "round_code"} and not out["round_code"]:
+                out["round_code"] = _normalize_round_code(val)
+            if kl in {"place", "venue", "location"} and not out["event_place"]:
+                out["event_place"] = val
+            if kl == "date" and not out["date"]:
+                out["date"] = val[:10]
+            if kl == "time" and not out["time"]:
+                out["time"] = val
+        if text and not text.startswith(("http://", "https://")):
+            if tag in {"status", "state", "phase"} and not out["status_label"]:
+                out["status_label"] = text
+            elif tag in {"round", "runno", "round_code"} and not out["round_code"]:
+                out["round_code"] = _normalize_round_code(text)
+            elif tag in {"message", "msg", "info", "comment"}:
+                out["messages"].append(text)
+            elif tag in {"place", "venue", "location"} and not out["event_place"]:
+                out["event_place"] = text
+            elif tag == "date" and not out["date"]:
+                out["date"] = text[:10]
+            elif tag == "time" and not out["time"]:
+                out["time"] = text
+        for child in elem:
+            _collect(child)
+
+    _collect(root)
+    if not out["round_code"] and out["status_label"]:
+        out["round_code"] = _normalize_round_code(out["status_label"])
+    return out
+
+
+def _parse_fallback_html_results(
+    html_text: str,
+    by_fis: Dict[str, Dict[str, Any]],
+    by_name_country: Dict[Tuple[str, str], Dict[str, Any]],
+    is_competition: bool,
+    is_team: bool,
+    round_code: Optional[str],
+) -> List[Dict[str, Any]]:
+    if not html_text:
+        return []
+    soup = BeautifulSoup(html_text, "html.parser")
+    rows = soup.select("li")
+    entries: List[Dict[str, Any]] = []
+    default_round = round_code or 1
+
+    for li in rows:
+        rank_el = li.select_one("div.col_rank")
+        bib_el = li.select_one("div.col_bib")
+        name_el = li.select_one("div.col_name")
+        nsa_el = li.select_one("div.col_nsa")
+        if not name_el and not rank_el:
+            continue
+
+        rank = _to_int(rank_el.get_text(" ", strip=True) if rank_el else None)
+        bib = _to_int(bib_el.get_text(" ", strip=True) if bib_el else None)
+        name = re.sub(r"\s+", " ", name_el.get_text(" ", strip=True)) if name_el else ""
+        country_raw = nsa_el.get_text(" ", strip=True).upper() if nsa_el else ""
+        m_nsa = re.search(r"\b([A-Z]{3})\b", country_raw)
+        country = m_nsa.group(1) if m_nsa else country_raw[:3]
+        if not name or name.lower() in {"name", "athlete", "competitor"}:
+            continue
+
+        # Wyciągnij fis_code wyłącznie z atrybutów data-* (bez zapisywania żadnych href/URL)
+        fis_code = li.get("data-fiscode") or li.get("data-id")
+        if not fis_code and name_el:
+            fis_code = name_el.get("data-fiscode") or name_el.get("data-id")
+        if fis_code:
+            fis_code = str(fis_code).strip()
+
+        ath = _match_athlete(fis_code, name, country, by_fis, by_name_country)
+        if ath:
+            if not fis_code and ath.get("fis_code"):
+                fis_code = ath["fis_code"]
+            if ath.get("name"):
+                name = ath["name"]
+            if not country and ath.get("country"):
+                country = ath["country"]
+
+        dist_el = li.select_one("div.col_dist, div.col_distance")
+        pts_el = li.select_one("div.col_total, div.col_points, div.col_pts")
+        speed_el = li.select_one("div.col_speed")
+        wind_el = li.select_one("div.col_wind")
+        gate_el = li.select_one("div.col_gate")
+        status_el = li.select_one("div.col_status")
+
+        dist_val = _to_float(dist_el.get_text(" ", strip=True) if dist_el else None)
+        pts_val = _to_float(pts_el.get_text(" ", strip=True) if pts_el else None)
+        speed_val = _to_float(speed_el.get_text(" ", strip=True) if speed_el else None)
+        wind_val = _to_float(wind_el.get_text(" ", strip=True) if wind_el else None)
+        gate_val = _extract_gate(gate_el.get_text(" ", strip=True) if gate_el else None)
+
+        jumps: List[Dict[str, Any]] = []
+        if any(v is not None for v in (dist_val, pts_val, speed_val, wind_val, gate_val)):
+            jumps.append({
+                "round": default_round,
+                "distance": dist_val,
+                "points": pts_val,
+                "rank": rank,
+                "speed": speed_val,
+                "wind": wind_val,
+                "wind_comp": None,
+                "gate": gate_val,
+                "gate_comp": None,
+            })
+
+        status_val = _normalize_entry_status(
+            status_el.get_text(" ", strip=True) if status_el else "",
+            has_score=(pts_val is not None or dist_val is not None),
+        )
+        comp_pts = _compute_competition_points(rank, is_competition, is_team, None)
+
+        entries.append({
+            "rank": rank,
+            "bib": bib,
+            "fis_code": fis_code,
+            "name": name,
+            "country": country,
+            "price": ath.get("price") if ath else None,
+            "jumps": jumps,
+            "total_points": pts_val,
+            "competition_points": comp_pts,
+            "status": status_val,
+        })
+
+    return _sort_entries(entries)
+
+
+async def _fetch_primary_snapshot(
+    client: httpx.AsyncClient,
+    codex: str,
+    by_fis: Dict[str, Dict[str, Any]],
+    by_name_country: Dict[Tuple[str, str], Dict[str, Any]],
+    session_doc: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    url = _build_url(settings.LIVE_PRIMARY_URL_TEMPLATE, codex, sector_lower="jp")
+    if not url:
+        return None
+    try:
+        resp = await client.get(url, timeout=_PRIMARY_TIMEOUT)
+        if resp.status_code != 200:
+            logger.warning("LIVE primary HTTP %s (codex=%s)", resp.status_code, codex)
+            return None
+        payload = resp.json()
+    except Exception as exc:
+        logger.warning("LIVE primary error %s (codex=%s)", type(exc).__name__, codex)
+        return None
+
+    return _parse_primary_json(payload, codex, by_fis, by_name_country, session_doc)
+
+
+async def _fetch_fallback_snapshot(
+    client: httpx.AsyncClient,
+    codex: str,
+    by_fis: Dict[str, Dict[str, Any]],
+    by_name_country: Dict[Tuple[str, str], Dict[str, Any]],
+    session_doc: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    status_url = _build_url(settings.LIVE_FALLBACK_STATUS_URL_TEMPLATE, codex, sector_lower="jp")
+    html_url = _build_url(settings.LIVE_FALLBACK_URL_TEMPLATE, codex, sector_lower="jp")
+    if not status_url and not html_url:
+        return None
+
+    status_info: Dict[str, Any] = {
+        "round_code": None,
+        "status_label": None,
+        "messages": [],
+        "event_place": None,
+        "date": None,
+        "time": None,
+    }
+    html_text = ""
+
+    async def _get_status() -> None:
+        nonlocal status_info
+        if not status_url:
+            return
+        try:
+            resp = await client.get(status_url, timeout=_FALLBACK_TIMEOUT)
+            if resp.status_code == 200:
+                status_info = _parse_fallback_status_xml(resp.text)
+            else:
+                logger.warning("LIVE fallback status HTTP %s (codex=%s)", resp.status_code, codex)
+        except Exception as exc:
+            logger.warning("LIVE fallback status error %s (codex=%s)", type(exc).__name__, codex)
+
+    async def _get_html() -> None:
+        nonlocal html_text
+        if not html_url:
+            return
+        try:
+            resp = await client.get(html_url, timeout=_FALLBACK_TIMEOUT)
+            if resp.status_code == 200:
+                html_text = resp.text
+            else:
+                logger.warning("LIVE fallback HTML HTTP %s (codex=%s)", resp.status_code, codex)
+        except Exception as exc:
+            logger.warning("LIVE fallback HTML error %s (codex=%s)", type(exc).__name__, codex)
+
+    await asyncio.gather(_get_status(), _get_html())
+
+    is_team = bool(session_doc and str(session_doc.get("type") or "").upper() == "TEAM")
+    raceinfo = {
+        "discipline": session_doc.get("title") if session_doc else None,
+        "mvalue": None,
+        "gender": session_doc.get("gender") if session_doc else None,
+        "team": is_team,
+        "judges": [],
+    }
+    round_code = status_info.get("round_code")
+    is_competition = _is_competition_context(session_doc, round_code, raceinfo)
+
+    entries = _parse_fallback_html_results(
+        html_text=html_text,
+        by_fis=by_fis,
+        by_name_country=by_name_country,
+        is_competition=is_competition,
+        is_team=is_team,
+        round_code=round_code,
+    )
+    if not entries and not status_info.get("round_code") and not status_info.get("status_label") and not status_info.get("messages"):
+        return None
+
+    state = _derive_state(
+        round_code=round_code,
+        status_label=status_info.get("status_label"),
+        entries=entries,
+        current_jumper=None,
+        messages=status_info.get("messages") or [],
+        startlist_count=len(entries),
+        has_active_session_window=session_doc is not None,
+    )
+
+    return {
+        "enabled": True,
+        "state": state,
+        "session_id": str(session_doc.get("_id")) if session_doc else None,
+        "codex": _normalize_codex(codex),
+        "event_place": status_info.get("event_place") or (session_doc.get("event_place") if session_doc else None),
+        "date": status_info.get("date") or (str(session_doc.get("date") or "")[:10] if session_doc and session_doc.get("date") else None),
+        "time": status_info.get("time") or (str(session_doc.get("time") or "") if session_doc and session_doc.get("time") else None),
+        "round_code": round_code,
+        "status_label": status_info.get("status_label"),
+        "available_states": [],
+        "messages": status_info.get("messages") or [],
+        "current_jumper": None,
+        "next_jumper": None,
+        "startlist_count": len(entries),
+        "raceinfo": raceinfo,
+        "entries": entries,
+        "updated_at": datetime.datetime.now(WARSAW_TZ).isoformat(),
+        "source_used": "fallback",
+    }
+
+
+def _attach_session_context(snapshot: Dict[str, Any], session_doc: Optional[Dict[str, Any]], codex: str) -> Dict[str, Any]:
+    out = copy.deepcopy(snapshot)
+    out["codex"] = _normalize_codex(codex)
+    if session_doc:
+        out["session_id"] = str(session_doc.get("_id"))
+        if not out.get("event_place"):
+            out["event_place"] = session_doc.get("event_place")
+        if not out.get("date") and session_doc.get("date"):
+            out["date"] = str(session_doc.get("date"))[:10]
+        if not out.get("time") and session_doc.get("time"):
+            out["time"] = str(session_doc.get("time"))
+        raceinfo = out.get("raceinfo") or {}
+        is_comp = _is_competition_context(session_doc, out.get("round_code"), raceinfo)
+        is_team = bool(raceinfo.get("team") or str(session_doc.get("type") or "").upper() == "TEAM")
+        disc = raceinfo.get("discipline")
+        for entry in out.get("entries") or []:
+            entry["competition_points"] = _compute_competition_points(entry.get("rank"), is_comp, is_team, disc)
+    return out
+
+
+async def _fetch_live_snapshot_uncached(db, codex: str, session_doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    by_fis, by_name_country = await _get_athletes_lookup(db)
+    async with httpx.AsyncClient(headers=DEFAULT_HEADERS, follow_redirects=True) as client:
+        primary = await _fetch_primary_snapshot(client, codex, by_fis, by_name_country, session_doc)
+        if primary is not None:
+            return primary
+        fallback = await _fetch_fallback_snapshot(client, codex, by_fis, by_name_country, session_doc)
+        if fallback is not None:
+            return fallback
+
+    return _empty_snapshot(
+        enabled=True,
+        session_doc=session_doc,
+        codex=codex,
+        state="STARTING_SOON" if session_doc else "IDLE",
+        source_used="none",
+    )
+
+
+# ==========================================
+# PUBLICZNE API SERWISU
+# ==========================================
+async def get_live_results_snapshot(
+    db,
+    session_id: Optional[str] = None,
+    codex_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Zwraca znormalizowany snapshot wyników LIVE z prywatnego proxy (primary JSON -> fallback XML/HTML).
+    Nigdy nie zwraca źródłowych URL-i. Chroni źródło przez TTLCache + single-flight asyncio.Lock per codex.
+    """
+    if not settings.LIVE_ENABLED:
+        return _empty_snapshot(enabled=False, state="IDLE", source_used="none")
+
+    selection = await find_active_or_next_live_session(
+        db=db,
+        session_id=session_id,
+        codex_override=codex_override,
+    )
+    selected_session = selection.get("selected_session")
+    codex = selection.get("codex")
+
+    if not codex:
+        return _empty_snapshot(
+            enabled=True,
+            session_doc=selected_session,
+            codex=None,
+            state="IDLE",
+            source_used="none",
+        )
+
+    cache = _get_live_cache()
+    cached = cache.get(codex)
+    if cached is not None:
+        return _attach_session_context(cached, selected_session, codex)
+
+    lock = _get_codex_lock(codex)
+    async with lock:
+        cached = cache.get(codex)
+        if cached is not None:
+            return _attach_session_context(cached, selected_session, codex)
+        snapshot = await _fetch_live_snapshot_uncached(db, codex, selected_session)
+        cache[codex] = snapshot
+        return copy.deepcopy(snapshot)
+
+
+def _is_source_confirmed_active(snapshot: Dict[str, Any]) -> bool:
+    if not snapshot or snapshot.get("source_used") == "none":
+        return False
+    if snapshot.get("state") == "LIVE":
+        return True
+    rc = str(snapshot.get("round_code") or "").strip().lower()
+    has_data = bool(snapshot.get("entries") or snapshot.get("messages") or snapshot.get("current_jumper"))
+    return rc in _ACTIVE_ROUND_CODES and has_data
+
+
+async def get_live_status(db) -> Dict[str, Any]:
+    """
+    Lekki check dla menu nawigacji (cache 30 s) z dwustopniową logiką pulsowania:
+    - "strong": potwierdzony aktywny status w źródle (t1/t2/q/r1/r2 z danymi/komunikatem)
+                LUB okno [start-3h dla QUA/COMP, start+3h]
+    - "soft": 30–60 min przed oknem lub w dzień zaplanowanych treningów/kwalifikacji
+    - "none": poza oknem
+    """
+    cached = _LIVE_STATUS_CACHE.get("status")
+    if cached is not None:
+        return copy.deepcopy(cached)
+
+    selection = await find_active_or_next_live_session(db=db)
+    active_session = selection.get("active_session")
+    next_session = selection.get("next_session")
+    training_probe_session = selection.get("training_probe_session")
+    window_state = selection.get("window_state") or "none"
+
+    if not settings.LIVE_ENABLED:
+        payload = {
+            "enabled": False,
+            "state": "IDLE",
+            "pulse_level": "none",
+            "active_session": None,
+            "next_session": _serialize_session_summary(next_session),
+        }
+        _LIVE_STATUS_CACHE["status"] = payload
+        return copy.deepcopy(payload)
+
+    round_code: Optional[str] = None
+    confirmed_active = False
+    probe_snapshot: Optional[Dict[str, Any]] = None
+    probe_session = active_session or training_probe_session
+
+    if probe_session and _normalize_codex(probe_session.get("codex")):
+        probe_codex = _normalize_codex(probe_session.get("codex"))
+        if settings.LIVE_PRIMARY_URL_TEMPLATE or settings.LIVE_FALLBACK_STATUS_URL_TEMPLATE or settings.LIVE_FALLBACK_URL_TEMPLATE:
+            probe_sid = str(probe_session.get("_id")) if probe_session.get("_id") else None
+            probe_snapshot = await get_live_results_snapshot(db, session_id=probe_sid, codex_override=probe_codex)
+            round_code = probe_snapshot.get("round_code")
+            confirmed_active = _is_source_confirmed_active(probe_snapshot)
+
+    if confirmed_active:
+        pulse_level = "strong"
+        state = "LIVE"
+        if active_session is None and training_probe_session is not None:
+            active_session = training_probe_session
+    elif window_state == "active":
+        # W oknie [start-3h, start+3h] dla QUA/COMP
+        active_is_official = str((active_session or {}).get("results_status") or "").strip().upper() == "OFFICIAL"
+        snap_state = (probe_snapshot or {}).get("state")
+        if snap_state == "FINISHED" or active_is_official:
+            state = "IDLE"
+            pulse_level = "none"
+        else:
+            state = "STARTING_SOON"
+            pulse_level = "strong"
+    elif window_state == "soft_pre":
+        pulse_level = "soft"
+        state = "STARTING_SOON"
+    elif window_state == "training_day":
+        pulse_level = "soft"
+        state = "STARTING_SOON" if next_session else "IDLE"
+    else:
+        pulse_level = "none"
+        state = "IDLE"
+
+    payload = {
+        "enabled": True,
+        "state": state,
+        "pulse_level": pulse_level,
+        "active_session": _serialize_session_summary(active_session, round_code=round_code),
+        "next_session": _serialize_session_summary(next_session),
+    }
+    _LIVE_STATUS_CACHE["status"] = payload
+    return copy.deepcopy(payload)
+
+
+# ==========================================
+# ETAP 2: WYKRYWANIE KOŃCA SESJI LIVE I ZAPIS PROVISIONAL
+# ==========================================
+def _is_entry_completed(entry: Dict[str, Any]) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    status_up = str(entry.get("status") or "").strip().upper()
+    if status_up in _UNSCORED_FINAL_STATUSES:
+        return True
+    has_total = entry.get("total_points") is not None
+    has_jumps = isinstance(entry.get("jumps"), list) and len(entry.get("jumps") or []) > 0
+    has_rank = entry.get("rank") is not None
+    if has_total and (has_rank or has_jumps):
+        return True
+    return False
+
+
+def _has_explicit_completion_message(messages: Any) -> bool:
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if isinstance(msg, dict):
+            text = str(_first_of(msg, "text", "message", "msg", "title", "body") or "")
+        else:
+            text = str(msg or "")
+        low = text.strip().lower()
+        if not low:
+            continue
+        if any(tok in low for tok in _INTERMEDIATE_MESSAGE_TOKENS):
+            continue
+        if any(tok in low for tok in ("finished", "ended", "official results", "final results", "competition ended")):
+            return True
+    return False
+
+
+def _extract_completed_round_count(entries: List[Dict[str, Any]], round_num: int) -> int:
+    count = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        status_up = str(entry.get("status") or "").strip().upper()
+        if status_up in _UNSCORED_FINAL_STATUSES:
+            count += 1
+            continue
+        jumps = entry.get("jumps")
+        if not isinstance(jumps, list):
+            continue
+        if len(jumps) >= round_num:
+            count += 1
+            continue
+        for j in jumps:
+            if not isinstance(j, dict):
+                continue
+            r_raw = str(j.get("round") or "").strip().lower()
+            if r_raw in {str(round_num), f"r{round_num}"}:
+                count += 1
+                break
+    return count
+
+
+def is_live_session_complete(snapshot: dict) -> bool:
+    """
+    Konserwatywna detekcja zakończenia transmisji LIVE.
+    Nigdy nie uznaje stanu środkowego (np. 12 z 60 skoczków lub przerwy po R1) za ukończony wynik.
+    """
+    if not isinstance(snapshot, dict):
+        return False
+    if snapshot.get("enabled") is False:
+        return False
+    if snapshot.get("source_used") == "none":
+        return False
+
+    entries = snapshot.get("entries")
+    if not isinstance(entries, list) or len(entries) == 0:
+        return False
+
+    status_label_low = str(snapshot.get("status_label") or "").strip().lower()
+    if any(tok in status_label_low for tok in _CANCELLED_STATUS_TOKENS):
+        return False
+
+    # Jeśli ktokolwiek nadal jest na belce / w trakcie skoku -> sesja trwa
+    if snapshot.get("current_jumper") is not None:
+        return False
+
+    completed_count = sum(1 for e in entries if _is_entry_completed(e))
+    if completed_count == 0:
+        return False
+
+    startlist_count = _to_int(snapshot.get("startlist_count")) or 0
+    min_required = int(math.ceil(startlist_count * 0.9)) if startlist_count > 0 else 5
+
+    state = str(snapshot.get("state") or "").strip().upper()
+    round_code = str(snapshot.get("round_code") or "").strip().lower()
+
+    has_explicit_finish = (
+        state == "FINISHED"
+        or round_code in {"official", "final"}
+        or any(tok in status_label_low for tok in _COMPLETED_ONLY_TOKENS)
+        or _has_explicit_completion_message(snapshot.get("messages"))
+    )
+
+    if has_explicit_finish:
+        return completed_count >= min_required
+
+    # Brak jawnego statusu zakończenia — odrzuć aktywne/przerwowe statusy
+    if any(tok in status_label_low for tok in _LIVE_STATUS_TOKENS) or "pause" in status_label_low:
+        return False
+
+    # W konkursie po 1. serii (bez jawnego finished/official) nie zapisuj przedwcześnie w przerwie przed 2. serią
+    if round_code in {"r1", "1"}:
+        return False
+
+    # Wymagamy >= 90% startlisty z wynikiem (i co najmniej 1 pozycji, gdy znamy startlist_count)
+    if startlist_count <= 0:
+        return False
+    if completed_count < min_required:
+        return False
+
+    # Dla 2. serii (r2/2) przy większej liczbie wpisów (np. 50 z R1 i startlist_count=30 na R2)
+    # lub gdy część zawodników ma już 2 skoki, sprawdź ukończenie samej 2. serii.
+    if round_code in {"r2", "2"}:
+        has_any_second_jump = any(
+            isinstance(e.get("jumps"), list) and len(e.get("jumps") or []) >= 2
+            for e in entries
+            if isinstance(e, dict)
+        )
+        if has_any_second_jump or len(entries) > startlist_count:
+            expected_r2 = startlist_count if startlist_count <= 35 else 30
+            r2_min = int(math.ceil(expected_r2 * 0.9))
+            r2_completed = _extract_completed_round_count(entries, 2)
+            return r2_completed >= r2_min
+
+    return True
+
+
+def _convert_live_entries_to_session_results(
+    entries: List[Dict[str, Any]],
+    session_doc: Dict[str, Any],
+    snapshot: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    raceinfo = snapshot.get("raceinfo") if isinstance(snapshot.get("raceinfo"), dict) else {}
+    round_code = snapshot.get("round_code")
+    is_comp = _is_competition_context(session_doc, round_code, raceinfo)
+    is_team = bool(raceinfo.get("team") or str(session_doc.get("type") or "").upper() == "TEAM")
+    disc = raceinfo.get("discipline") or session_doc.get("title")
+
+    results: List[Dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_jumps = entry.get("jumps") if isinstance(entry.get("jumps"), list) else []
+        jumps_out: List[Dict[str, Any]] = []
+        for idx, j in enumerate(raw_jumps, start=1):
+            if not isinstance(j, dict):
+                continue
+            jump_obj: Dict[str, Any] = {
+                "round": j.get("round") if j.get("round") is not None else idx,
+                "distance": _to_float(j.get("distance")),
+                "points": _to_float(j.get("points")),
+                "rank": _to_int(j.get("rank")),
+            }
+            for t_key in _LIVE_TELEMETRY_KEYS:
+                t_val = j.get(t_key)
+                if t_val is not None:
+                    jump_obj[t_key] = _extract_gate(t_val) if t_key == "gate" else _to_float(t_val)
+            jumps_out.append(jump_obj)
+
+        rank_val = _to_int(entry.get("rank"))
+        total_pts = _to_float(entry.get("total_points"))
+        status_val = _normalize_entry_status(
+            entry.get("status"),
+            has_score=(total_pts is not None or bool(jumps_out)),
+        )
+        comp_pts = _compute_competition_points(rank_val, is_comp, is_team, disc) if is_comp else None
+
+        row: Dict[str, Any] = {
+            "fis_code": str(entry.get("fis_code")).strip() if entry.get("fis_code") is not None and str(entry.get("fis_code")).strip() else None,
+            "name": str(entry.get("name") or "").strip(),
+            "country": str(entry.get("country") or "").strip().upper(),
+            "bib": _to_int(entry.get("bib")),
+            "rank": rank_val,
+            "status": status_val,
+            "total_points": total_pts,
+            "competition_points": comp_pts,
+            "jumps": jumps_out,
+        }
+        results.append(row)
+    return results
+
+
+async def persist_live_session_provisional(
+    db,
+    session_doc: Dict[str, Any],
+    snapshot: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Zapisuje ukończony snapshot LIVE do kolekcji `sessions` jako PROVISIONAL (results_source='LIVE')
+    po przejściu Validation Gate. Nigdy nie zapisuje niepełnych wyników ani nie nadpisuje sesji OFFICIAL.
+    """
+    if db is None or not isinstance(session_doc, dict) or not session_doc.get("_id"):
+        return {"status": "skipped_invalid_args", "saved": False, "quarantined": False}
+
+    if not is_live_session_complete(snapshot):
+        return {"status": "skipped_incomplete", "saved": False, "quarantined": False}
+
+    from app.infrastructure.cache import clear_cache
+    from app.services.draft_service import notify_season_started_for_session
+    from app.services.prediction.retrain_state import mark_model_needs_retrain
+    from app.services.scrapers.data_validation import validate_session_payload
+    from app.services.scrapers.results_job_manager import generate_full_checksum
+
+    target_id = session_doc["_id"]
+    existing_doc = await db["sessions"].find_one({"_id": target_id}) or session_doc
+
+    existing_results = (existing_doc.get("results_data") or {}).get("results")
+    has_existing_results = isinstance(existing_results, list) and len(existing_results) > 0
+    existing_status = str(existing_doc.get("results_status") or "").strip().upper()
+    existing_source = str(existing_doc.get("results_source") or "").strip().upper()
+
+    # Nigdy nie nadpisuj sesji OFFICIAL (ani historycznych dokumentów z wynikami bez results_status)
+    if existing_status == "OFFICIAL" or (not existing_status and has_existing_results):
+        return {"status": "skipped_official", "saved": False, "quarantined": False}
+
+    # Nie nadpisuj sesji PROVISIONAL, która nie pochodzi z LIVE
+    if existing_status == "PROVISIONAL" and existing_source != "LIVE":
+        return {"status": "skipped_non_live_provisional", "saved": False, "quarantined": False}
+
+    converted_results = _convert_live_entries_to_session_results(
+        snapshot.get("entries") or [],
+        existing_doc,
+        snapshot,
+    )
+    if not converted_results:
+        return {"status": "skipped_empty", "saved": False, "quarantined": False}
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    candidate_doc = copy.deepcopy(existing_doc)
+    existing_results_data = candidate_doc.get("results_data")
+    results_data = dict(existing_results_data) if isinstance(existing_results_data, dict) else {}
+    results_data["results"] = converted_results
+    results_data["is_cancelled"] = False
+    candidate_doc["results_data"] = results_data
+    candidate_doc["is_cancelled"] = False
+    candidate_doc["results_status"] = "PROVISIONAL"
+    candidate_doc["results_source"] = "LIVE"
+    candidate_doc["results_first_seen_at"] = existing_doc.get("results_first_seen_at") or now_utc
+    candidate_doc["auto_refresh_exhausted"] = False
+    candidate_doc["last_checked"] = now_utc
+    candidate_doc["scrape_status"] = "OK"
+    candidate_doc.pop("review_reason", None)
+    candidate_doc.pop("anomaly_flags", None)
+    candidate_doc.pop("original_checksum", None)
+    candidate_doc.pop("live_diff_summary", None)
+
+    new_checksum = generate_full_checksum(candidate_doc)
+    candidate_doc["checksum"] = new_checksum
+
+    # Jeśli identyczna sesja PROVISIONAL z LIVE już jest zapisana, zaktualizuj tylko last_checked
+    existing_checksum = existing_doc.get("checksum") or (
+        generate_full_checksum(existing_doc) if has_existing_results else None
+    )
+    if existing_status == "PROVISIONAL" and existing_source == "LIVE" and existing_checksum == new_checksum:
+        await db["sessions"].update_one(
+            {"_id": target_id},
+            {"$set": {"last_checked": now_utc}},
+        )
+        return {"status": "unchanged", "saved": False, "quarantined": False, "session_id": str(target_id)}
+
+    is_valid, anomaly_flags = validate_session_payload(candidate_doc, existing_doc)
+    if not is_valid:
+        review_doc = dict(candidate_doc)
+        review_doc["review_reason"] = "ANOMALY"
+        review_doc["anomaly_flags"] = anomaly_flags
+        review_doc["original_checksum"] = existing_checksum or new_checksum
+        review_doc["previous_checksum"] = existing_checksum or new_checksum
+        await db["sessions_review"].replace_one({"_id": target_id}, review_doc, upsert=True)
+        await db["sessions"].update_one(
+            {"_id": target_id},
+            {"$set": {"last_checked": now_utc}},
+        )
+        logger.warning(
+            "[Validation Gate][LIVE] Anomalia przy zapisie PROVISIONAL sesji %s: %s",
+            target_id,
+            anomaly_flags,
+        )
+        return {
+            "status": "quarantined",
+            "saved": False,
+            "quarantined": True,
+            "anomaly_flags": anomaly_flags,
+            "session_id": str(target_id),
+        }
+
+    is_first_save = not has_existing_results
+    await db["sessions"].replace_one({"_id": target_id}, candidate_doc, upsert=True)
+    await db["sessions_review"].delete_one({"_id": target_id})
+
+    is_competition = _normalize_session_type(candidate_doc) == "COMPETITION"
+    if is_first_save and is_competition:
+        await notify_season_started_for_session(db, candidate_doc)
+        label = f"{candidate_doc.get('event_place') or ''} ({candidate_doc.get('date') or ''})".strip()
+        await mark_model_needs_retrain(db, session_label=label)
+        clear_cache("medium")
+
+    logger.info(
+        "[LIVE] Zapisano ukończoną sesję %s jako PROVISIONAL (entries=%d, first_save=%s).",
+        target_id,
+        len(converted_results),
+        is_first_save,
+    )
+    return {
+        "status": "saved_provisional",
+        "saved": True,
+        "quarantined": False,
+        "is_first_save": is_first_save,
+        "session_id": str(target_id),
+        "checksum": new_checksum,
     }

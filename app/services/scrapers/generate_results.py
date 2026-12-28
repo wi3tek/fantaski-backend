@@ -11,6 +11,7 @@ from app.services.scrapers.event_scraper import fetch_event_details, is_session_
 from app.services.scrapers.results_scraper_ind import fetch_race_results as fetch_ind_results
 from app.services.scrapers.results_scraper_team import fetch_race_results as fetch_team_results
 from app.services.scrapers.http_client import clear_last_http_error, get_last_http_error
+from app.services.season_utils import get_current_fis_season_code
 
 # Zabezpieczenie przed limitami Nginx na serwerach FIS (1-2 zapytania/sekundę)
 # http_client.py i tak serializuje żądania globalnym _rate_lock, więc 1 worker eliminuje duplikację drzew BeautifulSoup w RAM
@@ -165,7 +166,7 @@ def process_single_event(
 
 
 def run_scraper_pipeline(
-    seasoncode="2026",
+    seasoncode=None,
     categorycode="WC",
     gendercode="M",
     limit_events=None,
@@ -175,6 +176,7 @@ def run_scraper_pipeline(
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     stop_check: Optional[Callable[[], bool]] = None
 ):
+    seasoncode = str(seasoncode or get_current_fis_season_code())
     print(f"\n[KROK 1] Pobieranie kalendarza (Sezon: {seasoncode}, Płeć: {gendercode})...")
     calendar = fetch_fis_calendar(seasoncode=seasoncode, categorycode=categorycode, gendercode=gendercode)
 

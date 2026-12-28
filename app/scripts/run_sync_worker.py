@@ -26,6 +26,7 @@ from app.services.scrapers.schedule_window import (
     SCHEDULER_START_DELAY_MINUTES,
     SCHEDULER_TRAINING_LOOKBACK_HOURS,
     SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES,
+    TRAINING_WINDOW_OFFSETS,
     WARSAW_TZ,
     evaluate_schedule_window,
     parse_utc_datetime,
@@ -85,9 +86,10 @@ def run_check_only(force: bool = False) -> bool:
     try:
         db = client[db_name]
         now_pl = datetime.datetime.now(WARSAW_TZ)
+        cur_season = str(now_pl.year + (1 if now_pl.month >= 7 else 0))
         window_dates = [
             (now_pl.date() + datetime.timedelta(days=offset)).isoformat()
-            for offset in (-2, -1, 0, 1, 2, 3)
+            for offset in TRAINING_WINDOW_OFFSETS
         ]
 
         pending_sessions = list(
@@ -132,19 +134,74 @@ def run_check_only(force: bool = False) -> bool:
             retrain_doc = db["system_events"].find_one({"_id": "ml_retrain_state"}, {"needs_retrain": 1})
             needs_retrain = bool(retrain_doc and retrain_doc.get("needs_retrain"))
 
+        esm_max_attempts = max(1, int(os.getenv("ESM_PRICE_MAX_ATTEMPTS", "5")))
+        esm_max_window_hours = max(1, int(os.getenv("ESM_PRICE_MAX_WINDOW_HOURS", "12")))
+        esm_daily_enabled = os.getenv("ESM_PRICE_DAILY_SYNC_ENABLED", "true").lower() in {"1", "true", "yes"}
         esm_retry_due = False
+        esm_daily_due = False
+        esm_daily_reason = "disabled"
         esm_doc = db["system_events"].find_one(
             {"_id": "esm_price_sync_state"},
-            {"pending": 1, "next_retry_at": 1, "attempts": 1, "triggered_at": 1},
+            {
+                "pending": 1,
+                "next_retry_at": 1,
+                "attempts": 1,
+                "triggered_at": 1,
+                "next_scheduled_sync_at": 1,
+                "last_status": 1,
+                "missing_env_keys": 1,
+            },
         )
+        now_utc_esm = datetime.datetime.now(datetime.timezone.utc)
         if esm_doc and esm_doc.get("pending") is True:
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
             next_retry = parse_utc_datetime(esm_doc.get("next_retry_at"))
             triggered_at = parse_utc_datetime(esm_doc.get("triggered_at"))
             attempts = int(esm_doc.get("attempts") or 0)
-            within_window = triggered_at is None or now_utc <= (triggered_at + datetime.timedelta(hours=4))
-            if attempts < 3 and within_window and (next_retry is None or now_utc >= next_retry):
+            within_window = triggered_at is None or now_utc_esm <= (
+                triggered_at + datetime.timedelta(hours=esm_max_window_hours)
+            )
+            if attempts < esm_max_attempts and within_window and (next_retry is None or now_utc_esm >= next_retry):
                 esm_retry_due = True
+
+        if esm_daily_enabled and not esm_retry_due:
+            if esm_doc is None:
+                esm_daily_due = True
+                esm_daily_reason = "missing_state"
+            elif esm_doc.get("last_status") == "skipped_no_config" or esm_doc.get("missing_env_keys"):
+                esm_daily_due = False
+                esm_daily_reason = "skipped_no_config"
+            else:
+                next_scheduled = parse_utc_datetime(esm_doc.get("next_scheduled_sync_at"))
+                if next_scheduled is None or now_utc_esm >= next_scheduled:
+                    esm_daily_due = True
+                    esm_daily_reason = "interval_due"
+                else:
+                    esm_daily_reason = "not_due"
+
+        auto_cal_sync = os.getenv("AUTO_CALENDAR_SYNC_ENABLED", "true").lower() in {"1", "true", "yes"}
+        calendar_sync_due = False
+        calendar_sync_reason = "disabled"
+        cur_season_count = -1
+        if auto_cal_sync:
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            cal_doc = db["system_events"].find_one(
+                {"_id": "calendar_sync_state"},
+                {"next_run_at": 1, "season": 1},
+            )
+            cur_season_count = int(db["sessions"].count_documents({"season": cur_season}))
+            if cal_doc is None:
+                calendar_sync_due = True
+                calendar_sync_reason = "missing_state"
+            elif cur_season_count == 0:
+                calendar_sync_due = True
+                calendar_sync_reason = "empty_season"
+            else:
+                next_run = parse_utc_datetime(cal_doc.get("next_run_at"))
+                if next_run is None or now_utc >= next_run:
+                    calendar_sync_due = True
+                    calendar_sync_reason = "interval_due"
+                else:
+                    calendar_sync_reason = "not_due"
 
         decision = evaluate_schedule_window(
             now_pl=now_pl,
@@ -171,13 +228,27 @@ def run_check_only(force: bool = False) -> bool:
         reason = decision["mode"]
 
         # W oknie przedkonkursowym (dzień X-1, tryb 60m) przy cronie 10m przepuszczamy tylko slot :00..:09
-        if should_run and reason == "training_day_60m" and now_pl.minute >= 10 and not needs_retrain and not esm_retry_due:
+        if (
+            should_run
+            and reason == "training_day_60m"
+            and now_pl.minute >= 10
+            and not needs_retrain
+            and not esm_retry_due
+            and not esm_daily_due
+            and not calendar_sync_due
+        ):
             should_run = False
             reason = "training_day_60m_throttled"
 
-        if not should_run and esm_retry_due:
+        if not should_run and calendar_sync_due:
+            should_run = True
+            reason = f"calendar_sync_{calendar_sync_reason}"
+        elif not should_run and esm_retry_due:
             should_run = True
             reason = "esm_price_retry"
+        elif not should_run and esm_daily_due:
+            should_run = True
+            reason = "esm_daily_sync"
         elif not should_run and needs_retrain:
             should_run = True
             reason = "needs_retrain"
@@ -185,7 +256,9 @@ def run_check_only(force: bool = False) -> bool:
         logger.info(
             f"[Gate] should_run={should_run} | tryb={reason} | {decision['reason']} "
             f"| pending_sessions={len(pending_sessions)} | pending_trainings={pending_trainings} "
-            f"| needs_retrain={needs_retrain} | esm_retry_due={esm_retry_due}"
+            f"| needs_retrain={needs_retrain} | esm_retry_due={esm_retry_due} "
+            f"| esm_daily_due={esm_daily_due} ({esm_daily_reason}) "
+            f"| calendar_sync_due={calendar_sync_due} ({calendar_sync_reason}, season={cur_season}, count={cur_season_count})"
         )
         _write_github_output("should_run", "true" if should_run else "false")
         _write_github_output("reason", reason)
@@ -205,8 +278,9 @@ async def run_worker_async(force: bool = False) -> int:
     from app.services.scrapers.pdf_training_scraper import get_pdf_training_job_manager
     from app.services.dictionaries.country_loader import load_countries_dict
     from app.services.scrapers.session_auto_refresher import (
-        ESM_PRICE_SYNC_STATE_ID,
         _fetch_schedule_snapshot,
+        is_calendar_sync_due,
+        is_esm_price_sync_due,
         run_auto_refresh_cycle,
         sync_esm_prices_with_retry,
     )
@@ -219,20 +293,11 @@ async def run_worker_async(force: bool = False) -> int:
         pdf_mgr = get_pdf_training_job_manager()
 
         is_forced = force or os.getenv("FORCE_SYNC", "").lower() in {"1", "true", "yes"}
-        esm_doc = await db["system_events"].find_one(
-            {"_id": ESM_PRICE_SYNC_STATE_ID},
-            {"pending": 1, "next_retry_at": 1, "attempts": 1, "triggered_at": 1},
-        )
-        esm_retry_due = False
-        if esm_doc and esm_doc.get("pending") is True:
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
-            next_retry = parse_utc_datetime(esm_doc.get("next_retry_at"))
-            triggered_at = parse_utc_datetime(esm_doc.get("triggered_at"))
-            attempts = int(esm_doc.get("attempts") or 0)
-            within_window = triggered_at is None or now_utc <= (triggered_at + datetime.timedelta(hours=4))
-            if attempts < 3 and within_window and (next_retry is None or now_utc >= next_retry):
-                esm_retry_due = True
+        esm_due, esm_reason = await is_esm_price_sync_due(db)
+        esm_retry_due = esm_due and esm_reason == "esm_price_retry"
+        esm_daily_due = esm_due and esm_reason == "esm_daily_sync"
 
+        cal_due, cal_reason, cur_season = await is_calendar_sync_due(db)
         if not is_forced:
             pending_sessions, pending_trainings = await _fetch_schedule_snapshot(db, now_pl)
             decision = evaluate_schedule_window(
@@ -248,8 +313,17 @@ async def run_worker_async(force: bool = False) -> int:
                 idle_max_sleep_minutes=settings.SCHEDULER_IDLE_MAX_SLEEP_MINUTES,
             )
             retrain_state = await get_model_retrain_state(db)
-            if not decision["should_run_now"] and not retrain_state.get("needs_retrain") and not esm_retry_due:
-                logger.info(f"[Worker] Poza oknem sesji/treningów ({decision['mode']}): {decision['reason']}")
+            if (
+                not decision["should_run_now"]
+                and not retrain_state.get("needs_retrain")
+                and not esm_retry_due
+                and not esm_daily_due
+                and not cal_due
+            ):
+                logger.info(
+                    f"[Worker] Poza oknem sesji/treningów ({decision['mode']}, esm={esm_reason}, cal={cal_reason}, season={cur_season}): "
+                    f"{decision['reason']}"
+                )
                 return 0
 
         await write_worker_training_status(
@@ -272,16 +346,18 @@ async def run_worker_async(force: bool = False) -> int:
         )
         logger.info(f"[Worker] Zakończono sync: {sync_summary}")
 
-        if esm_retry_due and not sync_summary.get("esm_triggered"):
+        if (esm_retry_due or esm_daily_due) and not sync_summary.get("esm_triggered"):
+            esm_trigger_source = "retry" if esm_retry_due else "daily"
             try:
-                esm_retry_res = await sync_esm_prices_with_retry(
+                esm_res = await sync_esm_prices_with_retry(
                     db,
                     countries_dict=load_countries_dict(),
                     is_new_trigger=False,
+                    trigger_source=esm_trigger_source,
                 )
-                logger.info(f"[Worker] ESM retry wynik: {esm_retry_res}")
+                logger.info(f"[Worker] ESM {esm_trigger_source} wynik: {esm_res}")
             except Exception as exc:
-                logger.warning(f"[Worker] Nieoczekiwany błąd ESM retry: {exc}")
+                logger.warning(f"[Worker] Nieoczekiwany błąd ESM {esm_trigger_source}: {exc}")
 
         auto_retrain = os.getenv("AUTO_RETRAIN_IN_WORKER", "true").lower() in {"1", "true", "yes"}
         retrain_state = await get_model_retrain_state(db)

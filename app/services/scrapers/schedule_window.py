@@ -12,11 +12,100 @@ SCHEDULER_OFFICIAL_RECHECK_MINUTES = 60
 SCHEDULER_TRAINING_LOOKBACK_HOURS = 28
 SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES = 60
 DEFAULT_IDLE_MAX_SLEEP_MINUTES = 720
+TRAINING_WINDOW_OFFSETS = (-4, -3, -2, -1, 0, 1, 2, 3)
 
 # Backwards-compatible aliases
 DEFAULT_SESSION_POLL_INTERVAL_MINUTES = SCHEDULER_SESSION_POLL_INTERVAL_MINUTES
 DEFAULT_TRAINING_LOOKBACK_HOURS = SCHEDULER_TRAINING_LOOKBACK_HOURS
 DEFAULT_TRAINING_POLL_INTERVAL_MINUTES = SCHEDULER_TRAINING_POLL_INTERVAL_MINUTES
+
+
+def normalize_pdf_url(url: Optional[str]) -> str:
+    """Normalizuje URL załącznika PDF FIS (dodaje .pdf dla /competition-attachment/)."""
+    cleaned = str(url or "").strip()
+    if cleaned and "/competition-attachment/" in cleaned and not cleaned.lower().endswith(".pdf"):
+        cleaned = f"{cleaned}.pdf"
+    return cleaned
+
+
+def is_training_or_trial_pdf_doc(doc: Any) -> bool:
+    """Zwraca True dla załączników PDF typu Training/Trial z pominięciem list startowych (Start List)."""
+    if not isinstance(doc, dict):
+        return False
+    doc_type_lower = str(doc.get("type") or "").lower()
+    if not doc_type_lower or "start list" in doc_type_lower:
+        return False
+    return bool(("training" in doc_type_lower or "trial" in doc_type_lower) and doc.get("url"))
+
+
+def extract_training_pdf_url_set(documents: Optional[List[Dict[str, Any]]]) -> set:
+    """Zwraca zbiór znormalizowanych URL-i PDF treningowych/próbnych (bez Start List)."""
+    urls = set()
+    for doc in documents or []:
+        if is_training_or_trial_pdf_doc(doc):
+            norm = normalize_pdf_url(doc.get("url"))
+            if norm:
+                urls.add(norm)
+    return urls
+
+
+def get_unprocessed_training_pdf_docs(
+    session_doc: Dict[str, Any],
+    force_reprocess: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Zwraca dokumenty PDF typu Training/Trial (bez Start List), których URL nie znajduje się
+    jeszcze w processed_training_urls. Zachowuje kompatybilność wsteczną dla starych sesji
+    bez pola processed_training_urls (fallback na trainings_processed).
+    """
+    sid = str(session_doc.get("_id") or "")
+    if re.search(r"_(TRAINING|TRIAL)(?:_\d+)?$", sid, re.IGNORECASE):
+        return []
+
+    raw_processed = session_doc.get("processed_training_urls")
+    has_processed_list = isinstance(raw_processed, list)
+    processed_set = (
+        {normalize_pdf_url(u) for u in raw_processed if u}
+        if (has_processed_list and not force_reprocess)
+        else set()
+    )
+
+    if not force_reprocess and not has_processed_list and session_doc.get("trainings_processed") is True:
+        return []
+
+    unprocessed: List[Dict[str, Any]] = []
+    seen_in_doc = set()
+    for doc in session_doc.get("documents") or []:
+        if not is_training_or_trial_pdf_doc(doc):
+            continue
+        norm_url = normalize_pdf_url(doc.get("url"))
+        if not norm_url or norm_url in processed_set or norm_url in seen_in_doc:
+            continue
+        seen_in_doc.add(norm_url)
+        unprocessed.append(doc)
+    return unprocessed
+
+
+def detect_new_training_pdf_urls(
+    session_doc: Dict[str, Any],
+    new_documents: Optional[List[Dict[str, Any]]],
+) -> List[str]:
+    """
+    Wykrywa nowe znormalizowane URL-e PDF typu Training/Trial (bez Start List) w new_documents,
+    których nie ma w processed_training_urls (lub — dla starych dokumentów bez tego pola —
+    w dotychczasowej liście session_doc['documents']).
+    """
+    new_urls = extract_training_pdf_url_set(new_documents)
+    if not new_urls:
+        return []
+
+    raw_processed = session_doc.get("processed_training_urls")
+    if isinstance(raw_processed, list):
+        known_urls = {normalize_pdf_url(u) for u in raw_processed if u}
+    else:
+        known_urls = extract_training_pdf_url_set(session_doc.get("documents"))
+
+    return sorted(new_urls - known_urls)
 
 
 def parse_utc_datetime(value: Any) -> Optional[datetime.datetime]:

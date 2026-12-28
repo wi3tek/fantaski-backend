@@ -16,6 +16,13 @@ from pymongo import ReplaceOne, UpdateOne
 from app.config import DEFAULT_HEADERS
 from app.services.scrapers.data_validation import validate_session_payload
 from app.services.scrapers.results_job_manager import generate_full_checksum
+from app.services.scrapers.schedule_window import (
+    detect_new_training_pdf_urls,
+    extract_training_pdf_url_set,
+    get_unprocessed_training_pdf_docs,
+    is_training_or_trial_pdf_doc,
+    normalize_pdf_url,
+)
 from app.services.scrapers.sync_coordinator import run_in_scraper_executor
 
 if hasattr(pymupdf, "no_recommend_layout") and callable(pymupdf.no_recommend_layout):
@@ -970,7 +977,7 @@ class PDFTrainingJobManager:
                     }
                     return self.last_result
                 query["_id"] = {"$in": filtered_ids}
-            if not force_reprocess:
+            if not force_reprocess and session_ids is None:
                 query["trainings_processed"] = {"$ne": True}
 
             if date_from:
@@ -998,6 +1005,8 @@ class PDFTrainingJobManager:
                 "hill_size_unit": 1,
                 "hillType": 1,
                 "documents": 1,
+                "trainings_processed": 1,
+                "processed_training_urls": 1,
                 "results_data.results.name": 1,
                 "results_data.results.country": 1,
                 "results_data.results.fis_code": 1,
@@ -1050,21 +1059,19 @@ class PDFTrainingJobManager:
                     doc_type = doc.get("type", "")
                     if doc_type:
                         distinct_doc_types.add(doc_type)
-                    doc_type_lower = doc_type.lower()
-                    is_training_or_trial = (
-                        ("training" in doc_type_lower or "trial" in doc_type_lower)
-                        and "start list" not in doc_type_lower
-                    )
-                    if is_training_or_trial and doc.get("url"):
-                        sessions_to_process.append((session, doc))
-                        if pid:
-                            parent_expected_counts[pid] = parent_expected_counts.get(pid, 0) + 1
 
-            # Sesje, które pasowały do zapytania, ale np. miały tylko Start Listę bez wyników PDF -> oznacz jako przetworzone
+                pending_docs = get_unprocessed_training_pdf_docs(session, force_reprocess=force_reprocess)
+                for doc in pending_docs:
+                    sessions_to_process.append((session, doc))
+                    if pid:
+                        parent_expected_counts[pid] = parent_expected_counts.get(pid, 0) + 1
+
+            # Sesje, które nie mają już żadnych nieprzetworzonych wyników PDF (np. tylko Start Lista
+            # lub wszystkie URL-e są już w processed_training_urls) -> oznacz jako przetworzone
             parent_ops_initial = [
                 UpdateOne({"_id": s["_id"]}, {"$set": {"trainings_processed": True}})
                 for s in sessions
-                if s.get("_id") and s["_id"] not in parent_expected_counts
+                if s.get("_id") and s["_id"] not in parent_expected_counts and s.get("trainings_processed") is not True
             ]
             if parent_ops_initial:
                 await db["sessions"].bulk_write(parent_ops_initial)
@@ -1107,15 +1114,14 @@ class PDFTrainingJobManager:
             semaphore = asyncio.Semaphore(1)
             parent_completed_counts: Dict[Any, int] = {}
             parent_failed_errors: Dict[Any, str] = {}
+            parent_empty_flags: Dict[Any, bool] = {}
             total_marked_parents = len(parent_ops_initial)
             parsed_reports: List[Dict[str, Any]] = []
 
             async def process_single_pdf(session, doc, client):
                 parent_id = session.get("_id")
                 doc_type = doc.get("type", "")
-                pdf_url = doc.get("url")
-                if pdf_url and "/competition-attachment/" in pdf_url and not pdf_url.lower().endswith(".pdf"):
-                    pdf_url = f"{pdf_url}.pdf"
+                pdf_url = normalize_pdf_url(doc.get("url"))
                 race_id = session.get("raceId", "UNKNOWN")
                 codex = session.get("codex", "UNKNOWN")
                 place_label = session.get("event_place") or str(race_id)
@@ -1143,7 +1149,14 @@ class PDFTrainingJobManager:
                         response = await self._download_pdf_polite(client, pdf_url)
 
                         if b"%PDF" not in response.content[:10]:
-                            return {"success": False, "ignored": True, "reason": "EMPTY", "parent_id": parent_id, "label": place_label}
+                            return {
+                                "success": False,
+                                "ignored": True,
+                                "reason": "EMPTY",
+                                "pdf_url": pdf_url,
+                                "parent_id": parent_id,
+                                "label": place_label,
+                            }
 
                         # Parsowanie PyMuPDF w dedykowanej puli SCRAPER_EXECUTOR
                         parsed = await run_in_scraper_executor(
@@ -1246,7 +1259,13 @@ class PDFTrainingJobManager:
                             if existing_session:
                                 old_checksum = existing_session.get("checksum") or generate_full_checksum(existing_session)
                                 if old_checksum == new_checksum:
-                                    return {"success": False, "ignored": True, "reason": "UNCHANGED", "parent_id": parent_id}
+                                    return {
+                                        "success": False,
+                                        "ignored": True,
+                                        "reason": "UNCHANGED",
+                                        "pdf_url": pdf_url,
+                                        "parent_id": parent_id,
+                                    }
                                 new_session_doc["previous_checksum"] = old_checksum
                                 new_session_doc["original_checksum"] = old_checksum
 
@@ -1276,11 +1295,12 @@ class PDFTrainingJobManager:
                                 "review_delete_id": review_delete_id,
                                 "bulk_op": ReplaceOne({"_id": new_session_id}, new_session_doc, upsert=True),
                                 "report": {"codex": codex, "type": doc_type, "athletes_parsed": len(enriched_athletes), "engine": used_engine},
+                                "pdf_url": pdf_url,
                                 "parent_id": parent_id,
                             }
 
                         print(f"⚠️ Pusty Plik / Brak zawodników | CODEX={codex} RACE_ID={race_id} PDF_URL={pdf_url}")
-                        return {"success": False, "ignored": True, "reason": "EMPTY", "parent_id": parent_id}
+                        return {"success": False, "ignored": True, "reason": "EMPTY", "pdf_url": pdf_url, "parent_id": parent_id}
 
                     except asyncio.CancelledError:
                         return {"stopped": True, "parent_id": parent_id}
@@ -1324,6 +1344,7 @@ class PDFTrainingJobManager:
                     chunk_review_ops = []
                     chunk_direct_ops = []
                     chunk_review_delete_ids = []
+                    chunk_processed_urls_by_parent: Dict[Any, List[str]] = {}
 
                     for fut in asyncio.as_completed(chunk_tasks):
                         res = await fut
@@ -1331,6 +1352,7 @@ class PDFTrainingJobManager:
                             continue
 
                         pid = res.get("parent_id")
+                        res_pdf_url = normalize_pdf_url(res.get("pdf_url"))
                         self.files_done += 1
 
                         if "error" in res:
@@ -1355,11 +1377,17 @@ class PDFTrainingJobManager:
                                 self.saved_to_review += 1
                                 chunk_review_ops.append(res["bulk_op"])
                             parsed_reports.append(res["report"])
+                            if pid and res_pdf_url:
+                                chunk_processed_urls_by_parent.setdefault(pid, []).append(res_pdf_url)
                         elif res.get("ignored"):
                             if res.get("reason") == "UNCHANGED":
                                 self.unchanged_files += 1
+                                if pid and res_pdf_url:
+                                    chunk_processed_urls_by_parent.setdefault(pid, []).append(res_pdf_url)
                             elif res.get("reason") == "EMPTY":
                                 self.empty_files += 1
+                                if pid:
+                                    parent_empty_flags[pid] = True
 
                         if pid:
                             parent_completed_counts[pid] = parent_completed_counts.get(pid, 0) + 1
@@ -1372,8 +1400,19 @@ class PDFTrainingJobManager:
                     if chunk_review_ops:
                         await db["sessions_review"].bulk_write(chunk_review_ops)
 
-                    # Oznacz sesje nadrzędne, dla których ukończono już wszystkie załączniki PDF
+                    # Zapisz przetworzone URL-e w processed_training_urls ($addToSet) po każdym ukończonym pliku
                     chunk_parent_ops = []
+                    for pid, url_list in chunk_processed_urls_by_parent.items():
+                        unique_urls = list(dict.fromkeys(u for u in url_list if u))
+                        if unique_urls:
+                            chunk_parent_ops.append(
+                                UpdateOne(
+                                    {"_id": pid},
+                                    {"$addToSet": {"processed_training_urls": {"$each": unique_urls}}},
+                                )
+                            )
+
+                    # Oznacz sesje nadrzędne, dla których ukończono już wszystkie aktualnie znane załączniki PDF
                     for pid, done_cnt in list(parent_completed_counts.items()):
                         if done_cnt >= parent_expected_counts.get(pid, 1):
                             if pid in parent_failed_errors:
@@ -1392,6 +1431,22 @@ class PDFTrainingJobManager:
                                         {"$set": {"trainings_processed": True, "trainings_failed": True}},
                                     )
                                 )
+                            elif pid in parent_empty_flags:
+                                chunk_parent_ops.append(
+                                    UpdateOne(
+                                        {"_id": pid},
+                                        {
+                                            "$inc": {"trainings_retry_count": 1},
+                                            "$set": {"last_training_error": "EMPTY_PDF"},
+                                        },
+                                    )
+                                )
+                                chunk_parent_ops.append(
+                                    UpdateOne(
+                                        {"_id": pid, "trainings_retry_count": {"$gte": 2}},
+                                        {"$set": {"trainings_processed": True}},
+                                    )
+                                )
                             else:
                                 chunk_parent_ops.append(
                                     UpdateOne({"_id": pid}, {"$set": {"trainings_processed": True}})
@@ -1399,6 +1454,7 @@ class PDFTrainingJobManager:
                             total_marked_parents += 1
                             parent_completed_counts.pop(pid, None)
                             parent_failed_errors.pop(pid, None)
+                            parent_empty_flags.pop(pid, None)
 
                     if chunk_parent_ops:
                         await db["sessions"].bulk_write(chunk_parent_ops)

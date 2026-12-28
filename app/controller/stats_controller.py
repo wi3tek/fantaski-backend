@@ -2,6 +2,7 @@
 import asyncio
 import datetime
 import re
+import unicodedata
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from typing import Optional
@@ -18,7 +19,7 @@ from app.infrastructure.cache import clear_cache, get_cached_value, set_cached_v
 from app.services.prediction.retrain_state import mark_model_needs_retrain
 from app.services.scrapers.event_scraper import fetch_event_details, is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race
-from app.services.scrapers.live_results_service import get_live_results_snapshot
+from app.services.scrapers.live_results_service import get_live_results_snapshot, get_live_status
 from app.config import settings
 from app.services.scrapers.github_dispatch import trigger_github_sync_worker
 from app.services.scrapers.results_job_manager import save_scraped_events_to_db
@@ -37,6 +38,7 @@ from app.services.draft_service import (
     _tournament_default_bounds,
     notify_season_started_for_session,
 )
+from app.services.season_utils import get_current_fis_season_code
 
 router = APIRouter(
     prefix="/stats",
@@ -336,7 +338,7 @@ async def refresh_single_session(
 
 
 class EventRefreshRequest(BaseModel):
-    season: str = "2027"
+    season: str = Field(default_factory=get_current_fis_season_code)
     category_code: str = "WC"
     place: Optional[str] = None
     country: Optional[str] = None
@@ -376,7 +378,7 @@ async def refresh_weekend_event(
     pending_pdf_count = 0
     try:
         db = request.app.database
-        clean_season = str(payload.season or "2027").strip()
+        clean_season = str(payload.season or get_current_fis_season_code()).strip()
         clean_cat = str(payload.category_code or "WC").strip().upper()
 
         ind_list, team_list = await asyncio.gather(
@@ -462,16 +464,695 @@ async def refresh_weekend_event(
     }
 
 
+def _norm_weekend_text(value: Optional[str]) -> str:
+    txt = str(value or "").strip().lower()
+    if not txt:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", txt)
+    ascii_txt = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", ascii_txt).strip()
+
+
+def _parse_iso_date_safe(value: Optional[str]) -> Optional[datetime.date]:
+    if not value:
+        return None
+    raw = str(value).strip()[:10]
+    try:
+        return datetime.date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _safe_float(value) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip().replace(",", ".")
+    if not s or s.lower() in {"nan", "none", "null", "-", "—", "dns", "dsq", "dnf"}:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _safe_int(value) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    s = str(value).strip()
+    if not s:
+        return None
+    m = re.match(r"^-?\d+", s)
+    if not m:
+        return None
+    try:
+        return int(m.group(0))
+    except ValueError:
+        return None
+
+
+def _effective_session_results_status(doc: dict, has_results: bool) -> str:
+    is_canc = bool(doc.get("is_cancelled") is True or (doc.get("results_data") or {}).get("is_cancelled") is True)
+    if is_canc and not has_results:
+        return "CANCELLED"
+    raw = str(doc.get("results_status") or "").strip().upper()
+    if raw in {"OFFICIAL", "PROVISIONAL", "CANCELLED", "PENDING"}:
+        if raw == "PENDING" and has_results:
+            return "OFFICIAL"
+        return raw
+    return "OFFICIAL" if has_results else "PENDING"
+
+
+def _session_type_norm(doc: dict) -> str:
+    st = str(doc.get("session_type") or "").strip().upper()
+    sid = str(doc.get("_id") or "").upper()
+    if st in {"QUA", "QUALIFICATION"}:
+        return "QUA"
+    if st == "TRAINING" or sid.endswith("_TRAINING"):
+        return "TRAINING"
+    if st == "TRIAL" or sid.endswith("_TRIAL"):
+        return "TRIAL"
+    if st == "COMPETITION":
+        return "COMPETITION"
+    return st or "OTHER"
+
+
+def _session_sort_key(doc: dict) -> tuple:
+    st = _session_type_norm(doc)
+    type_order = {"TRAINING": 1, "TRIAL": 2, "QUA": 3, "COMPETITION": 4}.get(st, 5)
+    date_str = str(doc.get("date") or "")[:10] or "9999-99-99"
+    time_raw = str(doc.get("time") or "").strip()
+    # Sesje PDF treningowe/próbne często dziedziczą datę i godzinę sesji nadrzędnej —
+    # sortowanie po typie przed godziną w przypadku braku godziny lub identycznej godziny
+    # gwarantuje kolejność: T1..Tn -> Trial -> QUA -> Konkurs.
+    time_norm = time_raw[:5] if re.match(r"^\d{1,2}:\d{2}", time_raw) else ""
+    if time_norm and len(time_norm) == 4:
+        time_norm = "0" + time_norm
+    phase_bucket = 0 if st in {"TRAINING", "TRIAL"} else 1
+    fallback_time = {1: "00:00", 2: "01:00", 3: "12:00", 4: "18:00"}.get(type_order, "23:59")
+    return (date_str, phase_bucket, time_norm or fallback_time, type_order, str(doc.get("title") or ""))
+
+
+def _extract_session_weather(doc: dict) -> Optional[dict]:
+    w = doc.get("weather")
+    if not isinstance(w, dict) or not w:
+        w = (doc.get("results_data") or {}).get("weather")
+    if not isinstance(w, dict) or not w:
+        return None
+    cleaned = {k: v for k, v in w.items() if v is not None and str(v).strip() != ""}
+    return cleaned or None
+
+
+def _extract_athlete_jumps(row: dict) -> list[dict]:
+    raw_jumps = row.get("jumps")
+    out: list[dict] = []
+    if isinstance(raw_jumps, list) and len(raw_jumps) > 0:
+        for idx, j in enumerate(raw_jumps, start=1):
+            if not isinstance(j, dict):
+                continue
+            rnd_raw = j.get("round")
+            rnd_val = _safe_int(rnd_raw) if rnd_raw is not None else idx
+            if rnd_val is None:
+                rnd_val = idx
+            jump_obj: dict = {
+                "round": rnd_val,
+                "distance": _safe_float(j.get("distance")),
+                "points": _safe_float(j.get("points")),
+                "rank": _safe_int(j.get("rank")),
+                "status": str(j.get("status") or "").strip() or None,
+            }
+            for tk in ("speed", "wind", "wind_comp", "gate", "gate_comp"):
+                val = j.get(tk)
+                if val is not None and str(val).strip() != "":
+                    if tk == "gate":
+                        jump_obj[tk] = val
+                    else:
+                        fval = _safe_float(val)
+                        jump_obj[tk] = fval if fval is not None else val
+            out.append(jump_obj)
+        return out
+
+    # Fallback dla starszych dokumentów zawierających tylko listę distances
+    raw_dists = row.get("distances")
+    if isinstance(raw_dists, list) and len(raw_dists) > 0:
+        for idx, d in enumerate(raw_dists, start=1):
+            out.append({
+                "round": idx,
+                "distance": _safe_float(d),
+                "points": None,
+                "rank": None,
+                "status": None,
+            })
+    return out
+
+
+def _dedup_weekend_docs(docs: list[dict]) -> list[dict]:
+    deduped: dict = {}
+    for doc in docs:
+        doc["_id"] = str(doc["_id"])
+        has_res = bool((doc.get("results_data") or {}).get("results"))
+        dkey = _dedup_session_key(doc)
+        prev = deduped.get(dkey)
+        if prev is None:
+            deduped[dkey] = doc
+        else:
+            prev_has = bool((prev.get("results_data") or {}).get("results"))
+            prev_off = 1 if str(prev.get("results_status") or "").upper() == "OFFICIAL" else 0
+            curr_off = 1 if str(doc.get("results_status") or "").upper() == "OFFICIAL" else 0
+            prev_score = (1 if prev_has else 0, prev_off, str(prev.get("last_checked") or ""))
+            curr_score = (1 if has_res else 0, curr_off, str(doc.get("last_checked") or ""))
+            if curr_score > prev_score:
+                deduped[dkey] = doc
+    return list(deduped.values())
+
+
+@router.get("/weekend/{event_key}/summary")
+@limiter.limit("60/minute")
+async def get_weekend_summary(
+    request: Request,
+    event_key: str,
+    category: Optional[str] = Query(default=None),
+):
+    """
+    Zwraca zbiorczą tabelę wszystkich serii weekendu (Trening 1..N, Seria próbna,
+    Kwalifikacje, Konkurs 1..N: S1, S2, Suma, Pkt PŚ) z pełną kompatybilnością wsteczną.
+    Dołącza również sesje TRAINING/TRIAL mające event_id=None poprzez raceId lub
+    (ta sama miejscowość + okno dat [min_date - 1d, max_date + 1d]).
+    """
+    raw_key = str(event_key or "").strip()
+    if not raw_key:
+        raise HTTPException(status_code=400, detail="Brak identyfikatora weekendu.")
+
+    clean_cat_filter = str(category or "").strip().upper() or None
+    cache_key = f"weekend_summary_v1_{raw_key}_{clean_cat_filter or 'ALL'}"
+    cached = get_cached_value("medium", cache_key)
+    if cached is not None:
+        return cached
+
+    db = request.app.database
+    proj = {
+        "_id": 1,
+        "title": 1,
+        "date": 1,
+        "time": 1,
+        "event_id": 1,
+        "event_place": 1,
+        "event_country": 1,
+        "category_code": 1,
+        "session_type": 1,
+        "hillType": 1,
+        "hillSize": 1,
+        "season": 1,
+        "raceId": 1,
+        "codex": 1,
+        "raceUrl": 1,
+        "gender": 1,
+        "is_cancelled": 1,
+        "results_status": 1,
+        "results_source": 1,
+        "last_checked": 1,
+        "weather": 1,
+        "results_data": 1,
+    }
+
+    primary_docs: list[dict] = []
+    ev_candidate = raw_key[3:] if raw_key.lower().startswith("ev_") else raw_key
+
+    # 1. Próba dopasowania po event_id (lub fallback place__date)
+    if "__" in raw_key:
+        place_part, date_part = raw_key.split("__", 1)
+        place_clean = place_part.replace("_", " ").strip()
+        ref_date = _parse_iso_date_safe(date_part)
+        fb_query: dict = {}
+        if place_clean:
+            fb_query["event_place"] = {"$regex": f"^{re.escape(place_clean)}$", "$options": "i"}
+        if clean_cat_filter:
+            fb_query["category_code"] = clean_cat_filter
+        if ref_date:
+            fb_query["date"] = {
+                "$gte": (ref_date - datetime.timedelta(days=3)).isoformat(),
+                "$lte": (ref_date + datetime.timedelta(days=3)).isoformat(),
+            }
+        if fb_query:
+            primary_docs = await db["sessions"].find(fb_query, proj).to_list(length=100)
+            # Jeśli którakolwiek sesja ma event_id, rozszerz o pełen event_id
+            found_ev_ids = list({str(d.get("event_id")).strip() for d in primary_docs if d.get("event_id")})
+            if found_ev_ids:
+                ev_variants: list = []
+                for fid in found_ev_ids:
+                    ev_variants.append(fid)
+                    if fid.isdigit():
+                        ev_variants.append(int(fid))
+                extra_ev = await db["sessions"].find({"event_id": {"$in": ev_variants}}, proj).to_list(length=100)
+                primary_docs.extend(extra_ev)
+    else:
+        ev_variants = [ev_candidate]
+        if ev_candidate.isdigit():
+            ev_variants.append(int(ev_candidate))
+        primary_docs = await db["sessions"].find({"event_id": {"$in": ev_variants}}, proj).to_list(length=100)
+
+    if not primary_docs:
+        raise HTTPException(status_code=404, detail="Nie znaleziono sesji dla wskazanego weekendu.")
+
+    # 2. Dołączanie sesji TRAINING / TRIAL (często mają event_id=None w MongoDB!)
+    race_ids = list({str(d.get("raceId")).strip() for d in primary_docs if d.get("raceId")})
+    places_raw = list({str(d.get("event_place") or "").strip() for d in primary_docs if d.get("event_place")})
+    parsed_dates = [dt for dt in (_parse_iso_date_safe(d.get("date")) for d in primary_docs) if dt is not None]
+    seasons = list({str(d.get("season")).strip() for d in primary_docs if d.get("season")})
+
+    or_clauses: list[dict] = []
+    if race_ids:
+        or_clauses.append({"raceId": {"$in": race_ids}})
+    if places_raw and parsed_dates:
+        win_min = (min(parsed_dates) - datetime.timedelta(days=1)).isoformat()
+        win_max = (max(parsed_dates) + datetime.timedelta(days=1)).isoformat()
+        for pl_name in places_raw:
+            place_clause: dict = {
+                "event_place": {"$regex": f"^{re.escape(pl_name)}$", "$options": "i"},
+                "date": {"$gte": win_min, "$lte": win_max},
+            }
+            if seasons:
+                s_vals: list = []
+                for sv in seasons:
+                    s_vals.append(sv)
+                    if sv.isdigit():
+                        s_vals.append(int(sv))
+                place_clause["season"] = {"$in": s_vals}
+            or_clauses.append(place_clause)
+
+    extra_training_docs: list[dict] = []
+    if or_clauses:
+        tr_query = {
+            "$and": [
+                {
+                    "$or": [
+                        {"session_type": {"$regex": "^(TRAINING|TRIAL)$", "$options": "i"}},
+                        {"_id": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                    ]
+                },
+                {"$or": or_clauses},
+            ]
+        }
+        extra_training_docs = await db["sessions"].find(tr_query, proj).to_list(length=100)
+
+    all_docs_by_id: dict[str, dict] = {}
+    for d in primary_docs + extra_training_docs:
+        all_docs_by_id[str(d["_id"])] = d
+
+    deduped_docs = _dedup_weekend_docs(list(all_docs_by_id.values()))
+    deduped_docs.sort(key=_session_sort_key)
+
+    # Metadane weekendu
+    meta_doc = next((d for d in deduped_docs if _session_type_norm(d) == "COMPETITION"), deduped_docs[0])
+    place_out = str(meta_doc.get("event_place") or "").strip()
+    country_out = str(meta_doc.get("event_country") or "").strip().upper()
+    season_out = str(meta_doc.get("season") or "").strip()
+    category_out = str(meta_doc.get("category_code") or "").strip().upper()
+    resolved_ev_id = next((str(d.get("event_id")).strip() for d in deduped_docs if d.get("event_id")), None)
+    all_dates = sorted({str(d.get("date") or "")[:10] for d in deduped_docs if d.get("date")})
+    min_date_str = all_dates[0] if all_dates else ""
+    max_date_str = all_dates[-1] if all_dates else min_date_str
+
+    # Budowanie kolumn i mapowanie wyników zawodników
+    columns: list[dict] = []
+    pending_sessions: list[dict] = []
+    athletes_map: dict[str, dict] = {}
+
+    training_counter = 0
+    trial_counter = 0
+    qua_counter = 0
+    comp_counter = 0
+
+    def _get_or_create_athlete(row: dict) -> tuple[str, dict]:
+        fis_raw = row.get("fis_code")
+        fis_str = str(fis_raw).strip() if fis_raw is not None and str(fis_raw).strip() != "" else None
+        name_raw = str(row.get("name") or "").strip()
+        country_raw = str(row.get("country") or "").strip().upper()
+        ath_key = f"fis_{fis_str}" if fis_str else f"nc_{_norm_weekend_text(name_raw)}__{country_raw}"
+        existing = athletes_map.get(ath_key)
+        if existing is not None:
+            if not existing.get("country") and country_raw:
+                existing["country"] = country_raw
+            if not existing.get("fis_code") and fis_str:
+                existing["fis_code"] = _safe_int(fis_str) if fis_str.isdigit() else fis_str
+            return ath_key, existing
+
+        new_entry = {
+            "key": ath_key,
+            "fis_code": (_safe_int(fis_str) if fis_str and fis_str.isdigit() else fis_str),
+            "name": name_raw,
+            "country": country_raw,
+            "cells": {},
+            "weekend_wc_points": 0.0,
+            "best_total_points": None,
+            "best_comp_points": None,
+            "best_any_points": None,
+            "best_rank": None,
+            "best_comp_rank": None,
+            "best_distance": None,
+            "comp_count": 0,
+            "jump_count": 0,
+        }
+        athletes_map[ath_key] = new_entry
+        return ath_key, new_entry
+
+    for doc in deduped_docs:
+        sid = str(doc["_id"])
+        st = _session_type_norm(doc)
+        res_list = (doc.get("results_data") or {}).get("results") or []
+        has_results = isinstance(res_list, list) and len(res_list) > 0
+        eff_status = _effective_session_results_status(doc, has_results)
+        weather = _extract_session_weather(doc)
+        sess_meta = {
+            "session_id": sid,
+            "title": str(doc.get("title") or "").strip(),
+            "session_type": st,
+            "date": str(doc.get("date") or "")[:10],
+            "time": str(doc.get("time") or "").strip() or None,
+            "hill_size": doc.get("hillSize"),
+            "hill_type": doc.get("hillType"),
+            "results_status": eff_status,
+            "results_source": doc.get("results_source"),
+            "race_url": doc.get("raceUrl"),
+            "weather": weather,
+        }
+
+        if not has_results:
+            pending_sessions.append(sess_meta)
+            continue
+
+        # Wykryj rundy obecne w tej sesji
+        rows_with_jumps = [(row, _extract_athlete_jumps(row)) for row in res_list if isinstance(row, dict)]
+        max_rounds = max((len(js) for _, js in rows_with_jumps), default=1)
+        if max_rounds < 1:
+            max_rounds = 1
+
+        if st == "TRAINING":
+            group_key = f"grp_tr_{sid}"
+            for r_idx in range(1, max_rounds + 1):
+                training_counter += 1
+                col_key = f"T{training_counter}"
+                columns.append({
+                    "key": col_key,
+                    "label": col_key,
+                    "group_key": group_key,
+                    "group_type": "TRAINING",
+                    "group_index": training_counter,
+                    "sub_type": "jump",
+                    "round_index": r_idx,
+                    **sess_meta,
+                })
+                for row, jumps in rows_with_jumps:
+                    _, ath = _get_or_create_athlete(row)
+                    j = jumps[r_idx - 1] if r_idx - 1 < len(jumps) else None
+                    if j is None:
+                        continue
+                    dist = j.get("distance")
+                    pts = j.get("points")
+                    cell = {**j, "session_id": sid, "type": "jump"}
+                    if cell.get("status") is None and row.get("status"):
+                        cell["status"] = str(row.get("status")).strip() or None
+                    ath["cells"][col_key] = cell
+                    if dist is not None and dist > 0:
+                        ath["jump_count"] += 1
+                        if ath["best_distance"] is None or dist > ath["best_distance"]:
+                            ath["best_distance"] = dist
+                    if pts is not None and (ath["best_any_points"] is None or pts > ath["best_any_points"]):
+                        ath["best_any_points"] = pts
+
+        elif st == "TRIAL":
+            group_key = f"grp_trial_{sid}"
+            for r_idx in range(1, max_rounds + 1):
+                trial_counter += 1
+                col_key = f"TRIAL_{trial_counter}"
+                lbl = "Trial" if (trial_counter == 1 and max_rounds == 1) else f"Trial {trial_counter}"
+                columns.append({
+                    "key": col_key,
+                    "label": lbl,
+                    "group_key": group_key,
+                    "group_type": "TRIAL",
+                    "group_index": trial_counter,
+                    "sub_type": "jump",
+                    "round_index": r_idx,
+                    **sess_meta,
+                })
+                for row, jumps in rows_with_jumps:
+                    _, ath = _get_or_create_athlete(row)
+                    j = jumps[r_idx - 1] if r_idx - 1 < len(jumps) else None
+                    if j is None:
+                        continue
+                    dist = j.get("distance")
+                    pts = j.get("points")
+                    cell = {**j, "session_id": sid, "type": "jump"}
+                    if cell.get("status") is None and row.get("status"):
+                        cell["status"] = str(row.get("status")).strip() or None
+                    ath["cells"][col_key] = cell
+                    if dist is not None and dist > 0:
+                        ath["jump_count"] += 1
+                        if ath["best_distance"] is None or dist > ath["best_distance"]:
+                            ath["best_distance"] = dist
+                    if pts is not None and (ath["best_any_points"] is None or pts > ath["best_any_points"]):
+                        ath["best_any_points"] = pts
+
+        elif st == "QUA":
+            qua_counter += 1
+            group_key = f"grp_qua_{sid}"
+            col_key = f"QUA_{qua_counter}"
+            columns.append({
+                "key": col_key,
+                "label": "QUA" if qua_counter == 1 else f"Q{qua_counter}",
+                "group_key": group_key,
+                "group_type": "QUA",
+                "group_index": qua_counter,
+                "sub_type": "jump",
+                "round_index": 1,
+                **sess_meta,
+            })
+            for row, jumps in rows_with_jumps:
+                _, ath = _get_or_create_athlete(row)
+                j = jumps[0] if jumps else None
+                tot_pts = _safe_float(row.get("total_points"))
+                rk = _safe_int(row.get("rank"))
+                row_status = str(row.get("status") or "").strip() or None
+                if j is not None:
+                    cell = {**j, "session_id": sid, "type": "jump"}
+                    if cell.get("points") is None and tot_pts is not None:
+                        cell["points"] = tot_pts
+                    if cell.get("rank") is None and rk is not None:
+                        cell["rank"] = rk
+                    if cell.get("status") is None and row_status:
+                        cell["status"] = row_status
+                elif tot_pts is not None or rk is not None or row_status:
+                    cell = {
+                        "session_id": sid,
+                        "type": "jump",
+                        "round": 1,
+                        "distance": None,
+                        "points": tot_pts,
+                        "rank": rk,
+                        "status": row_status,
+                    }
+                else:
+                    continue
+                ath["cells"][col_key] = cell
+                dist = cell.get("distance")
+                pts = cell.get("points")
+                if dist is not None and dist > 0:
+                    ath["jump_count"] += 1
+                    if ath["best_distance"] is None or dist > ath["best_distance"]:
+                        ath["best_distance"] = dist
+                if pts is not None and (ath["best_any_points"] is None or pts > ath["best_any_points"]):
+                    ath["best_any_points"] = pts
+                if rk is not None and rk > 0 and (ath["best_rank"] is None or rk < ath["best_rank"]):
+                    ath["best_rank"] = rk
+
+        else:
+            # COMPETITION (lub inny typ konkursowy)
+            comp_counter += 1
+            group_key = f"grp_comp_{sid}"
+            for r_idx in range(1, max_rounds + 1):
+                col_key = f"C{comp_counter}_S{r_idx}"
+                columns.append({
+                    "key": col_key,
+                    "label": f"S{r_idx}",
+                    "group_key": group_key,
+                    "group_type": "COMPETITION",
+                    "group_index": comp_counter,
+                    "sub_type": "jump",
+                    "round_index": r_idx,
+                    **sess_meta,
+                })
+                for row, jumps in rows_with_jumps:
+                    _, ath = _get_or_create_athlete(row)
+                    j = jumps[r_idx - 1] if r_idx - 1 < len(jumps) else None
+                    if j is None:
+                        continue
+                    cell = {**j, "session_id": sid, "type": "jump"}
+                    if cell.get("status") is None and row.get("status"):
+                        cell["status"] = str(row.get("status")).strip() or None
+                    ath["cells"][col_key] = cell
+                    dist = cell.get("distance")
+                    pts = cell.get("points")
+                    if dist is not None and dist > 0:
+                        ath["jump_count"] += 1
+                        if ath["best_distance"] is None or dist > ath["best_distance"]:
+                            ath["best_distance"] = dist
+                    if pts is not None and (ath["best_any_points"] is None or pts > ath["best_any_points"]):
+                        ath["best_any_points"] = pts
+
+            tot_key = f"C{comp_counter}_TOTAL"
+            columns.append({
+                "key": tot_key,
+                "label": "Suma",
+                "group_key": group_key,
+                "group_type": "COMPETITION",
+                "group_index": comp_counter,
+                "sub_type": "total",
+                **sess_meta,
+            })
+
+            wc_key = f"C{comp_counter}_WC"
+            columns.append({
+                "key": wc_key,
+                "label": "Pkt PŚ",
+                "group_key": group_key,
+                "group_type": "COMPETITION",
+                "group_index": comp_counter,
+                "sub_type": "wc_pts",
+                **sess_meta,
+            })
+
+            for row, _ in rows_with_jumps:
+                _, ath = _get_or_create_athlete(row)
+                tot_pts = _safe_float(row.get("total_points"))
+                comp_pts = _safe_float(row.get("competition_points"))
+                if comp_pts is None:
+                    comp_pts = 0.0
+                rk = _safe_int(row.get("rank"))
+                row_status = str(row.get("status") or "").strip() or None
+                ath["cells"][tot_key] = {
+                    "session_id": sid,
+                    "type": "total",
+                    "points": tot_pts,
+                    "rank": rk,
+                    "status": row_status,
+                }
+                ath["cells"][wc_key] = {
+                    "session_id": sid,
+                    "type": "wc_pts",
+                    "points": comp_pts,
+                    "rank": rk,
+                    "status": row_status,
+                }
+                ath["comp_count"] += 1
+                ath["weekend_wc_points"] = round(ath["weekend_wc_points"] + comp_pts, 2)
+                if tot_pts is not None:
+                    if ath["best_comp_points"] is None or tot_pts > ath["best_comp_points"]:
+                        ath["best_comp_points"] = tot_pts
+                    if ath["best_any_points"] is None or tot_pts > ath["best_any_points"]:
+                        ath["best_any_points"] = tot_pts
+                if rk is not None and rk > 0:
+                    if ath["best_comp_rank"] is None or rk < ath["best_comp_rank"]:
+                        ath["best_comp_rank"] = rk
+                    if ath["best_rank"] is None or rk < ath["best_rank"]:
+                        ath["best_rank"] = rk
+
+    # Sortowanie zawodników: suma pkt PŚ weekendu -> najlepsza nota konkursu/sesji -> najlepsze miejsce -> najdłuższy skok -> nazwisko
+    athletes_out = list(athletes_map.values())
+    for a in athletes_out:
+        a["best_total_points"] = a["best_comp_points"] if a["best_comp_points"] is not None else a["best_any_points"]
+        a["best_rank"] = a["best_comp_rank"] if a["best_comp_rank"] is not None else a["best_rank"]
+        a.pop("best_comp_points", None)
+        a.pop("best_any_points", None)
+        a.pop("best_comp_rank", None)
+
+    athletes_out.sort(
+        key=lambda a: (
+            -(a.get("weekend_wc_points") or 0.0),
+            0 if a.get("best_total_points") is not None else 1,
+            -(a.get("best_total_points") or 0.0),
+            0 if a.get("best_rank") is not None else 1,
+            a.get("best_rank") or 9999,
+            0 if a.get("best_distance") is not None else 1,
+            -(a.get("best_distance") or 0.0),
+            _norm_weekend_text(a.get("name")),
+        )
+    )
+
+    # Normalizacja etykiet jeśli była dokładnie 1 sesja Trial / 1 QUA itp.
+    # (np. gdy były 2 sesje Trial z 1 rundą -> "Trial 1", "Trial 2")
+    if trial_counter > 1:
+        t_idx = 0
+        for col in columns:
+            if col["group_type"] == "TRIAL":
+                t_idx += 1
+                col["label"] = f"Trial {t_idx}"
+
+    # Jeśli były 2 kwalifikacje, ujednolić pierwszą z "QUA" na "Q1"
+    if qua_counter > 1:
+        q_idx = 0
+        for col in columns:
+            if col["group_type"] == "QUA":
+                q_idx += 1
+                col["label"] = f"Q{q_idx}"
+
+    date_range_label = (
+        f"{min_date_str} – {max_date_str}" if (min_date_str and max_date_str and min_date_str != max_date_str) else min_date_str
+    )
+
+    payload = {
+        "event_key": raw_key,
+        "event_id": resolved_ev_id,
+        "place": place_out,
+        "country": country_out,
+        "season": season_out,
+        "category_code": category_out,
+        "date_range": {
+            "min": min_date_str,
+            "max": max_date_str,
+            "label": date_range_label,
+        },
+        "competitions_count": comp_counter,
+        "sessions_count": len(deduped_docs),
+        "columns": columns,
+        "pending_sessions": pending_sessions,
+        "athletes": athletes_out,
+    }
+    set_cached_value("medium", cache_key, payload)
+    return payload
+
+
+@router.get("/live-status")
+@limiter.limit("60/minute")
+async def get_live_status_endpoint(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """Lekki status LIVE dla menu (cache 30 s, wyłącznie dla zalogowanych)."""
+    db = request.app.database
+    return await get_live_status(db)
+
+
 @router.get("/live-results")
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 async def get_live_results_endpoint(
     request: Request,
     session_id: Optional[str] = Query(default=None),
-    live_url: Optional[str] = Query(default=None),
+    codex_override: Optional[str] = Query(default=None),
+    user: dict = Depends(get_current_user),
 ):
-    """Punkt wejścia dla wyników LIVE z dedykowanego URL FIS (gotowy na podpięcie korelacji)."""
+    """Zwraca znormalizowany snapshot wyników LIVE z prywatnego proxy (bez źródłowych URL-i)."""
+    if codex_override is not None and str(codex_override).strip() != "":
+        if str(user.get("role") or "").strip().upper() != Role.ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Parametr codex_override jest dostępny wyłącznie dla administratora.",
+            )
     db = request.app.database
-    return await get_live_results_snapshot(db, live_url=live_url, session_id=session_id)
+    return await get_live_results_snapshot(db, session_id=session_id, codex_override=codex_override)
 
 
 # Dodaj na górze pliku, jeśli brakuje
@@ -517,7 +1198,7 @@ async def get_athletes_with_prices(
     # Filtrujemy tylko aktywnych zawodników, którzy mają ustaloną cenę > 0
     cursor = db["athletes"].find(
         {"price": {"$exists": True, "$gt": 0}, "isDisabled": False},
-        {"full_name": 1, "fis_code": 1, "price": 1, "_id": 0}
+        {"full_name": 1, "fis_code": 1, "price": 1, "price_updated_at": 1, "_id": 0}
     ).sort("price", -1)
 
     athletes = await cursor.to_list(length=1000)
@@ -526,7 +1207,8 @@ async def get_athletes_with_prices(
         {
             "name": a.get("full_name"),
             "fis_code": a.get("fis_code"),
-            "price": a.get("price")
+            "price": a.get("price"),
+            "price_updated_at": a.get("price_updated_at"),
         } for a in athletes
     ]
     set_cached_value("short", "athletes_with_prices", result)
@@ -537,14 +1219,14 @@ async def get_athletes_with_prices(
 @limiter.limit("30/minute")
 async def get_fis_season_calendar(
     request: Request,
-    season: str = Query(default="2027"),
+    season: Optional[str] = Query(default=None),
     category: str = Query(default="WC"),
 ):
     """
     Pobiera oficjalny kalendarz FIS na wskazany sezon i kategorię (np. Puchar Świata 2026/27),
     oznacza turnieje (TCS / Raw Air / Planica 7) oraz sprawdza, które przystanki mają już sesje w bazie.
     """
-    clean_season = season.strip()
+    clean_season = str(season or get_current_fis_season_code()).strip()
     clean_cat = category.strip().upper()
     cache_key = f"fis_calendar_v3_{clean_season}_{clean_cat}"
     cached = get_cached_value("medium", cache_key)

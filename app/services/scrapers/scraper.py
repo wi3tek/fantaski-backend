@@ -2,9 +2,12 @@ import httpx
 from bs4 import BeautifulSoup
 from app import config
 from app.services.scrapers.http_client import safe_get
+from app.services.season_utils import get_current_fis_season_code
 
 
-def fetch_fis_calendar(seasoncode="2026", categorycode="WC", gendercode="M", seasonmonth="X-2026", **kwargs):
+def fetch_fis_calendar(seasoncode=None, categorycode="WC", gendercode="M", seasonmonth=None, **kwargs):
+    resolved_season = str(seasoncode or get_current_fis_season_code())
+    resolved_seasonmonth = f"X-{resolved_season}" if seasonmonth is None else seasonmonth
     # 1. Czysty adres bazowy (bez podwójnych ukośników)
     endpoint = "ski-jumping/calendar-results.html"
     base_url = config.FIS_BASE_URL.rstrip("/") + "/" + endpoint
@@ -13,14 +16,14 @@ def fetch_fis_calendar(seasoncode="2026", categorycode="WC", gendercode="M", sea
         "eventselection": "results",
         "place": "",
         "sectorcode": "JP",  # JP = Ski Jumping
-        "seasoncode": seasoncode,
+        "seasoncode": resolved_season,
         "categorycode": categorycode,  # WC = World Cup, CO = Continental Cup itd.
         "disciplinecode": "",
         "gendercode": gendercode,  # M = Men, W = Women
         "racedate": "",
         "racecodex": "",
         "nationcode": "",
-        "seasonmonth": seasonmonth,
+        "seasonmonth": resolved_seasonmonth,
         "saveselection": "-1",
         "seasonselection": ""
     }

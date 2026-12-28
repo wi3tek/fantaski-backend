@@ -1,10 +1,12 @@
 import asyncio
+import copy
 import datetime
 import hashlib
 import json
 import logging
+import re
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo import UpdateOne
@@ -33,15 +35,237 @@ CHECKSUM_IGNORED_KEYS = {
     "event_id",
     "auto_refresh_exhausted",
     "trainings_processed",
+    "processed_training_urls",
     "trainings_retry_count",
     "trainings_failed",
     "last_training_error",
     "results_status",
+    "results_source",
     "results_first_seen_at",
     "results_verified_at",
     "anomaly_flags",
+    "live_diff_summary",
     "previous_checksum",
 }
+
+_LIVE_TELEMETRY_KEYS = ("speed", "wind", "wind_comp", "gate", "gate_comp")
+_CORE_ATHLETE_FIELDS = ("rank", "status", "total_points", "competition_points")
+_CORE_JUMP_FIELDS = ("distance", "points", "rank")
+
+
+def _norm_athlete_key(row: Dict[str, Any]) -> Optional[Tuple[str, ...]]:
+    fc_raw = row.get("fis_code")
+    if fc_raw is not None:
+        fc = str(fc_raw).strip()
+        if fc:
+            return ("fis", str(int(fc)) if fc.isdigit() else fc.upper())
+    name = re.sub(r"\s+", " ", re.sub(r"[^A-Z\s]", " ", str(row.get("name") or "").upper())).strip()
+    country = str(row.get("country") or "").strip().upper()
+    if name:
+        return ("nc", name, country)
+    return None
+
+
+def _norm_round_key(raw_round: Any) -> str:
+    text = str(raw_round if raw_round is not None else "").strip().lower()
+    if not text:
+        return ""
+    if text in {"r1", "round 1", "round1", "1"}:
+        return "1"
+    if text in {"r2", "round 2", "round2", "2"}:
+        return "2"
+    if text in {"r3", "round 3", "round3", "3"}:
+        return "3"
+    if text in {"r4", "round 4", "round4", "4"}:
+        return "4"
+    if text in {"q", "q1", "qua", "qualification"}:
+        return "q"
+    if text in {"tr", "trial"}:
+        return "tr"
+    m_train = re.search(r"^(?:t|training\s*)(\d)$", text)
+    if m_train:
+        return f"t{m_train.group(1)}"
+    return text
+
+
+def _norm_rank_val(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    m = re.match(r"^[=*#]*\s*(\d+)", str(val).strip())
+    return int(m.group(1)) if m else None
+
+
+def _norm_float_val(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        return round(float(val), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def _norm_status_val(val: Any) -> str:
+    text = str(val or "").strip().upper()
+    if not text or text in {"OK", "FINISHED"}:
+        return "OK"
+    if text in {"DQ", "DISQ", "DISQUALIFIED", "DSQ"}:
+        return "DSQ"
+    if text in {"DNS", "DID NOT START"}:
+        return "DNS"
+    if text in {"DNF", "DID NOT FINISH"}:
+        return "DNF"
+    return text
+
+
+def _pair_jumps(live_jumps: list, fis_jumps: list) -> List[Tuple[str, Optional[dict], Optional[dict]]]:
+    live_list = [j for j in (live_jumps or []) if isinstance(j, dict)]
+    fis_list = [j for j in (fis_jumps or []) if isinstance(j, dict)]
+    if not live_list and not fis_list:
+        return []
+
+    live_by_r = {_norm_round_key(j.get("round") or idx): j for idx, j in enumerate(live_list, start=1)}
+    fis_by_r = {_norm_round_key(j.get("round") or idx): j for idx, j in enumerate(fis_list, start=1)}
+
+    # Jednorundowa sesja, gdzie LIVE ma np. round="q"/"t1", a FIS ma round=1
+    if len(live_list) == 1 and len(fis_list) == 1 and set(live_by_r.keys()) != set(fis_by_r.keys()):
+        r_label = next(iter(fis_by_r.keys())) or next(iter(live_by_r.keys())) or "1"
+        return [(r_label, live_list[0], fis_list[0])]
+
+    all_keys = list(dict.fromkeys(list(live_by_r.keys()) + list(fis_by_r.keys())))
+    return [(rk, live_by_r.get(rk), fis_by_r.get(rk)) for rk in all_keys]
+
+
+def compare_core_results(live_results: list, fis_results: list) -> List[Dict[str, Any]]:
+    """
+    Porównuje wyłącznie pola merytoryczne wyników LIVE vs oficjalny FIS:
+    - per zawodnik: rank, status, total_points, competition_points
+    - per skok: distance, points, rank
+    IGNORUJE opcjonalną telemetrię LIVE (speed, wind, wind_comp, gate, gate_comp).
+    """
+    diffs: List[Dict[str, Any]] = []
+    live_map: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+    fis_map: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+
+    for row in live_results or []:
+        if isinstance(row, dict):
+            key = _norm_athlete_key(row)
+            if key is not None:
+                live_map[key] = row
+    for row in fis_results or []:
+        if isinstance(row, dict):
+            key = _norm_athlete_key(row)
+            if key is not None:
+                fis_map[key] = row
+
+    all_keys = list(dict.fromkeys(list(live_map.keys()) + list(fis_map.keys())))
+    for key in all_keys:
+        l_row = live_map.get(key)
+        f_row = fis_map.get(key)
+        ref = f_row or l_row or {}
+        ident = {
+            "fis_code": ref.get("fis_code"),
+            "name": ref.get("name") or "",
+            "country": ref.get("country") or "",
+        }
+        if l_row is None:
+            diffs.append({"type": "MISSING_IN_LIVE", **ident})
+            continue
+        if f_row is None:
+            diffs.append({"type": "MISSING_IN_FIS", **ident})
+            continue
+
+        for field in _CORE_ATHLETE_FIELDS:
+            l_raw = l_row.get(field)
+            f_raw = f_row.get(field)
+            if field == "rank":
+                l_val, f_val = _norm_rank_val(l_raw), _norm_rank_val(f_raw)
+                is_diff = l_val != f_val
+            elif field == "status":
+                l_val, f_val = _norm_status_val(l_raw), _norm_status_val(f_raw)
+                is_diff = l_val != f_val
+            elif field == "competition_points":
+                l_val, f_val = _norm_float_val(l_raw), _norm_float_val(f_raw)
+                # Traktuj None i 0.0 jako równoważne wyłącznie dla competition_points (np. miejsca poza pkt / QUA)
+                is_diff = (l_val or 0.0) != (f_val or 0.0)
+            else:
+                l_val, f_val = _norm_float_val(l_raw), _norm_float_val(f_raw)
+                if l_val is None and f_val is None:
+                    is_diff = False
+                elif l_val is None or f_val is None:
+                    is_diff = True
+                else:
+                    is_diff = abs(l_val - f_val) > 1e-6
+            if is_diff:
+                diffs.append({"type": "FIELD_DIFF", **ident, "field": field, "live": l_val, "fis": f_val})
+
+        for r_key, l_jump, f_jump in _pair_jumps(l_row.get("jumps") or [], f_row.get("jumps") or []):
+            if l_jump is None:
+                diffs.append({"type": "MISSING_JUMP_IN_LIVE", **ident, "round": r_key})
+                continue
+            if f_jump is None:
+                diffs.append({"type": "MISSING_JUMP_IN_FIS", **ident, "round": r_key})
+                continue
+            for j_field in _CORE_JUMP_FIELDS:
+                if j_field == "rank":
+                    l_jv, f_jv = _norm_rank_val(l_jump.get(j_field)), _norm_rank_val(f_jump.get(j_field))
+                    j_diff = l_jv != f_jv
+                else:
+                    l_jv, f_jv = _norm_float_val(l_jump.get(j_field)), _norm_float_val(f_jump.get(j_field))
+                    if l_jv is None and f_jv is None:
+                        j_diff = False
+                    elif l_jv is None or f_jv is None:
+                        j_diff = True
+                    else:
+                        j_diff = abs(l_jv - f_jv) > 1e-6
+                if j_diff:
+                    diffs.append({
+                        "type": "JUMP_DIFF",
+                        **ident,
+                        "round": r_key,
+                        "field": j_field,
+                        "live": l_jv,
+                        "fis": f_jv,
+                    })
+
+    return diffs
+
+
+def merge_live_telemetry_into_fis_results(live_results: list, fis_results: list) -> List[Dict[str, Any]]:
+    """
+    Zachowuje opcjonalną telemetrię LIVE (speed, wind, wind_comp, gate, gate_comp)
+    na oficjalnych wynikach FIS, dopasowując po fis_code (fallback: nazwisko+kraj) i rundzie.
+    """
+    merged = copy.deepcopy(fis_results or [])
+    live_map: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+    for row in live_results or []:
+        if isinstance(row, dict):
+            key = _norm_athlete_key(row)
+            if key is not None:
+                live_map[key] = row
+
+    for f_row in merged:
+        if not isinstance(f_row, dict):
+            continue
+        key = _norm_athlete_key(f_row)
+        l_row = live_map.get(key) if key is not None else None
+        if not l_row:
+            continue
+        l_jumps = l_row.get("jumps") or []
+        f_jumps = f_row.get("jumps") or []
+        if not l_jumps or not f_jumps:
+            continue
+        for _, l_jump, f_jump in _pair_jumps(l_jumps, f_jumps):
+            if l_jump is None or f_jump is None:
+                continue
+            for t_key in _LIVE_TELEMETRY_KEYS:
+                if f_jump.get(t_key) is None and l_jump.get(t_key) is not None:
+                    f_jump[t_key] = l_jump[t_key]
+
+    return merged
 
 
 def _json_serial(obj):
@@ -293,6 +517,83 @@ async def save_scraped_events_to_db(
                     stats["unchanged"] += 1
                     continue
 
+                # Weryfikacja różnic LIVE (PROVISIONAL) vs oficjalny FIS
+                is_live_provisional = (
+                    str(existing_session.get("results_source") or "").strip().upper() == "LIVE"
+                    and str(existing_session.get("results_status") or "").strip().upper() == "PROVISIONAL"
+                )
+                if is_live_provisional and has_athletes and not scrape_error:
+                    live_results = (existing_session.get("results_data") or {}).get("results") or []
+                    fis_results = (session.get("results_data") or {}).get("results") or []
+                    live_diffs = compare_core_results(live_results, fis_results)
+                    merged_results = merge_live_telemetry_into_fis_results(live_results, fis_results)
+                    session["_id"] = target_id
+                    session["results_data"] = dict(session.get("results_data") or {})
+                    session["results_data"]["results"] = merged_results
+                    session["results_data"]["is_cancelled"] = False
+                    session["is_cancelled"] = False
+                    existing_hash = existing_session.get("checksum") or generate_full_checksum(existing_session)
+                    for tech_key in (
+                        "weather",
+                        "trainings_processed",
+                        "trainings_retry_count",
+                        "trainings_failed",
+                        "last_training_error",
+                        "results_first_seen_at",
+                    ):
+                        if tech_key in existing_session and tech_key not in session:
+                            session[tech_key] = existing_session[tech_key]
+                    session["results_status"] = "OFFICIAL"
+                    session["results_source"] = "FIS_VERIFIED"
+                    session["results_verified_at"] = now_utc
+                    session["auto_refresh_exhausted"] = True
+                    session["last_checked"] = now_utc
+                    session["scrape_status"] = "OK"
+                    session["checksum"] = generate_full_checksum(session)
+
+                    if not live_diffs:
+                        session.pop("original_checksum", None)
+                        session.pop("review_reason", None)
+                        session.pop("anomaly_flags", None)
+                        session.pop("live_diff_summary", None)
+                        session["previous_checksum"] = existing_hash
+                        await sessions_col.replace_one({"_id": target_id}, session, upsert=True)
+                        await sessions_col.update_one(
+                            {"_id": target_id},
+                            {"$unset": {"scrape_error": "", "scrape_error_at": ""}},
+                        )
+                        await review_col.delete_one({"_id": target_id})
+                        stats["saved_direct"] += 1
+                        if str(session.get("session_type") or "").strip().upper() == "COMPETITION":
+                            try:
+                                from app.services.scrapers.session_auto_refresher import sync_esm_prices_with_retry
+                                await sync_esm_prices_with_retry(
+                                    db,
+                                    session_id=str(target_id),
+                                    is_new_trigger=True,
+                                )
+                            except Exception as esm_exc:
+                                logger.warning("[ESM] Nie udało się uruchomić sync cen po weryfikacji FIS %s: %s", target_id, esm_exc)
+                    else:
+                        review_doc = dict(session)
+                        review_doc["review_reason"] = "LIVE_VS_FIS_DIFF"
+                        review_doc["anomaly_flags"] = ["LIVE_VS_FIS_DIFF"]
+                        review_doc["live_diff_summary"] = live_diffs
+                        review_doc["original_checksum"] = existing_hash
+                        review_doc["previous_checksum"] = existing_hash
+                        await review_col.replace_one({"_id": target_id}, review_doc, upsert=True)
+                        await sessions_col.update_one(
+                            {"_id": target_id},
+                            {"$set": {"auto_refresh_exhausted": True, "last_checked": now_utc}},
+                        )
+                        stats["sent_to_review"] += 1
+                        logger.warning(
+                            "[LIVE vs FIS] Wykryto %d różnic dla sesji %s — wysłano do kwarantanny sessions_review.",
+                            len(live_diffs),
+                            target_id,
+                        )
+                    continue
+
                 # Jeśli sesja była niekompletna / 429 w bazie, uzupełnij ją bezpośrednio
                 if not existing_complete:
                     session["_id"] = target_id
@@ -375,11 +676,13 @@ async def save_scraped_events_to_db(
                             for tech_key in (
                                 "weather",
                                 "trainings_processed",
+                                "processed_training_urls",
                                 "trainings_retry_count",
                                 "trainings_failed",
                                 "last_training_error",
                                 "auto_refresh_exhausted",
                                 "results_status",
+                                "results_source",
                                 "results_first_seen_at",
                                 "results_verified_at",
                             ):

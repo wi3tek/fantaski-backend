@@ -1,10 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from starlette import status
 from pydantic import BaseModel, Field
-from typing import Optional, List
+from typing import Optional, List, Any
 from datetime import datetime, timezone
 import re
 
+from app.auth import require_role
+from app.services.auth_service import Role
+from app.services.season_utils import get_current_fis_season_code
 from app.infrastructure.cache import get_cached_value, set_cached_value
 from app.infrastructure.limiter import limiter
 from app.repository.athlete_repository import AthleteRepository, get_athlete_repository
@@ -227,3 +230,310 @@ async def get_athlete_stats(
             detail=f"Nie znaleziono zawodnika o fis_code: {fis_code}"
         )
     return metrics
+
+
+def _parse_utc_datetime(raw: Any) -> Optional[datetime]:
+    """Konwertuje datetime lub ISO string do timezone-aware UTC datetime."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+            dt = datetime.fromisoformat(normalized)
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            try:
+                dt = datetime.strptime(text[:10], "%Y-%m-%d")
+                return dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+    return None
+
+
+@router.get("/{fis_code}/price-history")
+@limiter.limit("60/minute")
+async def get_athlete_price_history(
+    fis_code: int,
+    request: Request,
+    season: Optional[str] = Query(default=None, max_length=20),
+    user: dict = Depends(require_role(Role.USER_PRO, Role.ADMIN)),
+):
+    """
+    Zwraca połączoną i zdeduplikowaną historię cen skoczka z dwóch źródeł:
+    1) `esm_price_snapshots` (source="snapshot", priorytet przy tej samej dacie/sesji)
+    2) `athletes.price_history` (source="legacy", uzupełnia starsze wpisy sprzed E5)
+    """
+    db = request.app.database
+    season_filter = season.strip() if season and season.strip() else None
+
+    athlete = await db["athletes"].find_one(
+        {"fis_code": fis_code},
+        {"_id": 0, "fis_code": 1, "full_name": 1, "price": 1, "price_history": 1},
+    )
+    if not athlete:
+        return {
+            "fis_code": fis_code,
+            "season": season_filter,
+            "seasons": [],
+            "summary": None,
+            "points": [],
+        }
+
+    # 1) Snapshoty z Etapu 5 (bezstratne, priorytetowe)
+    snap_cursor = db["esm_price_snapshots"].find(
+        {"fis_code": fis_code},
+        {
+            "_id": 0,
+            "captured_at": 1,
+            "season": 1,
+            "price": 1,
+            "previous_price": 1,
+            "delta": 1,
+            "pct_change": 1,
+            "is_injured": 1,
+            "is_disabled": 1,
+            "context_session_id": 1,
+        },
+    ).sort("captured_at", 1)
+    snap_docs = await snap_cursor.to_list(length=5000)
+
+    merged: list[dict] = []
+    snap_session_price_keys: set[tuple[str, float]] = set()
+    snap_day_price_keys: set[tuple[str, float]] = set()
+    snap_ts_price: list[tuple[float, float]] = []
+
+    for doc in snap_docs:
+        dt = _parse_utc_datetime(doc.get("captured_at"))
+        price_raw = doc.get("price")
+        if dt is None or price_raw is None:
+            continue
+        try:
+            price = round(float(price_raw), 2)
+        except (TypeError, ValueError):
+            continue
+
+        prev_raw = doc.get("previous_price")
+        prev_price = None
+        if prev_raw is not None:
+            try:
+                prev_price = round(float(prev_raw), 2)
+            except (TypeError, ValueError):
+                prev_price = None
+
+        delta_raw = doc.get("delta")
+        delta = None
+        if delta_raw is not None:
+            try:
+                delta = round(float(delta_raw), 2)
+            except (TypeError, ValueError):
+                delta = None
+
+        pct_raw = doc.get("pct_change")
+        pct_change = None
+        if pct_raw is not None:
+            try:
+                pct_change = round(float(pct_raw), 4)
+            except (TypeError, ValueError):
+                pct_change = None
+
+        sid = str(doc["context_session_id"]).strip() if doc.get("context_session_id") else None
+        day_key = dt.strftime("%Y-%m-%d")
+        if sid:
+            snap_session_price_keys.add((sid, price))
+        snap_day_price_keys.add((day_key, price))
+        snap_ts_price.append((dt.timestamp(), price))
+
+        merged.append({
+            "_dt": dt,
+            "_session_id": sid,
+            "date": dt.isoformat(),
+            "price": price,
+            "previous_price": prev_price,
+            "delta": delta,
+            "pct_change": pct_change,
+            "season": str(doc["season"]).strip() if doc.get("season") else None,
+            "source": "snapshot",
+            "is_injured": bool(doc.get("is_injured", False)),
+            "is_disabled": bool(doc.get("is_disabled", False)),
+        })
+
+    # 2) Starsze wpisy z athletes.price_history (source="legacy"), zdeduplikowane względem snapshotów
+    legacy_entries = athlete.get("price_history") or []
+    for entry in legacy_entries:
+        if not isinstance(entry, dict):
+            continue
+        dt = _parse_utc_datetime(entry.get("date"))
+        price_raw = entry.get("price")
+        if dt is None or price_raw is None:
+            continue
+        try:
+            price = round(float(price_raw), 2)
+        except (TypeError, ValueError):
+            continue
+
+        sid = str(entry["session_id"]).strip() if entry.get("session_id") else None
+        day_key = dt.strftime("%Y-%m-%d")
+        ts = dt.timestamp()
+
+        # Pomijamy legacy, jeśli pokrywa się ze snapshotem (ta sama sesja/dzień lub ±120s i ta sama cena)
+        if sid and (sid, price) in snap_session_price_keys:
+            continue
+        if (day_key, price) in snap_day_price_keys:
+            continue
+        if any(abs(ts - s_ts) <= 120.0 and s_price == price for s_ts, s_price in snap_ts_price):
+            continue
+
+        merged.append({
+            "_dt": dt,
+            "_session_id": sid,
+            "date": dt.isoformat(),
+            "price": price,
+            "previous_price": None,
+            "delta": None,
+            "pct_change": None,
+            "season": None,
+            "source": "legacy",
+            "is_injured": False,
+            "is_disabled": False,
+        })
+
+    if not merged:
+        return {
+            "fis_code": fis_code,
+            "season": season_filter,
+            "seasons": [],
+            "summary": None,
+            "points": [],
+        }
+
+    # Sortowanie rosnąco po dacie UTC; przy identycznym znaczniku czasu priorytet ma snapshot
+    merged.sort(key=lambda item: (item["_dt"], 0 if item["source"] == "snapshot" else 1))
+
+    # 3) Jedno zapytanie $in o lekkie metadane sesji (event_place, date, session_type, season, rank skoczka)
+    session_ids = sorted({item["_session_id"] for item in merged if item.get("_session_id")})
+    session_meta_map: dict[str, dict] = {}
+    if session_ids:
+        sess_cursor = db["sessions"].find(
+            {"_id": {"$in": session_ids}},
+            {
+                "_id": 1,
+                "event_place": 1,
+                "date": 1,
+                "session_type": 1,
+                "season": 1,
+                "results_data.results": {
+                    "$elemMatch": {"fis_code": {"$in": [fis_code, str(fis_code)]}}
+                },
+            },
+        )
+        sess_docs = await sess_cursor.to_list(length=len(session_ids))
+        for s_doc in sess_docs:
+            s_id = str(s_doc.get("_id") or "")
+            if not s_id:
+                continue
+            rank_val = None
+            results_list = (s_doc.get("results_data") or {}).get("results") or []
+            for row in results_list:
+                if not isinstance(row, dict):
+                    continue
+                row_code = row.get("fis_code")
+                if row_code is not None and str(row_code) == str(fis_code):
+                    rank_val = row.get("rank")
+                    break
+            session_meta_map[s_id] = {
+                "event_place": s_doc.get("event_place"),
+                "event_date": s_doc.get("date"),
+                "session_type": s_doc.get("session_type"),
+                "season": str(s_doc["season"]).strip() if s_doc.get("season") else None,
+                "rank": rank_val,
+            }
+
+    # 4) Uzupełnienie metadanych sesji, sezonu oraz brakujących previous_price / delta / pct_change
+    all_points: list[dict] = []
+    available_seasons_set: set[str] = set()
+    prev_seen_price: Optional[float] = None
+
+    for item in merged:
+        sid = item.get("_session_id")
+        meta = session_meta_map.get(sid) if sid else None
+
+        resolved_season = item.get("season") or (meta.get("season") if meta else None)
+        if not resolved_season:
+            resolved_season = get_current_fis_season_code(item["_dt"].date())
+        available_seasons_set.add(resolved_season)
+
+        price = item["price"]
+        prev_price = item["previous_price"]
+        delta = item["delta"]
+        pct_change = item["pct_change"]
+
+        if prev_price is None and prev_seen_price is not None:
+            prev_price = prev_seen_price
+        if delta is None and prev_price is not None:
+            delta = round(price - prev_price, 2)
+        if pct_change is None and delta is not None and prev_price not in (None, 0):
+            pct_change = round((delta / prev_price) * 100.0, 4)
+
+        prev_seen_price = price
+
+        all_points.append({
+            "date": item["date"],
+            "price": price,
+            "previous_price": prev_price,
+            "delta": delta,
+            "pct_change": pct_change,
+            "season": resolved_season,
+            "source": item["source"],
+            "is_injured": item["is_injured"],
+            "is_disabled": item["is_disabled"],
+            "event_place": meta.get("event_place") if meta else None,
+            "event_date": meta.get("event_date") if meta else None,
+            "rank": meta.get("rank") if meta else None,
+        })
+
+    available_seasons = sorted(available_seasons_set, reverse=True)
+    points = (
+        [p for p in all_points if p["season"] == season_filter]
+        if season_filter
+        else all_points
+    )
+
+    if not points:
+        return {
+            "fis_code": fis_code,
+            "season": season_filter,
+            "seasons": available_seasons,
+            "summary": None,
+            "points": [],
+        }
+
+    prices = [p["price"] for p in points]
+    start_price = prices[0]
+    current_price = prices[-1]
+    min_price = min(prices)
+    max_price = max(prices)
+    total_delta = round(current_price - start_price, 2)
+    changes_count = sum(1 for p in points if p["delta"] is not None and p["delta"] != 0)
+
+    summary = {
+        "start_price": start_price,
+        "current_price": current_price,
+        "min_price": min_price,
+        "max_price": max_price,
+        "total_delta": total_delta,
+        "changes_count": changes_count,
+        "seasons": available_seasons,
+    }
+
+    return {
+        "fis_code": fis_code,
+        "season": season_filter,
+        "seasons": available_seasons,
+        "summary": summary,
+        "points": points,
+    }

@@ -128,6 +128,34 @@ async def ensure_all_indexes(db):
     await _safe_index(db["hills"], [("country_code", pymongo.ASCENDING)], name="idx_hills_country")
     await _safe_index(db["hills"], [("is_current", pymongo.ASCENDING)], name="idx_hills_is_current")
 
+    # 6. Kolekcje archiwum cen ESM (append-only)
+    await _safe_index(
+        db["esm_price_snapshots"],
+        [("season", pymongo.ASCENDING), ("captured_at", pymongo.DESCENDING)],
+        name="idx_esm_snapshots_season_captured",
+    )
+    await _safe_index(
+        db["esm_price_snapshots"],
+        [("fis_code", pymongo.ASCENDING), ("captured_at", pymongo.DESCENDING)],
+        name="idx_esm_snapshots_fis_captured",
+    )
+    await _safe_index(
+        db["esm_price_snapshots"],
+        [("run_id", pymongo.ASCENDING), ("fis_code", pymongo.ASCENDING)],
+        unique=True,
+        name="idx_esm_snapshots_run_fis_unique",
+    )
+    await _safe_index(
+        db["esm_price_snapshots"],
+        [("context_session_id", pymongo.ASCENDING), ("fis_code", pymongo.ASCENDING)],
+        name="idx_esm_snapshots_ctx_fis",
+    )
+    await _safe_index(
+        db["esm_price_sync_runs"],
+        [("season", pymongo.ASCENDING), ("captured_at", pymongo.DESCENDING)],
+        name="idx_esm_runs_season_captured",
+    )
+
 
 async def create_all_indexes():
     print("=" * 60)

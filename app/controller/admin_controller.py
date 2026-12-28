@@ -1,10 +1,12 @@
 # app/controller/admin_controller.py
 import io
+import csv
 import asyncio
 from typing import List, Optional
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request, HTTPException, Depends, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from pymongo import UpdateOne, ReplaceOne, DeleteOne
 
@@ -24,7 +26,9 @@ from app.services.scrapers.results_job_manager import (
 )
 from app.services.scrapers.fis_athletes_scraper import fetch_all_athletes_by_chunks
 from app.services.draft_service import notify_season_started_for_session
+from app.services.season_utils import get_current_fis_season_code
 from app.services.athletes_esm_prices import update_esm_prices
+from app.services.scrapers.session_auto_refresher import sync_esm_prices_with_retry
 from app.services.scrapers.pdf_training_scraper import (
     get_pdf_training_job_manager,
     process_all_trainings_pdf,
@@ -337,14 +341,257 @@ async def get_season_missing_sessions(request: Request, season: str):
     }
 
 
+@router.get("/esm-prices/status")
+@limiter.limit("60/minute")
+async def get_esm_prices_status(request: Request):
+    """
+    Zwraca bezpieczny snapshot stanu automatycznej aktualizacji cen ESM
+    z `system_events._id = "esm_price_sync_state"` bez żadnych sekretów ani URL-i.
+    """
+    db = request.app.database
+    state = await db["system_events"].find_one({"_id": "esm_price_sync_state"})
+
+    missing_env_keys = list(config.get_missing_esm_env_keys())
+    config_ok = len(missing_env_keys) == 0
+
+    def _to_iso_utc(val) -> Optional[str]:
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            if val.tzinfo is None:
+                val = val.replace(tzinfo=timezone.utc)
+            return val.isoformat()
+        return str(val)
+
+    schedule = {
+        "retry_minutes": int(config.settings.ESM_PRICE_RETRY_MINUTES),
+        "max_attempts": int(config.settings.ESM_PRICE_MAX_ATTEMPTS),
+        "max_window_hours": int(config.settings.ESM_PRICE_MAX_WINDOW_HOURS),
+        "daily_enabled": bool(config.settings.ESM_PRICE_DAILY_SYNC_ENABLED),
+        "daily_interval_hours": int(config.settings.ESM_PRICE_DAILY_SYNC_INTERVAL_HOURS),
+    }
+
+    current_season = get_current_fis_season_code()
+    snapshots_count = 0
+    runs_count = 0
+    last_snapshot_at: Optional[str] = None
+    try:
+        snapshots_count = await db["esm_price_snapshots"].count_documents({"season": current_season})
+        runs_count = await db["esm_price_sync_runs"].count_documents({"season": current_season})
+        latest_run = await db["esm_price_sync_runs"].find_one(
+            {"season": current_season},
+            {"captured_at": 1},
+            sort=[("captured_at", -1)],
+        )
+        if latest_run:
+            last_snapshot_at = _to_iso_utc(latest_run.get("captured_at"))
+    except Exception:
+        pass
+
+    snapshot_stats = {
+        "snapshots_count": int(snapshots_count),
+        "runs_count": int(runs_count),
+        "last_snapshot_at": last_snapshot_at,
+    }
+
+    if not state:
+        return {
+            "config_ok": config_ok,
+            "missing_env_keys": missing_env_keys,
+            **schedule,
+            **snapshot_stats,
+            "pending": False,
+            "attempts": 0,
+            "last_status": "never_run",
+            "last_trigger_source": None,
+            "triggered_by_session_id": None,
+            "last_checked_at": None,
+            "last_synced_at": None,
+            "next_retry_at": None,
+            "next_scheduled_sync_at": None,
+            "last_price_changed_count": 0,
+            "last_status_changed_count": 0,
+            "last_unmatched_count": 0,
+            "last_unmatched_sample": [],
+            "last_duplicate_count": 0,
+            "last_error": None,
+        }
+
+    unmatched_sample_raw = state.get("last_unmatched_sample")
+    unmatched_sample = (
+        [str(x) for x in unmatched_sample_raw[:15]]
+        if isinstance(unmatched_sample_raw, list)
+        else []
+    )
+
+    price_changed = state.get("last_price_changed_count")
+    if price_changed is None:
+        price_changed = state.get("last_changed_count")
+
+    return {
+        "config_ok": config_ok,
+        "missing_env_keys": missing_env_keys,
+        **schedule,
+        **snapshot_stats,
+        "pending": bool(state.get("pending", False)),
+        "attempts": int(state.get("attempts") or 0),
+        "last_status": str(state.get("last_status") or "never_run"),
+        "last_trigger_source": state.get("last_trigger_source"),
+        "triggered_by_session_id": state.get("triggered_by_session_id"),
+        "last_checked_at": _to_iso_utc(state.get("last_checked_at")),
+        "last_synced_at": _to_iso_utc(state.get("last_synced_at")),
+        "next_retry_at": _to_iso_utc(state.get("next_retry_at")),
+        "next_scheduled_sync_at": _to_iso_utc(state.get("next_scheduled_sync_at")),
+        "last_price_changed_count": int(price_changed or 0),
+        "last_status_changed_count": int(state.get("last_status_changed_count") or 0),
+        "last_unmatched_count": int(state.get("last_unmatched_count") or 0),
+        "last_unmatched_sample": unmatched_sample,
+        "last_duplicate_count": int(state.get("last_duplicate_count") or 0),
+        "last_error": str(state["last_error"])[:500] if state.get("last_error") else None,
+    }
+
+
+@router.get("/esm-prices/snapshots/export")
+@limiter.limit("30/minute")
+async def export_esm_price_snapshots(
+    request: Request,
+    season: Optional[str] = None,
+    run_id: Optional[str] = None,
+    format: str = "csv",
+    only_changed: bool = False,
+):
+    """
+    Eksportuje bezstratną historię fal zmian cen ESM z `esm_price_snapshots` i `esm_price_sync_runs`
+    (format: csv lub json, limit bezpieczeństwa: 25000 wierszy).
+    """
+    export_format = (format or "csv").strip().lower()
+    if export_format not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="Nieprawidłowy format eksportu. Dozwolone: csv, json.")
+
+    db = request.app.database
+    target_season = (season or "").strip() or get_current_fis_season_code()
+    max_rows = 25000
+
+    def _to_iso_utc(val):
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            if val.tzinfo is None:
+                val = val.replace(tzinfo=timezone.utc)
+            return val.isoformat().replace("+00:00", "Z")
+        return val
+
+    snap_query: dict = {"season": target_season}
+    runs_query: dict = {"season": target_season}
+    if run_id:
+        snap_query["run_id"] = run_id.strip()
+        runs_query["_id"] = run_id.strip()
+    if only_changed:
+        snap_query["$or"] = [
+            {"delta": {"$nin": [None, 0]}},
+            {"status_changed": True},
+        ]
+
+    runs_docs = await db["esm_price_sync_runs"].find(runs_query).sort([("captured_at", 1)]).to_list(length=1000)
+    snaps_docs = (
+        await db["esm_price_snapshots"]
+        .find(snap_query, {"_id": 0})
+        .sort([("captured_at", 1), ("fis_code", 1)])
+        .to_list(length=max_rows)
+    )
+
+    serialized_runs = []
+    for r in runs_docs:
+        rc = dict(r)
+        rc["captured_at"] = _to_iso_utc(rc.get("captured_at"))
+        serialized_runs.append(rc)
+
+    serialized_snaps = []
+    extra_keys: set[str] = set()
+    for s in snaps_docs:
+        sc = dict(s)
+        sc["captured_at"] = _to_iso_utc(sc.get("captured_at"))
+        raw_extra = sc.get("esm_raw_extra")
+        if isinstance(raw_extra, dict):
+            extra_keys.update(str(k) for k in raw_extra.keys())
+        serialized_snaps.append(sc)
+
+    if export_format == "json":
+        return {
+            "season": target_season,
+            "runs_count": len(serialized_runs),
+            "rows_count": len(serialized_snaps),
+            "runs": serialized_runs,
+            "snapshots": serialized_snaps,
+        }
+
+    fixed_cols = [
+        "run_id",
+        "captured_at",
+        "season",
+        "fis_code",
+        "esm_player_id",
+        "full_name",
+        "country_code",
+        "price",
+        "previous_price",
+        "delta",
+        "pct_change",
+        "is_disabled",
+        "is_injured",
+        "status_changed",
+        "context_session_id",
+    ]
+    sorted_extra_keys = sorted(extra_keys)
+    header = fixed_cols + [f"extra_{k}" for k in sorted_extra_keys]
+
+    def _csv_gen():
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(header)
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+        for row in serialized_snaps:
+            raw_extra = row.get("esm_raw_extra") if isinstance(row.get("esm_raw_extra"), dict) else {}
+            values = [row.get(col, "") if row.get(col) is not None else "" for col in fixed_cols]
+            for ek in sorted_extra_keys:
+                ev = raw_extra.get(ek, "")
+                values.append("" if ev is None else ev)
+            writer.writerow(values)
+            yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate(0)
+
+    safe_season = "".join(c for c in target_season if c.isalnum() or c in ("-", "_")) or "current"
+    filename = f"esm_price_snapshots_{safe_season}.csv"
+    return StreamingResponse(
+        _csv_gen(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.post("/update-prices")
 @limiter.limit("100/minute")
 async def update_prices(request: Request):
     db = request.app.database
     countries_dict = request.app.state.dicts.get("countries", {})
-    prices = await update_esm_prices(db,countries_dict)
-
-    return prices
+    sync_res = await sync_esm_prices_with_retry(
+        db,
+        countries_dict=countries_dict,
+        is_new_trigger=True,
+        trigger_source="manual",
+        include_raw=True,
+    )
+    raw_result = sync_res.get("esm_result")
+    if raw_result is not None:
+        return raw_result
+    raise HTTPException(
+        status_code=502,
+        detail=sync_res.get("error") or "Błąd aktualizacji cen ESM.",
+    )
 
 
 class RefreshAthletesRequest(BaseModel):
@@ -700,10 +947,29 @@ async def approve_session_review(request: Request, session_id: str):
     review_session.pop("original_checksum", None)
     review_session.pop("review_reason", None)
     review_session.pop("anomaly_flags", None)
+    review_session.pop("live_diff_summary", None)
     review_session["checksum"] = generate_full_checksum(review_session)
     await db["sessions"].replace_one({"_id": session_id}, review_session, upsert=True)
     await db["sessions_review"].delete_one({"_id": session_id})
     await notify_season_started_for_session(db, review_session)
+
+    results_list = (review_session.get("results_data") or {}).get("results")
+    if (
+        str(review_session.get("session_type") or "").strip().upper() == "COMPETITION"
+        and isinstance(results_list, list)
+        and len(results_list) > 0
+    ):
+        try:
+            countries_dict = request.app.state.dicts.get("countries", {})
+            await sync_esm_prices_with_retry(
+                db,
+                session_id=session_id,
+                countries_dict=countries_dict,
+                is_new_trigger=True,
+                trigger_source="review_approve",
+            )
+        except Exception as exc:
+            print(f"[ESM] Błąd triggera cen po zatwierdzeniu sesji {session_id}: {exc}")
 
     return {"message": f"Zmiany dla sesji {session_id} zostały zatwierdzone i zapisane w bazie."}
 
@@ -837,10 +1103,12 @@ async def approve_all_session_reviews(request: Request):
         review_session.pop("original_checksum", None)
         review_session.pop("review_reason", None)
         review_session.pop("anomaly_flags", None)
+        review_session.pop("live_diff_summary", None)
         review_session["checksum"] = generate_full_checksum(review_session)
         sessions_ops.append(ReplaceOne({"_id": codex}, review_session, upsert=True))
         review_ids_to_del.append(codex)
 
+    last_competition_session_id: Optional[str] = None
     if sessions_ops:
         # Porcjowanie po 1000 operacji dla bezpieczeństwa pamięci
         batch_size = 1000
@@ -848,8 +1116,26 @@ async def approve_all_session_reviews(request: Request):
             await db["sessions"].bulk_write(sessions_ops[i:i + batch_size], ordered=False)
         await db["sessions_review"].delete_many({"_id": {"$in": review_ids_to_del}})
         for approved_doc in reviews:
-            if str(approved_doc.get("session_type") or "").upper() == "COMPETITION":
+            if str(approved_doc.get("session_type") or "").strip().upper() == "COMPETITION":
                 await notify_season_started_for_session(db, approved_doc)
+                results_list = (approved_doc.get("results_data") or {}).get("results")
+                if isinstance(results_list, list) and len(results_list) > 0:
+                    last_competition_session_id = str(approved_doc.get("_id") or "")
+
+        if last_competition_session_id:
+            try:
+                countries_dict = request.app.state.dicts.get("countries", {})
+                await sync_esm_prices_with_retry(
+                    db,
+                    session_id=last_competition_session_id,
+                    countries_dict=countries_dict,
+                    is_new_trigger=True,
+                    trigger_source="review_approve",
+                )
+            except Exception as exc:
+                print(
+                    f"[ESM] Błąd wspólnego triggera cen po approve-all (session={last_competition_session_id}): {exc}"
+                )
 
     return {"message": f"Pomyślnie zatwierdzono {len(reviews)} sesji."}
 
@@ -1272,7 +1558,7 @@ async def start_nightly_scrape(
         if db_seasons:
             seasons = sorted(db_seasons, reverse=True)
         else:
-            seasons = [str(y) for y in range(2026, 1999, -1)]
+            seasons = [str(y) for y in range(int(get_current_fis_season_code()), 1999, -1)]
 
     categories = payload.categories or ["WC", "GP", "COC", "FC"]
 

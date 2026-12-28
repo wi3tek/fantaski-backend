@@ -66,6 +66,16 @@ class Settings(BaseSettings):
     ENABLE_IN_PROCESS_SCHEDULER: bool = True
     # Na produkcji (Render 512 MB RAM) ciężkie parsowanie PDF (PyMuPDF find_tables) powinno działać w workerze GitHub Actions
     ALLOW_IN_PROCESS_PDF_PARSING: bool = default_env != "production"
+    # Auto-Season Calendar Sync (bezobsługowe przejście na kolejne sezony: 2028, 2029, ...)
+    AUTO_CALENDAR_SYNC_ENABLED: bool = True
+    AUTO_CALENDAR_SYNC_INTERVAL_HOURS: int = 24
+    AUTO_CALENDAR_CATEGORIES: str = "WC,GP,OWG,WSC,SFWC"
+    # Automatyczna synchronizacja cen ESM (retry po konkursie + fallback dzienny)
+    ESM_PRICE_RETRY_MINUTES: int = 40
+    ESM_PRICE_MAX_ATTEMPTS: int = 5
+    ESM_PRICE_MAX_WINDOW_HOURS: int = 12
+    ESM_PRICE_DAILY_SYNC_ENABLED: bool = True
+    ESM_PRICE_DAILY_SYNC_INTERVAL_HOURS: int = 24
     SCHEDULER_START_DELAY_MINUTES: int = SCHEDULER_START_DELAY_MINUTES
     SCHEDULER_SESSION_POLL_INTERVAL_MINUTES: int = SCHEDULER_SESSION_POLL_INTERVAL_MINUTES
     SCHEDULER_POST_WINDOW_HOURS: int = SCHEDULER_POST_WINDOW_HOURS
@@ -79,6 +89,13 @@ class Settings(BaseSettings):
     GITHUB_REPO: str = ""
     GITHUB_WORKFLOW_FILE: str = "sync-worker.yml"
     GITHUB_WORKFLOW_REF: str = "main"
+
+    # Prywatne proxy wyników LIVE (URL-e wyłącznie przez .env / sekrety hostingu)
+    LIVE_ENABLED: bool = False
+    LIVE_PRIMARY_URL_TEMPLATE: str = ""
+    LIVE_FALLBACK_URL_TEMPLATE: str = ""
+    LIVE_FALLBACK_STATUS_URL_TEMPLATE: str = ""
+    LIVE_CACHE_TTL_SECONDS: int = 6
 
     # Legacy basic auth users
     API_USERS_RAW: str = '{}'
@@ -101,6 +118,17 @@ ESM_DATA_URL = settings.ESM_DATA_URL
 ESM_DEFAULT_LEAGUE_ID = settings.ESM_DEFAULT_LEAGUE_ID
 AI_MODEL = settings.AI_MODEL
 INITIAL_ADMIN_EMAIL = settings.INITIAL_ADMIN_EMAIL
+
+ESM_REQUIRED_ENV_KEYS = ("ESM_AUTH_URL", "ESM_DATA_URL", "CONFIG_EMAIL", "CONFIG_PASS")
+
+
+def get_missing_esm_env_keys() -> List[str]:
+    """Zwraca wyłącznie nazwy brakujących zmiennych środowiskowych ESM (nigdy wartości!)."""
+    return [
+        key
+        for key in ESM_REQUIRED_ENV_KEYS
+        if not str(globals().get(key, "") or "").strip()
+    ]
 
 try:
     API_USERS = json.loads(settings.API_USERS_RAW)
