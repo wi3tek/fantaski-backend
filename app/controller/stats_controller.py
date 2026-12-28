@@ -2016,24 +2016,23 @@ async def get_tcs_ko_pairings(
         }
 
     rows = (qua_doc.get("results_data") or {}).get("results") or []
-    qualified_by_rank: list[dict] = []
-    seen_ranks: set[int] = set()
-    for r in rows:
+    classified: list[dict] = []
+    seen_athletes: set[str] = set()
+    for idx, r in enumerate(rows):
         if not isinstance(r, dict):
             continue
         st_up = str(r.get("status") or "").strip().upper()
         if st_up in _KO_DISQUALIFIED_STATUSES:
             continue
+
+        rk: Optional[int] = None
         rk_raw = r.get("rank")
-        if rk_raw is None:
-            continue
-        try:
-            rk = int(str(rk_raw).strip().rstrip("."))
-        except (TypeError, ValueError):
-            continue
-        if rk < 1 or rk > 50 or rk in seen_ranks:
-            continue
-        seen_ranks.add(rk)
+        if rk_raw is not None:
+            m_rk = re.match(r"^\s*(\d+)", str(rk_raw))
+            if m_rk:
+                rk_val = int(m_rk.group(1))
+                if rk_val >= 1:
+                    rk = rk_val
 
         # Wyciągnij odległość z pierwszego skoku lub płasko
         dist = r.get("distance")
@@ -2047,31 +2046,85 @@ async def get_tcs_ko_pairings(
             if isinstance(j0, dict):
                 pts = j0.get("points")
 
+        try:
+            pts_f = round(float(pts), 1) if pts is not None else None
+        except (TypeError, ValueError):
+            pts_f = None
+        try:
+            dist_f = round(float(dist), 1) if dist is not None else None
+        except (TypeError, ValueError):
+            dist_f = None
+
+        # Pomiń puste wiersze / nieklasyfikowanych bez noty i bez miejsca
+        if rk is None and pts_f is None:
+            continue
+
         fc_str = str(r.get("fis_code") or "").strip()
         try:
             fc_int = int(fc_str) if fc_str else None
         except ValueError:
             fc_int = None
 
-        qualified_by_rank.append({
-            "qua_rank": rk,
+        ath_name = str(r.get("name") or "").strip()
+        ath_country = str(r.get("country") or "").strip().upper()
+        ath_key = f"fc:{fc_int}" if fc_int is not None else f"nm:{ath_name.lower()}|{ath_country}"
+        if not ath_name and fc_int is None:
+            continue
+        if ath_key in seen_athletes:
+            continue
+        seen_athletes.add(ath_key)
+
+        classified.append({
+            "_raw_rk": rk,
+            "_idx": idx,
             "fis_code": fc_int,
-            "name": str(r.get("name") or "").strip(),
-            "country": str(r.get("country") or "").strip().upper(),
-            "qua_points": round(float(pts), 1) if pts is not None else None,
-            "qua_distance": round(float(dist), 1) if dist is not None else None,
+            "name": ath_name,
+            "country": ath_country,
+            "qua_points": pts_f,
+            "qua_distance": dist_f,
         })
 
-    if len(qualified_by_rank) < 50:
+    # Sortuj po nocie malejąco (remisy ex aequo zachowują kolejność tabeli FIS),
+    # a przy braku noty po miejscu rosnąco. Nie gubimy remisów!
+    classified.sort(
+        key=lambda item: (
+            -(item["qua_points"] if item["qua_points"] is not None else -999999.0),
+            item["_raw_rk"] if item["_raw_rk"] is not None else 999999,
+            item["_idx"],
+        )
+    )
+
+    if len(classified) < 50:
         return {
             "ready": False,
             "place": qua_doc.get("event_place") or clean_place,
-            "message": f"Niepełne wyniki kwalifikacji ({len(qualified_by_rank)}/50 zakwalifikowanych).",
+            "message": f"Niepełne wyniki kwalifikacji ({len(classified)}/50 zakwalifikowanych).",
             "pairs": [],
         }
 
+    top50 = classified[:50]
+    qualified_by_slot: dict[int, dict] = {}
+    prev_pts: Optional[float] = None
+    prev_display_rk: Optional[int] = None
+
+    for slot_num, item in enumerate(top50, start=1):
+        raw_rk = item.pop("_raw_rk", None)
+        item.pop("_idx", None)
+        pts_val = item.get("qua_points")
+        if raw_rk is not None:
+            display_rk = raw_rk
+        elif prev_pts is not None and pts_val is not None and pts_val == prev_pts and prev_display_rk is not None:
+            display_rk = prev_display_rk
+        else:
+            display_rk = slot_num
+        item["qua_rank"] = display_rk
+        item["ko_seed"] = slot_num
+        prev_pts = pts_val
+        prev_display_rk = display_rk
+        qualified_by_slot[slot_num] = item
+
     # Wypełnij ceny ESM i aktualną formę WC
-    fcs = [item["fis_code"] for item in qualified_by_rank if item.get("fis_code") is not None]
+    fcs = [item["fis_code"] for item in top50 if item.get("fis_code") is not None]
     ath_docs = await db["athletes"].find(
         {"fis_code": {"$in": fcs}},
         {"_id": 0, "fis_code": 1, "price": 1},
@@ -2079,21 +2132,19 @@ async def get_tcs_ko_pairings(
     price_map = {int(d["fis_code"]): d.get("price") for d in ath_docs if d.get("fis_code") is not None}
     form_map = await fetch_recent_form_map(db, fis_codes=fcs, categories=["WC"]) if fcs else {}
 
-    by_rk: dict[int, dict] = {}
-    for item in qualified_by_rank:
+    for item in top50:
         fc = item.get("fis_code")
         item["price"] = price_map.get(fc) if fc is not None else None
         item["recent_ranks"] = (form_map.get(str(fc)) or {}).get("recent_ranks", [])[:5] if fc is not None else []
-        by_rk[item["qua_rank"]] = item
 
     # Oficjalna kolejność skoków w 1. serii TCS:
     # Para 1: #26 vs #25 ... Para 25: #50 vs #1
     pairs: list[dict] = []
     for pair_num in range(1, 26):
-        low_rk = 25 + pair_num   # 26 .. 50 (skacze pierwszy w parze)
-        high_rk = 26 - pair_num  # 25 .. 1  (skacze drugi w parze)
-        a_low = by_rk[low_rk]
-        b_high = by_rk[high_rk]
+        low_slot = 25 + pair_num   # 26 .. 50 (skacze pierwszy w parze)
+        high_slot = 26 - pair_num  # 25 .. 1  (skacze drugi w parze)
+        a_low = qualified_by_slot[low_slot]
+        b_high = qualified_by_slot[high_slot]
 
         pts_a = a_low.get("qua_points")
         pts_b = b_high.get("qua_points")

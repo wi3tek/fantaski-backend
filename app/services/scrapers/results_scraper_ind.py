@@ -67,7 +67,8 @@ def fetch_race_results(race_url, session_type="Competition"):
                     continue
 
                 rank_str = col_divs[0].text.strip()
-                rank = int(rank_str) if rank_str.isdigit() else None
+                m_rank = re.match(r'^(\d+)', rank_str)
+                rank = int(m_rank.group(1)) if m_rank else None
 
                 # 1. Dynamiczne szukanie kontenera ze skokami
                 jumps_idx = 6
