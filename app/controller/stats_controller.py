@@ -16,6 +16,7 @@ from app.model.SearchRequest import SearchRequest
 from app.model.StandingsRequest import StandingsRequest
 from app.services.stats.search_results import search_athlete_results
 from app.services.stats.generate_standings import generate_standings_from_db
+from app.services.recent_form import fetch_recent_form_map
 from app.services.dictionaries.dictionary_service import DictionaryService, get_dictionary_service
 from app.infrastructure.cache import clear_cache, get_cached_value, set_cached_value
 from app.services.prediction.retrain_state import mark_model_needs_retrain
@@ -1940,6 +1941,185 @@ async def build_dashboard_payload(db, dictionaries: DictionaryService) -> dict:
             "total_events": standings_res.get("total_events") or 0,
             "top5": top5,
         },
+    }
+
+
+_KO_DISQUALIFIED_STATUSES = {"DNS", "DSQ", "DQ", "DNF", "NPS", "SCR", "DISQ", "DISQUALIFIED"}
+
+
+@router.get("/tcs-ko-pairings")
+@limiter.limit("60/minute")
+async def get_tcs_ko_pairings(
+    request: Request,
+    place: str = Query(..., min_length=2, max_length=100),
+    date: Optional[str] = Query(default=None, max_length=20),
+    season: Optional[str] = Query(default=None, max_length=20),
+    event_id: Optional[str] = Query(default=None, max_length=40),
+    _user: dict = Depends(get_current_user),
+):
+    """
+    Zwraca oficjalne 25 par KO na 1. serię konkursu Turnieju Czterech Skoczni (TCS)
+    na podstawie wyników kwalifikacji (TOP 50):
+    - Parowanie: #1 vs #50, #2 vs #49, ..., #25 vs #26
+    - Kolejność skoków w 1. serii: Para 1 (#26 vs #25) -> Para 25 (#50 vs #1)
+    - Awans do 2. serii: 25 zwycięzców par + 5 Lucky Loserów z najwyższą notą wśród przegranych.
+    """
+    db = request.app.database
+    clean_place = place.strip()
+    clean_ev_id = str(event_id or "").strip()
+
+    qua_queries: list[dict] = []
+    if clean_ev_id:
+        qua_queries.append({
+            "event_id": clean_ev_id,
+            "session_type": {"$in": ["QUA", "QUALIFICATION"]},
+            "is_cancelled": {"$ne": True},
+            "results_data.results.19": {"$exists": True},
+        })
+
+    place_q: dict = {
+        "event_place": {"$regex": f"^{re.escape(clean_place)}$", "$options": "i"},
+        "category_code": "WC",
+        "session_type": {"$in": ["QUA", "QUALIFICATION"]},
+        "is_cancelled": {"$ne": True},
+        "results_data.results.19": {"$exists": True},
+    }
+    if date and len(date.strip()) >= 10:
+        try:
+            d0 = datetime.date.fromisoformat(date.strip()[:10])
+            place_q["date"] = {
+                "$gte": (d0 - datetime.timedelta(days=3)).isoformat(),
+                "$lte": (d0 + datetime.timedelta(days=2)).isoformat(),
+            }
+        except ValueError:
+            pass
+    elif season and season.strip():
+        place_q["season"] = season.strip()
+    qua_queries.append(place_q)
+
+    qua_doc = None
+    for q in qua_queries:
+        qua_doc = await db["sessions"].find_one(
+            q,
+            {"_id": 1, "event_id": 1, "event_place": 1, "event_country": 1, "date": 1, "time": 1, "title": 1, "results_data.results": 1},
+            sort=[("date", -1), ("time", -1)],
+        )
+        if qua_doc:
+            break
+
+    if not qua_doc:
+        return {
+            "ready": False,
+            "place": clean_place,
+            "message": "Kwalifikacje do tego konkursu nie zostały jeszcze rozegrane lub zapisane w bazie.",
+            "pairs": [],
+        }
+
+    rows = (qua_doc.get("results_data") or {}).get("results") or []
+    qualified_by_rank: list[dict] = []
+    seen_ranks: set[int] = set()
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        st_up = str(r.get("status") or "").strip().upper()
+        if st_up in _KO_DISQUALIFIED_STATUSES:
+            continue
+        rk_raw = r.get("rank")
+        if rk_raw is None:
+            continue
+        try:
+            rk = int(str(rk_raw).strip().rstrip("."))
+        except (TypeError, ValueError):
+            continue
+        if rk < 1 or rk > 50 or rk in seen_ranks:
+            continue
+        seen_ranks.add(rk)
+
+        # Wyciągnij odległość z pierwszego skoku lub płasko
+        dist = r.get("distance")
+        if dist is None and isinstance(r.get("jumps"), list) and r["jumps"]:
+            j0 = r["jumps"][0]
+            if isinstance(j0, dict):
+                dist = j0.get("distance")
+        pts = r.get("total_points")
+        if pts is None and isinstance(r.get("jumps"), list) and r["jumps"]:
+            j0 = r["jumps"][0]
+            if isinstance(j0, dict):
+                pts = j0.get("points")
+
+        fc_str = str(r.get("fis_code") or "").strip()
+        try:
+            fc_int = int(fc_str) if fc_str else None
+        except ValueError:
+            fc_int = None
+
+        qualified_by_rank.append({
+            "qua_rank": rk,
+            "fis_code": fc_int,
+            "name": str(r.get("name") or "").strip(),
+            "country": str(r.get("country") or "").strip().upper(),
+            "qua_points": round(float(pts), 1) if pts is not None else None,
+            "qua_distance": round(float(dist), 1) if dist is not None else None,
+        })
+
+    if len(qualified_by_rank) < 50:
+        return {
+            "ready": False,
+            "place": qua_doc.get("event_place") or clean_place,
+            "message": f"Niepełne wyniki kwalifikacji ({len(qualified_by_rank)}/50 zakwalifikowanych).",
+            "pairs": [],
+        }
+
+    # Wypełnij ceny ESM i aktualną formę WC
+    fcs = [item["fis_code"] for item in qualified_by_rank if item.get("fis_code") is not None]
+    ath_docs = await db["athletes"].find(
+        {"fis_code": {"$in": fcs}},
+        {"_id": 0, "fis_code": 1, "price": 1},
+    ).to_list(length=len(fcs) + 5) if fcs else []
+    price_map = {int(d["fis_code"]): d.get("price") for d in ath_docs if d.get("fis_code") is not None}
+    form_map = await fetch_recent_form_map(db, fis_codes=fcs, categories=["WC"]) if fcs else {}
+
+    by_rk: dict[int, dict] = {}
+    for item in qualified_by_rank:
+        fc = item.get("fis_code")
+        item["price"] = price_map.get(fc) if fc is not None else None
+        item["recent_ranks"] = (form_map.get(str(fc)) or {}).get("recent_ranks", [])[:5] if fc is not None else []
+        by_rk[item["qua_rank"]] = item
+
+    # Oficjalna kolejność skoków w 1. serii TCS:
+    # Para 1: #26 vs #25 ... Para 25: #50 vs #1
+    pairs: list[dict] = []
+    for pair_num in range(1, 26):
+        low_rk = 25 + pair_num   # 26 .. 50 (skacze pierwszy w parze)
+        high_rk = 26 - pair_num  # 25 .. 1  (skacze drugi w parze)
+        a_low = by_rk[low_rk]
+        b_high = by_rk[high_rk]
+
+        pts_a = a_low.get("qua_points")
+        pts_b = b_high.get("qua_points")
+        pts_gap = round((pts_b or 0.0) - (pts_a or 0.0), 1) if (pts_a is not None and pts_b is not None) else None
+
+        is_close = pts_gap is not None and abs(pts_gap) <= 4.0
+        # Wskazówka fantasy: jeśli nawet faworyt przegra przy minimalnej różnicy (np. <=5 pkt) i ma wysoką notę, jest kandydatem na Lucky Losera
+        ll_candidate = is_close or (pts_a is not None and pts_b is not None and min(pts_a, pts_b) >= 120.0)
+
+        pairs.append({
+            "pair_no": pair_num,
+            "seed_no": 26 - pair_num,  # 25 -> 1 (1 = #1 vs #50)
+            "challenger": a_low,       # #26..#50 (pierwszy na belce)
+            "favorite": b_high,        # #25..#1  (drugi na belce)
+            "qua_pts_gap": pts_gap,
+            "is_close_duel": is_close,
+            "lucky_loser_watch": ll_candidate,
+        })
+
+    return {
+        "ready": True,
+        "place": qua_doc.get("event_place") or clean_place,
+        "country": qua_doc.get("event_country") or "",
+        "qua_session_id": str(qua_doc["_id"]),
+        "qua_date": str(qua_doc.get("date") or "")[:10],
+        "pairs": pairs,
     }
 
 

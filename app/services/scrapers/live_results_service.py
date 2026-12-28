@@ -406,6 +406,25 @@ def _match_athlete(
 # ==========================================
 # DYNAMICZNY WYBÓR SESJI Z BAZY
 # ==========================================
+_GENERIC_TOUR_PLACE_TOKENS = (
+    "four hills",
+    "czterech skoczni",
+    "vierschanzentournee",
+    "raw air",
+    "planica 7",
+    "polski turniej",
+    "world cup",
+    "continental cup",
+)
+
+
+def _is_generic_tour_place(place: str) -> bool:
+    low = str(place or "").strip().lower()
+    if not low:
+        return True
+    return any(tok in low for tok in _GENERIC_TOUR_PLACE_TOKENS)
+
+
 def _serialize_session_summary(
     doc: Optional[Dict[str, Any]],
     round_code: Optional[str] = None,
@@ -414,7 +433,10 @@ def _serialize_session_summary(
         return None
     return {
         "id": str(doc.get("_id") or ""),
+        "event_id": str(doc.get("event_id") or ""),
         "event_place": doc.get("event_place") or "",
+        "event_country": str(doc.get("event_country") or "").strip().upper(),
+        "category_code": str(doc.get("category_code") or "").strip().upper(),
         "title": doc.get("title") or "",
         "session_type": _normalize_session_type(doc),
         "date": str(doc.get("date") or "")[:10],
@@ -422,6 +444,63 @@ def _serialize_session_summary(
         "codex": _normalize_codex(doc.get("codex")),
         "round_code": round_code,
     }
+
+
+async def _resolve_session_display_summary(
+    db,
+    doc: Optional[Dict[str, Any]],
+    round_code: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    summary = _serialize_session_summary(doc, round_code=round_code)
+    if not summary or db is None:
+        return summary
+
+    need_place = _is_generic_tour_place(summary.get("event_place") or "")
+    need_country = not summary.get("event_country")
+    need_cat = not summary.get("category_code")
+    if not (need_place or need_country or need_cat):
+        return summary
+
+    # Spróbuj uzupełnić rzeczywistą nazwę miejscowości i flagę z sąsiednich sesji tego samego eventu / weekendu
+    d_str = summary.get("date") or ""
+    or_clauses = []
+    if summary.get("event_id"):
+        or_clauses.append({"event_id": summary["event_id"]})
+    if d_str and len(d_str) == 10:
+        try:
+            d0 = datetime.date.fromisoformat(d_str)
+            d_min = (d0 - datetime.timedelta(days=2)).isoformat()
+            d_max = (d0 + datetime.timedelta(days=1)).isoformat()
+            or_clauses.append({"date": {"$gte": d_min, "$lte": d_max}})
+        except ValueError:
+            pass
+
+    if or_clauses:
+        siblings = await db["sessions"].find(
+            {"$or": or_clauses, "is_cancelled": {"$ne": True}},
+            {"event_id": 1, "event_place": 1, "event_country": 1, "category_code": 1, "date": 1},
+        ).to_list(length=30)
+
+        target_cat = summary.get("category_code") or "WC"
+        for sib in siblings:
+            sib_place = str(sib.get("event_place") or "").strip()
+            sib_country = str(sib.get("event_country") or "").strip().upper()
+            sib_cat = str(sib.get("category_code") or "").strip().upper()
+            if sib_cat and target_cat and sib_cat != target_cat:
+                continue
+            if need_place and sib_place and not _is_generic_tour_place(sib_place):
+                summary["event_place"] = sib_place
+                need_place = False
+            if need_country and sib_country:
+                summary["event_country"] = sib_country
+                need_country = False
+            if need_cat and sib_cat:
+                summary["category_code"] = sib_cat
+                need_cat = False
+            if not (need_place or need_country or need_cat):
+                break
+
+    return summary
 
 
 async def find_active_or_next_live_session(
@@ -1660,7 +1739,7 @@ async def get_live_status(db) -> Dict[str, Any]:
             "state": "IDLE",
             "pulse_level": "none",
             "active_session": None,
-            "next_session": _serialize_session_summary(next_session),
+            "next_session": await _resolve_session_display_summary(db, next_session),
             "data_version": data_version,
             **latest_results_meta,
         }
@@ -1710,12 +1789,17 @@ async def get_live_status(db) -> Dict[str, Any]:
         pulse_level = "none"
         state = "IDLE"
 
+    active_summary, next_summary = await asyncio.gather(
+        _resolve_session_display_summary(db, active_session, round_code=round_code),
+        _resolve_session_display_summary(db, next_session),
+    )
+
     payload = {
         "enabled": True,
         "state": state,
         "pulse_level": pulse_level,
-        "active_session": _serialize_session_summary(active_session, round_code=round_code),
-        "next_session": _serialize_session_summary(next_session),
+        "active_session": active_summary,
+        "next_session": next_summary,
         "data_version": data_version,
         **latest_results_meta,
     }
