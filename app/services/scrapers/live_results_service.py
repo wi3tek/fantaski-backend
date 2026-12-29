@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 _LIVE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 3)))
 _LIVE_CACHE_TTL_CONFIGURED: int = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 3))
 _LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=4, ttl=15)
+_R1_ENTRIES_CACHE: TTLCache = TTLCache(maxsize=64, ttl=6 * 3600)
 _ATHLETE_BY_FIS_CACHE: TTLCache = TTLCache(maxsize=2, ttl=6 * 3600)
 _CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
 
@@ -682,7 +683,7 @@ async def find_active_or_next_live_session(
         )
         candidates = await cursor.to_list(length=200)
 
-        active_hits: List[Tuple[int, float, Dict[str, Any]]] = []
+        active_hits: List[Tuple[int, int, int, float, int, Dict[str, Any]]] = []
         future_hits: List[Tuple[datetime.datetime, Dict[str, Any]]] = []
         training_in_window: List[Tuple[float, Dict[str, Any]]] = []
         has_soft_pre = False
@@ -711,7 +712,14 @@ async def find_active_or_next_live_session(
 
                 if not is_done and win_start <= now_pl <= win_end:
                     dist_sec = abs((start_dt - now_pl).total_seconds())
-                    active_hits.append((0, dist_sec, doc))
+                    is_generic = 1 if (
+                        _is_generic_tour_place(doc.get("event_place") or "")
+                        or _is_missing_event_country(doc.get("event_country"))
+                    ) else 0
+                    no_codex = 0 if _normalize_codex(doc.get("codex")) else 1
+                    docs_list = doc.get("documents") if isinstance(doc.get("documents"), list) else []
+                    no_docs = 0 if docs_list else 1
+                    active_hits.append((0, is_generic, no_codex, round(dist_sec / 60.0), -len(docs_list) + no_docs, doc))
                 elif not is_done and soft_start <= now_pl < win_start:
                     has_soft_pre = True
 
@@ -728,8 +736,8 @@ async def find_active_or_next_live_session(
                     training_in_window.append((abs((start_dt - now_pl).total_seconds()), doc))
 
         if active_hits:
-            active_hits.sort(key=lambda item: (item[0], item[1]))
-            active_session = active_hits[0][2]
+            active_hits.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+            active_session = active_hits[0][5]
             window_state = "active"
         elif has_soft_pre:
             window_state = "soft_pre"
@@ -776,9 +784,11 @@ async def find_active_or_next_live_session(
         )
 
     final_codex = norm_override or (_normalize_codex(selected_session.get("codex")) if selected_session else None)
+    active_alternatives = [item[5] for item in active_hits] if "active_hits" in locals() and active_hits else []
 
     return {
         "active_session": active_session,
+        "active_alternatives": active_alternatives,
         "next_session": next_session,
         "selected_session": selected_session,
         "training_probe_session": training_probe_session,
@@ -1490,7 +1500,7 @@ def _parse_fallback_html_results(
     entries: List[Dict[str, Any]] = []
     default_round = round_code or 1
 
-    for li in rows:
+    for row_idx, li in enumerate(rows, start=1):
         rank_el = li.select_one("div.col_rank")
         bib_el = li.select_one("div.col_bib")
         name_el = li.select_one("div.col_name")
@@ -1559,6 +1569,7 @@ def _parse_fallback_html_results(
         entries.append({
             "rank": rank,
             "bib": bib,
+            "start_order": row_idx,
             "fis_code": fis_code,
             "name": name,
             "country": country,
@@ -1568,6 +1579,42 @@ def _parse_fallback_html_results(
             "competition_points": comp_pts,
             "status": status_val,
         })
+
+    if not entries:
+        # Obsługa tabeli HTML (np. results-pda.htm z kolumnami Rk | Bib | Name | NSA | Total Pts | Diff)
+        for tr_idx, tr in enumerate(soup.select("table tr"), start=1):
+            tds = tr.find_all("td")
+            if len(tds) < 3:
+                continue
+            texts = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)) for td in tds]
+            rk_val = _to_int(texts[0])
+            bib_val = _to_int(texts[1])
+            name_val = texts[2]
+            if not name_val or name_val.lower() in {"name", "athlete", "competitor", "bib"}:
+                continue
+            nsa_text = texts[3].upper() if len(texts) > 3 else ""
+            m_nsa = re.search(r"\b([A-Z]{3})\b", nsa_text)
+            country_val = m_nsa.group(1) if m_nsa else nsa_text[:3]
+            pts_val = _to_float(texts[4]) if len(texts) > 4 else None
+            ath = _match_athlete(None, name_val, country_val, by_fis, by_name_country)
+            fis_code = ath.get("fis_code") if ath else None
+            if ath and ath.get("name"):
+                name_val = ath["name"]
+            if ath and not country_val and ath.get("country"):
+                country_val = ath["country"]
+            entries.append({
+                "rank": rk_val,
+                "bib": bib_val,
+                "start_order": tr_idx,
+                "fis_code": fis_code,
+                "name": name_val,
+                "country": country_val,
+                "price": ath.get("price") if ath else None,
+                "jumps": [],
+                "total_points": pts_val,
+                "competition_points": _compute_competition_points(rk_val, is_competition, is_team, None),
+                "status": "OK" if pts_val is not None else "",
+            })
 
     return _sort_entries(entries)
 
@@ -1667,6 +1714,15 @@ async def _fetch_fallback_snapshot(
     if not entries and not status_info.get("round_code") and not status_info.get("status_label") and not status_info.get("messages"):
         return None
 
+    has_session_jumps = any(
+        entry.get("total_points") is not None
+        or any(
+            isinstance(j, dict) and (j.get("distance") is not None or j.get("points") is not None)
+            for j in (entry.get("jumps") or [])
+        )
+        for entry in entries
+    )
+
     state = _derive_state(
         round_code=round_code,
         status_label=status_info.get("status_label"),
@@ -1676,6 +1732,19 @@ async def _fetch_fallback_snapshot(
         startlist_count=len(entries),
         has_active_session_window=session_doc is not None,
     )
+    if not has_session_jumps and state == "LIVE":
+        state = "STARTING_SOON"
+
+    next_jumper = None
+    if not has_session_jumps and entries:
+        first_scheduled = entries[0]
+        next_jumper = _sanitize_for_output({
+            "bib": first_scheduled.get("bib"),
+            "fis_code": first_scheduled.get("fis_code"),
+            "name": first_scheduled.get("name"),
+            "country": first_scheduled.get("country"),
+            "price": first_scheduled.get("price"),
+        })
 
     return {
         "enabled": True,
@@ -1690,7 +1759,8 @@ async def _fetch_fallback_snapshot(
         "available_states": [],
         "messages": status_info.get("messages") or [],
         "current_jumper": None,
-        "next_jumper": None,
+        "next_jumper": next_jumper,
+        "has_session_jumps": has_session_jumps,
         "startlist_count": len(entries),
         "raceinfo": raceinfo,
         "entries": entries,
@@ -1719,15 +1789,159 @@ def _attach_session_context(snapshot: Dict[str, Any], session_doc: Optional[Dict
     return out
 
 
+def _entry_identity_keys(entry: Dict[str, Any]) -> Tuple[Optional[str], Optional[int], str]:
+    fc = str(entry.get("fis_code")).strip() if entry.get("fis_code") is not None and str(entry.get("fis_code")).strip() else None
+    bib = _to_int(entry.get("bib"))
+    name = re.sub(r"\s+", " ", str(entry.get("name") or "").strip().lower())
+    return (fc, bib, name)
+
+
+def _merge_r1_and_r2_entries(
+    codex: str,
+    snapshot: Dict[str, Any],
+    session_doc: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Zachowuje w pamięci 50 skoczków z 1. serii i w trakcie 2. serii (gdy źródło wysyła tylko Top 30)
+    dopisuje brakujących (odpadłych po 1. serii) z oznaczeniem `eliminated=True`, aby cały konkurs
+    był widoczny spójnie w jednym oknie.
+    """
+    entries = snapshot.get("entries")
+    if not isinstance(entries, list) or not entries:
+        return snapshot
+
+    rc_low = str(snapshot.get("round_code") or "").strip().lower()
+    if rc_low in _TRAINING_ROUND_CODES or rc_low in {"q", "q1", "qua", "qualification"}:
+        return snapshot
+    if session_doc and _normalize_session_type(session_doc) in (_TRAINING_SESSION_TYPES | {"QUA", "QUALIFICATION"}):
+        return snapshot
+
+    has_jumps = bool(snapshot.get("has_session_jumps")) or any(
+        e.get("total_points") is not None or bool(e.get("jumps")) for e in entries if isinstance(e, dict)
+    )
+
+    if (rc_low in {"r1", "1"} or (rc_low == "" and len(entries) > 35)) and has_jumps:
+        snapshot_entries = [copy.deepcopy(e) for e in entries if isinstance(e, dict)]
+        for e in snapshot_entries:
+            e["eliminated"] = False
+        _R1_ENTRIES_CACHE[codex] = snapshot_entries
+        snapshot["entries"] = snapshot_entries
+        return snapshot
+
+    if rc_low in {"r2", "2", "official", "final"} and len(entries) <= 35:
+        r1_entries = _R1_ENTRIES_CACHE.get(codex)
+        if not r1_entries:
+            return snapshot
+
+        r1_by_fis: Dict[str, Dict[str, Any]] = {}
+        r1_by_bib: Dict[int, Dict[str, Any]] = {}
+        r1_by_name: Dict[str, Dict[str, Any]] = {}
+        for r1_e in r1_entries:
+            fc, bib, nm = _entry_identity_keys(r1_e)
+            if fc:
+                r1_by_fis[fc] = r1_e
+            if bib is not None:
+                r1_by_bib[bib] = r1_e
+            if nm:
+                r1_by_name[nm] = r1_e
+
+        seen_fis = set()
+        seen_bib = set()
+        seen_name = set()
+        merged_active: List[Dict[str, Any]] = []
+
+        leader_pts: Optional[float] = None
+        for cur in entries:
+            if not isinstance(cur, dict):
+                continue
+            cur_copy = copy.deepcopy(cur)
+            cur_copy["eliminated"] = False
+            fc, bib, nm = _entry_identity_keys(cur_copy)
+            if fc:
+                seen_fis.add(fc)
+            if bib is not None:
+                seen_bib.add(bib)
+            if nm:
+                seen_name.add(nm)
+
+            # Jeśli wpis z R2 ma tylko 1 skok (np. fallback HTML), doklej 1. skok z cache R1
+            r1_match = (r1_by_fis.get(fc) if fc else None) or (r1_by_bib.get(bib) if bib is not None else None) or (r1_by_name.get(nm) if nm else None)
+            cur_jumps = cur_copy.get("jumps") if isinstance(cur_copy.get("jumps"), list) else []
+            if r1_match and len(cur_jumps) == 1:
+                j0 = cur_jumps[0]
+                if str(j0.get("round") or "") in {"2", "r2"} and r1_match.get("jumps"):
+                    r1_j0 = copy.deepcopy(r1_match["jumps"][0])
+                    r1_j0.setdefault("round", 1)
+                    cur_copy["jumps"] = [r1_j0, j0]
+
+            tp = cur_copy.get("total_points")
+            if isinstance(tp, (int, float)):
+                if leader_pts is None or float(tp) > leader_pts:
+                    leader_pts = float(tp)
+            merged_active.append(cur_copy)
+
+        eliminated_rows: List[Dict[str, Any]] = []
+        for r1_e in r1_entries:
+            fc, bib, nm = _entry_identity_keys(r1_e)
+            if (fc and fc in seen_fis) or (bib is not None and bib in seen_bib) or (nm and nm in seen_name):
+                continue
+            elim = copy.deepcopy(r1_e)
+            elim["eliminated"] = True
+            elim["competition_points"] = None
+            tp = elim.get("total_points")
+            if leader_pts is not None and isinstance(tp, (int, float)):
+                elim["diff_points"] = round(float(tp) - leader_pts, 2)
+            eliminated_rows.append(elim)
+
+        eliminated_rows.sort(
+            key=lambda e: (
+                0 if isinstance(e.get("rank"), int) and e["rank"] > 0 else 1,
+                e.get("rank") or 9999,
+                -(e.get("total_points") or 0.0),
+                e.get("bib") or 9999,
+            )
+        )
+        snapshot["entries"] = merged_active + eliminated_rows
+        snapshot["startlist_count"] = max(int(snapshot.get("startlist_count") or 0), len(snapshot["entries"]))
+    return snapshot
+
+
+def _confront_primary_and_fallback(
+    primary: Optional[Dict[str, Any]],
+    fallback: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if primary is None:
+        return fallback
+    if fallback is None:
+        return primary
+    p_entries = primary.get("entries") or []
+    f_entries = fallback.get("entries") or []
+    if not p_entries and f_entries:
+        merged = copy.deepcopy(primary)
+        merged["entries"] = copy.deepcopy(f_entries)
+        merged["startlist_count"] = max(int(primary.get("startlist_count") or 0), len(f_entries))
+        if not merged.get("next_jumper") and fallback.get("next_jumper"):
+            merged["next_jumper"] = copy.deepcopy(fallback["next_jumper"])
+        if not merged.get("has_session_jumps") and fallback.get("has_session_jumps"):
+            merged["has_session_jumps"] = fallback["has_session_jumps"]
+        if not merged.get("round_code") and fallback.get("round_code"):
+            merged["round_code"] = fallback["round_code"]
+        if not merged.get("status_label") and fallback.get("status_label"):
+            merged["status_label"] = fallback["status_label"]
+        return merged
+    return primary
+
+
 async def _fetch_live_snapshot_uncached(db, codex: str, session_doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     by_fis, by_name_country = await _get_athletes_lookup(db)
     async with httpx.AsyncClient(headers=DEFAULT_HEADERS, follow_redirects=True) as client:
         primary = await _fetch_primary_snapshot(client, codex, by_fis, by_name_country, session_doc)
-        if primary is not None:
-            return primary
+        if primary is not None and (primary.get("entries") or []):
+            return _merge_r1_and_r2_entries(codex, primary, session_doc)
         fallback = await _fetch_fallback_snapshot(client, codex, by_fis, by_name_country, session_doc)
-        if fallback is not None:
-            return fallback
+        chosen = _confront_primary_and_fallback(primary, fallback)
+        if chosen is not None:
+            return _merge_r1_and_r2_entries(codex, chosen, session_doc)
 
     return _empty_snapshot(
         enabled=True,
@@ -1844,6 +2058,10 @@ def evaluate_live_finish_eligibility(
         or any(tok in status_label_low for tok in _COMPLETED_ONLY_TOKENS)
     )
 
+    active_entries = [e for e in entries if isinstance(e, dict) and not e.get("eliminated")]
+    if not active_entries:
+        active_entries = [e for e in entries if isinstance(e, dict)]
+
     # Dla zawodów dwuseryjnych (COMPETITION), dopóki nie są oficjalnie zakończone:
     stype = _normalize_session_type(session_doc) if session_doc else ""
     is_two_round_comp = (
@@ -1855,23 +2073,21 @@ def evaluate_live_finish_eligibility(
         if round_code in {"r1", "1"}:
             return False, "Nie można zakończyć konkursu przed zakończeniem 2. serii."
         if round_code in {"r2", "2"}:
-            if len(entries) <= 35:
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
+            if len(active_entries) <= 35:
+                for entry in active_entries:
                     status_up = str(entry.get("status") or "").strip().upper()
                     jumps = entry.get("jumps") if isinstance(entry.get("jumps"), list) else []
                     if status_up not in _UNSCORED_FINAL_STATUSES and len(jumps) < 2:
                         return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
             else:
                 finalists = [
-                    e for e in entries
-                    if isinstance(e, dict) and (
+                    e for e in active_entries
+                    if (
                         (isinstance(e.get("rank"), int) and e["rank"] <= 30)
                         or (isinstance(e.get("jumps"), list) and len(e["jumps"]) >= 2)
                     )
                 ]
-                if len(finalists) < min(30, len(entries)):
+                if len(finalists) < min(30, len(active_entries)):
                     return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
                 for entry in finalists:
                     status_up = str(entry.get("status") or "").strip().upper()
@@ -1883,8 +2099,8 @@ def evaluate_live_finish_eligibility(
     if not is_explicit_finish and snapshot.get("next_jumper") is not None:
         return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
 
-    for entry in entries:
-        if not isinstance(entry, dict) or not _is_entry_completed(entry):
+    for entry in active_entries:
+        if not _is_entry_completed(entry):
             return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
 
     return True, None
@@ -1957,7 +2173,29 @@ async def get_live_results_snapshot(
             return out
         snapshot = await _fetch_live_snapshot_uncached(db, codex, selected_session)
         cache[codex] = snapshot
+
+        # Jeśli domyślnie wybrany dokument (np. duplikat z innym codexem) nie zwrócił listy startowej,
+        # sprawdź alternatywne aktywne sesje z tego samego okna czasowego.
+        if not session_id and not codex_override and not (snapshot.get("entries") or []):
+            for alt_doc in (selection.get("active_alternatives") or [])[:3]:
+                alt_codex = _normalize_codex(alt_doc.get("codex"))
+                if not alt_codex or alt_codex == codex:
+                    continue
+                alt_cached = cache.get(alt_codex)
+                if alt_cached is None:
+                    alt_cached = await _fetch_live_snapshot_uncached(db, alt_codex, alt_doc)
+                    cache[alt_codex] = alt_cached
+                if (alt_cached.get("entries") or []) or (
+                    snapshot.get("source_used") == "none" and alt_cached.get("source_used") != "none"
+                ):
+                    selected_session = alt_doc
+                    codex = alt_codex
+                    snapshot = alt_cached
+                    available_sessions = await _fetch_event_sessions_for_live(db, alt_doc)
+                    break
+
         out = copy.deepcopy(snapshot)
+        out = _attach_session_context(out, selected_session, codex)
         out["available_sessions"] = available_sessions
         out["session_summary"] = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
@@ -2409,6 +2647,73 @@ def _convert_live_entries_to_session_results(
     return results
 
 
+async def _resolve_live_save_target_doc(
+    db,
+    base_session_doc: Dict[str, Any],
+    round_code: Optional[str],
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    Rozwiązuje właściwy dokument docelowy zapisu wyników LIVE:
+    Gdy na tym samym linku/codexie przed konkursem lub kwalifikacjami rozgrywana jest
+    seria próbna (`tr`/`trial`) lub treningowa (`t1`..`t4`), zapisuje wyniki do osobnej sesji
+    `*_TRIAL` / `*_TRAINING[_n]` i nie blokuje głównego konkursu/kwalifikacji!
+    """
+    rc_low = str(round_code or "").strip().lower()
+    base_type = _normalize_session_type(base_session_doc)
+
+    suffix: Optional[str] = None
+    target_type: Optional[str] = None
+    title_prefix = ""
+
+    if rc_low in {"tr", "trial"} and base_type != "TRIAL":
+        suffix = "TRIAL"
+        target_type = "TRIAL"
+        title_prefix = "Trial Round"
+    elif rc_low in {"t1", "t2", "t3", "t4"} and base_type != "TRAINING":
+        t_num = rc_low[1:]
+        suffix = "TRAINING" if t_num == "1" else f"TRAINING_{t_num}"
+        target_type = "TRAINING"
+        title_prefix = f"Training {t_num}"
+
+    if not suffix or not target_type:
+        return base_session_doc, False
+
+    race_id = str(base_session_doc.get("raceId") or "").strip()
+    codex = _normalize_codex(base_session_doc.get("codex")) or ""
+    if race_id and codex:
+        target_id = f"{race_id}_{codex}_{suffix}"
+    else:
+        target_id = f"{base_session_doc.get('_id')}_{suffix}"
+
+    if db is not None:
+        existing = await db["sessions"].find_one({"_id": target_id})
+        if existing:
+            return existing, True
+
+    place = str(base_session_doc.get("event_place") or "").strip()
+    target_doc: Dict[str, Any] = {
+        "_id": target_id,
+        "event_id": base_session_doc.get("event_id"),
+        "codex": base_session_doc.get("codex"),
+        "raceId": base_session_doc.get("raceId"),
+        "title": f"{title_prefix} - {place}".strip(" -"),
+        "event_place": base_session_doc.get("event_place"),
+        "event_country": base_session_doc.get("event_country"),
+        "season": base_session_doc.get("season"),
+        "category_code": base_session_doc.get("category_code"),
+        "session_type": target_type,
+        "type": base_session_doc.get("type") or "IND",
+        "gender": base_session_doc.get("gender"),
+        "date": base_session_doc.get("date"),
+        "time": base_session_doc.get("time"),
+        "hillSize": base_session_doc.get("hillSize"),
+        "hill_size_unit": base_session_doc.get("hill_size_unit"),
+        "hillType": base_session_doc.get("hillType"),
+        "results_data": {"results": []},
+    }
+    return target_doc, True
+
+
 async def persist_live_session_provisional(
     db,
     session_doc: Dict[str, Any],
@@ -2432,8 +2737,11 @@ async def persist_live_session_provisional(
     from app.services.scrapers.data_validation import validate_session_payload
     from app.services.scrapers.results_job_manager import generate_full_checksum
 
-    target_id = session_doc["_id"]
-    existing_doc = await db["sessions"].find_one({"_id": target_id}) or session_doc
+    resolved_target, is_redirected = await _resolve_live_save_target_doc(
+        db, session_doc, snapshot.get("round_code")
+    )
+    target_id = resolved_target["_id"]
+    existing_doc = resolved_target if is_redirected else (await db["sessions"].find_one({"_id": target_id}) or resolved_target)
 
     existing_results = (existing_doc.get("results_data") or {}).get("results")
     has_existing_results = isinstance(existing_results, list) and len(existing_results) > 0
@@ -2563,27 +2871,37 @@ async def finish_live_session_manually(
     if not selected_session or not selected_session.get("_id"):
         return {"status": "no_active_session", "saved": False}
 
-    target_id = selected_session["_id"]
+    base_id = selected_session["_id"]
     now_utc = datetime.datetime.now(datetime.timezone.utc)
-    existing_doc = await db["sessions"].find_one({"_id": target_id}) or selected_session
+    base_doc = await db["sessions"].find_one({"_id": base_id}) or selected_session
+
+    snapshot = await get_live_results_snapshot(
+        db=db,
+        session_id=str(base_id),
+        codex_override=codex_override,
+    )
+    resolved_target, is_redirected = await _resolve_live_save_target_doc(
+        db, base_doc, snapshot.get("round_code")
+    )
+    target_id = resolved_target["_id"]
+    existing_doc = resolved_target
     existing_results = (existing_doc.get("results_data") or {}).get("results")
     has_existing_results = isinstance(existing_results, list) and len(existing_results) > 0
 
     if has_existing_results:
         # Nie nadpisuj istniejących wyników — wyłącznie zakończ śledzenie LIVE tej sesji
-        await db["sessions"].update_one(
-            {"_id": target_id},
-            {"$set": {"live_finished_at": now_utc, "last_checked": now_utc}},
-        )
+        if not is_redirected:
+            await db["sessions"].update_one(
+                {"_id": target_id},
+                {"$set": {"live_finished_at": now_utc, "last_checked": now_utc}},
+            )
+            codex_val = _normalize_codex(snapshot.get("codex") or base_doc.get("codex"))
+            if codex_val:
+                _R1_ENTRIES_CACHE.pop(codex_val, None)
         _get_live_cache().clear()
         _clear_live_status_cache_hook()
         return {"status": "skipped_already_exists", "saved": False, "session_id": str(target_id)}
 
-    snapshot = await get_live_results_snapshot(
-        db=db,
-        session_id=str(target_id),
-        codex_override=codex_override,
-    )
     eligible, block_reason = evaluate_live_finish_eligibility(snapshot, existing_doc)
     if not eligible:
         raise ValueError(block_reason or "Nie można teraz zakończyć tej sesji LIVE.")
@@ -2627,15 +2945,20 @@ async def finish_live_session_manually(
         saved = True
         status_str = "saved_live"
     else:
-        await db["sessions"].update_one(
-            {"_id": target_id},
-            {"$set": {"live_finished_at": now_utc, "last_checked": now_utc}},
-        )
+        if not is_redirected:
+            await db["sessions"].update_one(
+                {"_id": target_id},
+                {"$set": {"live_finished_at": now_utc, "last_checked": now_utc}},
+            )
         saved = False
         status_str = "finished_no_results"
 
+    if not is_redirected:
+        codex_val = _normalize_codex(snapshot.get("codex") or base_doc.get("codex"))
+        if codex_val:
+            _R1_ENTRIES_CACHE.pop(codex_val, None)
     clear_cache("short")
     clear_cache("medium")
     _get_live_cache().clear()
     _clear_live_status_cache_hook()
-    return {"status": status_str, "saved": saved, "session_id": str(target_id)}
+    return {"status": status_str, "saved": saved, "session_id": str(target_id), "redirected": is_redirected}

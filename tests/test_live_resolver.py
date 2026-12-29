@@ -2,7 +2,11 @@ import asyncio
 import unittest
 
 from app.services.scrapers.live_results_service import (
+    _confront_primary_and_fallback,
+    _merge_r1_and_r2_entries,
+    _parse_fallback_html_results,
     _parse_primary_json,
+    _resolve_live_save_target_doc,
     _resolve_session_display_summary,
     evaluate_live_finish_eligibility,
 )
@@ -269,6 +273,97 @@ class LiveResolverTests(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertIsNone(msg)
+
+    def test_confronts_primary_empty_with_fis_html_startlist_order(self):
+        html = """
+        <ul>
+          <li><div class="col_rank"></div><div class="col_bib">26</div><div class="col_name">GRANERUD Halvor Egner</div><div class="col_nsa">NOR</div></li>
+          <li><div class="col_rank"></div><div class="col_bib">25</div><div class="col_name">IMHOF Remo</div><div class="col_nsa">SUI</div></li>
+          <li><div class="col_rank"></div><div class="col_bib">1</div><div class="col_name">LINDVIK Marius</div><div class="col_nsa">NOR</div></li>
+        </ul>
+        """
+        fb_entries = _parse_fallback_html_results(html, {}, {}, False, False, "tr")
+        self.assertEqual([e["bib"] for e in fb_entries], [26, 25, 1])
+
+        merged = _confront_primary_and_fallback(
+            {"entries": [], "startlist_count": 0, "state": "STARTING_SOON", "round_code": "tr"},
+            {"entries": fb_entries, "startlist_count": 3, "next_jumper": fb_entries[0], "has_session_jumps": False},
+        )
+        self.assertEqual(len(merged["entries"]), 3)
+        self.assertEqual(merged["next_jumper"]["bib"], 26)
+
+    def test_r2_merges_eliminated_jumpers_from_r1_and_allows_finish(self):
+        codex = "test9022"
+        comp_sess = {"_id": "7830_22", "session_type": "COMPETITION", "type": "IND", "date": "2026-12-29"}
+        r1_entries = [
+            {
+                "rank": idx,
+                "bib": idx,
+                "fis_code": str(2000 + idx),
+                "name": f"JUMPER {idx}",
+                "country": "AUT",
+                "jumps": [{"round": 1, "distance": 135.0 - idx * 0.5, "points": 140.0 - idx}],
+                "total_points": 140.0 - idx,
+                "status": "OK",
+            }
+            for idx in range(1, 51)
+        ]
+        _merge_r1_and_r2_entries(
+            codex,
+            {"round_code": "r1", "has_session_jumps": True, "entries": r1_entries},
+            comp_sess,
+        )
+
+        # W serii 2 FIS przysyła tylko 30 finalistów
+        r2_entries = [
+            {
+                "rank": idx,
+                "bib": idx,
+                "fis_code": str(2000 + idx),
+                "name": f"JUMPER {idx}",
+                "country": "AUT",
+                "jumps": [
+                    {"round": 1, "distance": 135.0 - idx * 0.5, "points": 140.0 - idx},
+                    {"round": 2, "distance": 136.0, "points": 142.0},
+                ],
+                "total_points": (140.0 - idx) + 142.0,
+                "status": "OK",
+            }
+            for idx in range(1, 31)
+        ]
+        snap_r2 = _merge_r1_and_r2_entries(
+            codex,
+            {"round_code": "r2", "state": "LIVE", "has_session_jumps": True, "next_jumper": None, "entries": r2_entries},
+            comp_sess,
+        )
+        self.assertEqual(len(snap_r2["entries"]), 50)
+        self.assertFalse(snap_r2["entries"][0]["eliminated"])
+        self.assertTrue(snap_r2["entries"][30]["eliminated"])
+        self.assertEqual(snap_r2["entries"][30]["rank"], 31)
+
+        ok, msg = evaluate_live_finish_eligibility(snap_r2, comp_sess)
+        self.assertTrue(ok, msg)
+
+    def test_trial_round_on_competition_codex_redirects_to_trial_session(self):
+        class _EmptySessions:
+            async def find_one(self, query):
+                return None
+
+        db = _FakeDb({"sessions": _EmptySessions()})
+        comp_doc = {
+            "_id": "7830_22",
+            "raceId": "7830",
+            "codex": "22",
+            "event_id": "1234",
+            "event_place": "Oberstdorf",
+            "session_type": "COMPETITION",
+            "date": "2026-12-29",
+        }
+        target, redirected = asyncio.run(_resolve_live_save_target_doc(db, comp_doc, "tr"))
+        self.assertTrue(redirected)
+        self.assertEqual(target["_id"], "7830_22_TRIAL")
+        self.assertEqual(target["session_type"], "TRIAL")
+        self.assertEqual(target["event_id"], "1234")
 
 
 if __name__ == "__main__":
