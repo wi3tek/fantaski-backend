@@ -359,6 +359,27 @@ async def get_session_details(request: Request, session_id: str):
     return session
 
 
+@router.get("/sessions/{session_id}/media-stats")
+@limiter.limit("20/minute")
+async def get_session_media_stats_endpoint(
+    request: Request,
+    session_id: str,
+    lang: str = Query(default="pl", max_length=8),
+    _user: Optional[dict] = Depends(get_current_user_optional),
+):
+    """Zwraca cachowane i przetłumaczone podsumowanie pliku FIS Media Stats (Ciekawostki) z linkiem do PDF."""
+    db = request.app.database
+    session = await db["sessions"].find_one(
+        {"_id": session_id},
+        {"_id": 1, "event_place": 1, "documents": 1},
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Nie znaleziono sesji")
+
+    from app.services.media_stats_service import get_media_stats_summary
+    return await get_media_stats_summary(db, session, lang=lang)
+
+
 @router.post("/sessions/{session_id}/refresh")
 @limiter.limit("12/minute")
 async def refresh_single_session(
