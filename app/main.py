@@ -170,6 +170,24 @@ async def lifespan(app: FastAPI):
 
     print("Wszystkie słowniki aplikacyjne zostały pomyślnie załadowane do RAM.")
 
+    bootstrap_pricing_task = None
+    if settings.ENVIRONMENT.lower() not in {"test", "testing"}:
+        import asyncio
+        from app.services.fantasy_pk.pricing_engine import ensure_engine_prices_bootstrapped
+
+        async def _bootstrap_engine_prices_bg(db):
+            try:
+                res = await ensure_engine_prices_bootstrapped(db)
+                if res.get("status") == "bootstrapped":
+                    print(
+                        f"[FantaSKI Pricing] Auto-bootstrap wycen ({res.get('seasons')}) "
+                        f"zakończony dla cykli: {res.get('replayed_tiers')}"
+                    )
+            except Exception as pricing_exc:
+                print(f"[FantaSKI Pricing] Błąd auto-bootstrapu wycen przy starcie: {pricing_exc}")
+
+        bootstrap_pricing_task = asyncio.create_task(_bootstrap_engine_prices_bg(app.database))
+
     auto_refresh_task = None
     if settings.ENVIRONMENT.lower() not in {"test", "testing"} and settings.ENABLE_IN_PROCESS_SCHEDULER:
         import asyncio
@@ -181,6 +199,13 @@ async def lifespan(app: FastAPI):
         print("Scheduler in-process wyłączony (ENABLE_IN_PROCESS_SCHEDULER=False lub środowisko testowe).")
 
     yield  # Tu aplikacja działa i obsługuje żądania
+
+    if bootstrap_pricing_task is not None and not bootstrap_pricing_task.done():
+        bootstrap_pricing_task.cancel()
+        try:
+            await bootstrap_pricing_task
+        except Exception:
+            pass
 
     if auto_refresh_task is not None:
         auto_refresh_task.cancel()

@@ -31,11 +31,15 @@ from app.controller.stats_controller import get_athletes_with_prices
 from app.services.auth_service import Role
 from app.services.fantasy_pk.club_service import get_my_club_details, get_transfer_market, save_my_club
 from app.services.fantasy_pk.pricing_engine import (
+    _advance_ema_on_participation,
     _compute_cross_tier_weighted_avg,
     _compute_price_from_weighted_avg,
+    _decay_ema_on_absence,
     _delta_from_performance_diff,
     _expected_points_for_price,
     ensure_debutant_pk_prices,
+    ensure_engine_prices_bootstrapped,
+    get_tier_prices_map,
     replay_season_prices,
     replay_seasons_prices,
     seed_pk_prices,
@@ -897,9 +901,81 @@ class TestCrossTierPricingAndReplay2027(unittest.IsolatedAsyncioTestCase):
         # dzięki czemu solidne punkty w TOP6/podium (45 pkt dla 1.5, 80 pkt dla 2.0) nie powodują spadków
         exp_15 = _expected_points_for_price(1.5)
         exp_20 = _expected_points_for_price(2.0)
-        self.assertLessEqual(exp_20, 75.0)
+        self.assertLessEqual(exp_20, 60.0)
         self.assertGreaterEqual(_delta_from_performance_diff(45.0 - exp_15, expected_pts=exp_15), 0.0)
         self.assertGreaterEqual(_delta_from_performance_diff(80.0 - exp_20, expected_pts=exp_20), 0.0)
+
+    def test_esm_aligned_ema_own_tier_priority_and_zero_prior(self):
+        # 1) Zawodnik z zerami w wynikach dostaje dokładnie 0.1 (brak sztucznego podbicia przez prior)
+        zero_wc = [
+            _make_session(f"Z_WC_{i}", "WC", "2027", f"2026-12-0{i}", "Wisla", [{"fis_code": 9001, "rank": 40, "status": "CLASSIFIED"}])
+            for i in range(1, 4)
+        ]
+        zero_avgs = _compute_cross_tier_weighted_avg({"WC": zero_wc, "COC": [], "FC": []}, "WC")
+        self.assertEqual(zero_avgs[9001], 0.0)
+        self.assertEqual(_compute_price_from_weighted_avg(zero_avgs[9001], has_starts=True), 0.1)
+
+        # 2) Priorytet własnego cyklu: przy >=5 startach WC okazjonalny start w COC nie zniekształca ceny WC
+        wc_sessions = [
+            _make_session(f"P_WC_{i}", "WC", "2027", f"2026-12-{10+i}", "Ruka", [{"fis_code": 9002, "rank": 5, "status": "CLASSIFIED"}])
+            for i in range(5)  # 5x 45 pkt WC
+        ]
+        coc_sessions_low = [
+            _make_session("P_COC_1", "COC", "2027", "2026-11-15", "Engelberg", [{"fis_code": 9002, "rank": 35, "status": "CLASSIFIED"}])
+        ]
+        avgs_wc_only = _compute_cross_tier_weighted_avg({"WC": wc_sessions, "COC": []}, "WC")
+        avgs_wc_plus_coc = _compute_cross_tier_weighted_avg({"WC": wc_sessions, "COC": coc_sessions_low}, "WC")
+        self.assertEqual(avgs_wc_plus_coc[9002], avgs_wc_only[9002])
+
+        # 3) EMA po starcie podnosi wycenę, a absencja wygasza ją łagodnie bez załamania do 0.1
+        ema_after_podium, starts_after, p_after = _advance_ema_on_participation(10.0, 10.0, 80.0)
+        self.assertGreater(ema_after_podium, 10.0)
+        self.assertEqual(starts_after, 11.0)
+        self.assertGreater(p_after, 0.5)
+
+        decayed_ema, p_decayed = _decay_ema_on_absence(ema_after_podium, starts_after)
+        self.assertLess(decayed_ema, ema_after_podium)
+        self.assertGreater(decayed_ema, ema_after_podium * 0.85)
+        self.assertGreaterEqual(p_decayed, 0.5)
+
+    async def test_cold_db_auto_bootstrap_and_unified_tier_store(self):
+        db = await self._build_fixture_db()
+        # Dobieramy starty w 2027, tak aby 1001 osiągnął próg 3 startów WC (samonaprawa zimnej bazy w endpointzie)
+        await db["sessions"].insert_many([
+            _make_session(
+                "2027_WC_2", "WC", "2027", "2026-11-29", "Ruka",
+                [{"fis_code": 1001, "rank": 2, "status": "CLASSIFIED"}],
+            ),
+            _make_session(
+                "2027_WC_3", "WC", "2027", "2026-12-05", "Wisla",
+                [{"fis_code": 1001, "rank": 1, "status": "CLASSIFIED"}],
+            ),
+        ])
+        self.assertEqual(await db["engine_tier_prices"].count_documents({}), 0)
+
+        regular_user = {"_id": "u_cold", "role": Role.USER}
+        req = _make_request(db)
+        with patch("app.services.fantasy_pk.pricing_engine.get_current_fis_season_code", return_value="2027"):
+            hist_res = await get_athlete_engine_price_history(1001, req, season=None, user=regular_user)
+
+        self.assertTrue(hist_res["has_history"])
+        self.assertEqual(hist_res["default_tier"], "WC")
+        self.assertEqual(hist_res["available_tiers"], ["WC"])
+
+        # Wszystkie 3 cykle (WC, COC, FC) są niezależnie dostępne w kanonicznym `engine_tier_prices`
+        wc_map = await get_tier_prices_map(db, "WC")
+        coc_map = await get_tier_prices_map(db, "COC")
+        fc_map = await get_tier_prices_map(db, "FC")
+        self.assertIn(1001, wc_map)
+        self.assertIn(1001, coc_map)
+        self.assertIn(1003, coc_map)
+        self.assertIn(1003, fc_map)
+        self.assertNotIn(1003, wc_map)
+
+        # Ponowne wywołanie bootstrapu jest no-op
+        with patch("app.services.fantasy_pk.pricing_engine.get_current_fis_season_code", return_value="2027"):
+            second_boot = await ensure_engine_prices_bootstrapped(db)
+        self.assertEqual(second_boot["status"], "already_ready")
 
 
 if __name__ == "__main__":

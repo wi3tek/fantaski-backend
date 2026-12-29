@@ -25,9 +25,16 @@ logger = logging.getLogger(__name__)
 
 ENGINE_TIERS: Tuple[str, ...] = ("COC", "WC", "FC")
 _SEED_COMPETITIONS_LIMIT = 15
+_SEED_TIME_DECAY = 0.92
 _WC_QUA_SOFT_INCREMENT = 0.1
-_PRIOR_WEIGHT = 1.5
-_PRIOR_AVG_POINTS = 4.0
+_PRIOR_WEIGHT = 2.5
+_PRIOR_AVG_POINTS = 0.0
+_PRICE_CURVE_SCALE_PTS = 60.0
+_PRICE_CURVE_GAMMA = 0.85
+_EMA_ALPHA = 0.14
+_EMA_ABSENCE_DECAY = 0.10
+_MIN_OWN_STARTS_BEFORE_CROSS_TIER = 5
+_CROSS_TIER_SAMPLE_WEIGHT = 0.5
 
 # Krzyżowe przeliczniki punktów między cyklami (waga punktów źródłowych względem docelowego cyklu)
 CROSS_TIER_MULTIPLIERS: Dict[str, Dict[str, float]] = {
@@ -110,10 +117,10 @@ def _compute_price_from_weighted_avg(
     has_starts: bool,
     soft_wc_qua_bonus: bool = False,
 ) -> float:
-    """Przelicza ważoną średnią punktów na cenę [0.1..2.0] ze stopniem 0.1."""
+    """Przelicza ważoną średnią / EMA punktów na cenę [0.1..2.0] ze stopniem 0.1."""
     if has_starts:
-        norm = max(0.0, float(weighted_avg)) / 75.0
-        base = 0.1 + 1.9 * (norm ** 0.85)
+        norm = max(0.0, float(weighted_avg)) / _PRICE_CURVE_SCALE_PTS
+        base = 0.1 + 1.9 * (norm ** _PRICE_CURVE_GAMMA)
     else:
         base = 0.1
         if soft_wc_qua_bonus:
@@ -140,16 +147,43 @@ def _expected_points_for_price(price: float) -> float:
     if p <= PK_PRICE_MIN:
         return 0.0
     ratio = max(0.0, (p - 0.1) / 1.9)
-    expected = (ratio ** (1.0 / 0.85)) * 75.0
-    return min(75.0, max(0.0, expected))
+    expected = (ratio ** (1.0 / _PRICE_CURVE_GAMMA)) * _PRICE_CURVE_SCALE_PTS
+    return min(_PRICE_CURVE_SCALE_PTS, max(0.0, expected))
+
+
+def _advance_ema_on_participation(
+    prev_ema: float,
+    eff_starts: float,
+    actual_pts: float,
+) -> Tuple[float, float, float]:
+    """
+    Aktualizuje wykładniczą średnią kroczącą (EMA) po występie w oficjalnym konkursie
+    docelowego cyklu i zwraca krotkę `(new_ema, new_eff_starts, new_price)`.
+    Dla debiutantów płynnie przechodzi z bayesowskiego uśrednienia startów w stałe `_EMA_ALPHA`.
+    """
+    new_starts = max(0.0, float(eff_starts)) + 1.0
+    alpha_eff = max(_EMA_ALPHA, 1.0 / (new_starts + _PRIOR_WEIGHT))
+    new_ema = max(0.0, (1.0 - alpha_eff) * float(prev_ema) + alpha_eff * float(actual_pts))
+    new_price = _compute_price_from_weighted_avg(new_ema, has_starts=True)
+    return round(new_ema, 4), round(new_starts, 2), new_price
+
+
+def _decay_ema_on_absence(
+    prev_ema: float,
+    eff_starts: float,
+) -> Tuple[float, float]:
+    """
+    Łagodnie wygasza EMA przy absencji w kolejnym konkursie danego cyklu
+    i przelicza wynikającą z tego cenę.
+    """
+    new_ema = max(0.0, (1.0 - _EMA_ABSENCE_DECAY) * float(prev_ema))
+    has_hist = float(eff_starts) > 0.0 or new_ema > 0.0
+    new_price = _compute_price_from_weighted_avg(new_ema, has_starts=has_hist)
+    return round(new_ema, 4), new_price
 
 
 def _delta_from_performance_diff(diff: float, expected_pts: Optional[float] = None) -> float:
-    """
-    Wyznacza korektę ceny (±0.1 lub ±0.2) na bazie wyniku vs oczekiwania:
-    - eliminuje martwą strefę dla tanich zawodników (0.2–0.4 mln po 0 pkt może spaść do 0.1),
-    - łagodzi spadki ścisłej czołówki (1.3–2.0 mln nie traci po jednym 4.–5. miejscu).
-    """
+    """Pomocniczy kalkulator dyskretnego kroku ceny względem wyniku vs oczekiwania."""
     if expected_pts is not None:
         exp = max(0.0, float(expected_pts))
         up_1 = min(14.0, max(7.0, 6.0 + exp * 0.20))
@@ -177,24 +211,54 @@ def _delta_from_performance_diff(diff: float, expected_pts: Optional[float] = No
     return 0.0
 
 
-def _compute_cross_tier_weighted_avg(
+def _compute_cross_tier_weighted_avg_with_counts(
     sessions_by_tier: Dict[str, List[Dict[str, Any]]],
     target_tier: str,
-) -> Dict[int, float]:
+) -> Tuple[Dict[int, float], Dict[int, float]]:
     """
-    Liczy ważoną średnią z ostatnich ok. 15 konkursów indywidualnych per cykl
-    ze wspólnymi wagami czasowymi i przelicznikami krzyżowymi dla `target_tier`.
+    Liczy ważoną średnią z ostatnich ok. 15 konkursów indywidualnych oraz efektywną liczbę startów.
+    Priorytetem są konkursy docelowego cyklu (`target_tier`): gdy zawodnik ma w nim co najmniej
+    `_MIN_OWN_STARTS_BEFORE_CROSS_TIER` startów, wycena opiera się wyłącznie na tym cyklu;
+    poniżej tego progu wyniki z innych cykli pełnią rolę pomostową z przelicznikiem krzyżowym.
     """
     clean_target = str(target_tier or "").strip().upper()
     multipliers = CROSS_TIER_MULTIPLIERS.get(clean_target)
     if not multipliers:
         raise ValueError(f"Nieznany cykl docelowy: {target_tier}")
 
-    weighted_sum: Dict[int, float] = {}
-    weight_total: Dict[int, float] = {}
+    own_w_sum: Dict[int, float] = {}
+    own_w_tot: Dict[int, float] = {}
+    own_count: Dict[int, int] = {}
+
+    for idx, sess in enumerate((sessions_by_tier or {}).get(clean_target) or []):
+        if idx >= _SEED_COMPETITIONS_LIMIT:
+            break
+        if not _is_individual_session_doc(sess):
+            continue
+        time_w = max(0.25, _SEED_TIME_DECAY ** idx)
+        results = (sess.get("results_data") or {}).get("results") or []
+        seen_in_session: Set[int] = set()
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            fc = normalize_fis_code(row.get("fis_code"))
+            if fc is None or fc in seen_in_session:
+                continue
+            seen_in_session.add(fc)
+
+            pts = float(_extract_session_points(row))
+            own_w_sum[fc] = own_w_sum.get(fc, 0.0) + time_w * pts
+            own_w_tot[fc] = own_w_tot.get(fc, 0.0) + time_w
+            own_count[fc] = own_count.get(fc, 0) + 1
+
+    cross_w_sum: Dict[int, float] = {}
+    cross_w_tot: Dict[int, float] = {}
+    cross_eff_n: Dict[int, float] = {}
 
     for raw_tier, sessions in (sessions_by_tier or {}).items():
         src_tier = str(raw_tier or "").strip().upper()
+        if src_tier == clean_target:
+            continue
         mult = multipliers.get(src_tier, 0.0)
         if mult <= 0.0 or not sessions:
             continue
@@ -202,7 +266,7 @@ def _compute_cross_tier_weighted_avg(
         for idx, sess in enumerate(sessions[:_SEED_COMPETITIONS_LIMIT]):
             if not _is_individual_session_doc(sess):
                 continue
-            time_w = max(0.25, 1.0 - 0.05 * idx)
+            time_w = max(0.25, _SEED_TIME_DECAY ** idx)
             results = (sess.get("results_data") or {}).get("results") or []
             seen_in_session: Set[int] = set()
             for row in results:
@@ -213,19 +277,48 @@ def _compute_cross_tier_weighted_avg(
                     continue
                 seen_in_session.add(fc)
 
-                pts = _extract_session_points(row) * mult
-                weighted_sum[fc] = weighted_sum.get(fc, 0.0) + time_w * pts
-                weight_total[fc] = weight_total.get(fc, 0.0) + time_w
+                oc = own_count.get(fc, 0)
+                if oc >= _MIN_OWN_STARTS_BEFORE_CROSS_TIER:
+                    continue
+                sample_w = 1.0 if oc == 0 else _CROSS_TIER_SAMPLE_WEIGHT
+                eff_w = time_w * sample_w
+                pts = float(_extract_session_points(row)) * mult
+                cross_w_sum[fc] = cross_w_sum.get(fc, 0.0) + eff_w * pts
+                cross_w_tot[fc] = cross_w_tot.get(fc, 0.0) + eff_w
+                cross_eff_n[fc] = cross_eff_n.get(fc, 0.0) + sample_w
 
+    all_codes = set(own_w_tot.keys()) | set(cross_w_tot.keys())
     averages: Dict[int, float] = {}
-    for fc, w_sum in weighted_sum.items():
-        w_tot = weight_total.get(fc, 0.0)
+    eff_counts: Dict[int, float] = {}
+    for fc in all_codes:
+        oc = own_count.get(fc, 0)
+        if oc >= _MIN_OWN_STARTS_BEFORE_CROSS_TIER:
+            w_sum = own_w_sum.get(fc, 0.0)
+            w_tot = own_w_tot.get(fc, 0.0)
+            eff_n = float(oc)
+        else:
+            w_sum = own_w_sum.get(fc, 0.0) + cross_w_sum.get(fc, 0.0)
+            w_tot = own_w_tot.get(fc, 0.0) + cross_w_tot.get(fc, 0.0)
+            eff_n = min(float(_SEED_COMPETITIONS_LIMIT), float(oc) + cross_eff_n.get(fc, 0.0))
         if w_tot <= 0.0:
             continue
         averages[fc] = round(
             (w_sum + _PRIOR_WEIGHT * _PRIOR_AVG_POINTS) / (w_tot + _PRIOR_WEIGHT),
             2,
         )
+        eff_counts[fc] = round(eff_n, 2)
+    return averages, eff_counts
+
+
+def _compute_cross_tier_weighted_avg(
+    sessions_by_tier: Dict[str, List[Dict[str, Any]]],
+    target_tier: str,
+) -> Dict[int, float]:
+    """
+    Liczy ważoną średnią z ostatnich ok. 15 konkursów indywidualnych per cykl
+    z priorytetem dla własnego cyklu i fallbackiem krzyżowym dla debiutantów.
+    """
+    averages, _ = _compute_cross_tier_weighted_avg_with_counts(sessions_by_tier, target_tier)
     return averages
 
 
@@ -430,10 +523,8 @@ async def seed_pk_prices(
 ) -> Dict[str, Any]:
     """
     Zasiewa / przelicza początkowe ceny Fantasy PK w kolekcji `pk_athletes_prices`
+    (oraz lustrzanie w kanonicznej kolekcji `engine_tier_prices` dla `tier="COC"`)
     na podstawie krzyżowej ważonej średniej z ostatnich ~15 konkursów (COC, WC, FC).
-    Wyceny dostają wyłącznie aktywni zawodnicy (`status == "Active"`, `isDisabled != True`)
-    z co najmniej 1 wynikiem w sesji indywidualnej lub kwalifikacyjnej.
-    Nigdy nie modyfikuje kolekcji `athletes` ani `esm_price_snapshots`.
     """
     if db is None:
         return {"status": "no_db", "seeded_count": 0, "updated_count": 0}
@@ -470,7 +561,7 @@ async def seed_pk_prices(
         ),
     )
 
-    cross_avg_map = _compute_cross_tier_weighted_avg(sessions_by_tier, "COC")
+    cross_avg_map, eff_counts_map = _compute_cross_tier_weighted_avg_with_counts(sessions_by_tier, "COC")
     active_by_fc: Dict[int, Dict[str, Any]] = history_info["active_by_fc"]
     eligible_codes: Set[int] = history_info["any_history_codes"]
 
@@ -488,6 +579,7 @@ async def seed_pk_prices(
     existing_by_id = {doc["_id"]: doc for doc in existing_docs}
 
     ops: List[Any] = []
+    tier_ops: List[Any] = []
     seeded_count = 0
     updated_count = 0
 
@@ -505,6 +597,7 @@ async def seed_pk_prices(
         country_code = str(ath.get("country_code") or "").strip().upper()
         has_starts = fc in cross_avg_map
         weighted_avg = float(cross_avg_map.get(fc, 0.0))
+        eff_starts = float(eff_counts_map.get(fc, 0.0))
         wc_flag = fc in wc_fis_codes
         new_price = _compute_price_from_weighted_avg(
             weighted_avg,
@@ -549,8 +642,30 @@ async def seed_pk_prices(
                         "price_updated_at": now,
                         "wc_bonus_flag": wc_flag,
                         "last_coc_points_avg": weighted_avg,
+                        "ema_starts": eff_starts,
                     },
                     "$push": {"price_history": history_entry},
+                },
+                upsert=True,
+            )
+        )
+        tier_ops.append(
+            UpdateOne(
+                {"_id": f"COC_{fc}"},
+                {
+                    "$set": {
+                        "tier": "COC",
+                        "fis_code": fc,
+                        "full_name": full_name,
+                        "country_code": country_code,
+                        "price": new_price,
+                        "previous_price": prev_price,
+                        "price_delta": delta,
+                        "price_updated_at": now,
+                        "last_points_avg": weighted_avg,
+                        "ema_starts": eff_starts,
+                    },
+                    "$push": {"price_history": {**history_entry, "tier": "COC"}},
                 },
                 upsert=True,
             )
@@ -558,6 +673,9 @@ async def seed_pk_prices(
 
     if ops:
         await db["pk_athletes_prices"].bulk_write(ops, ordered=False)
+    if tier_ops:
+        await db["engine_tier_prices"].bulk_write(tier_ops, ordered=False)
+    if ops or tier_ops:
         clear_cache("short")
         clear_cache("medium")
 
@@ -634,10 +752,7 @@ async def update_pk_prices_for_session(
         ),
         _fetch_current_season_wc_fis_codes(db, session_season),
     )
-    cross_avg_map = _compute_cross_tier_weighted_avg(sessions_by_tier, "COC")
-    all_sessions_with_cur = dict(sessions_by_tier)
-    all_sessions_with_cur["COC"] = [session_doc] + list(sessions_by_tier.get("COC") or [])
-    updated_avg_map = _compute_cross_tier_weighted_avg(all_sessions_with_cur, "COC")
+    cross_avg_map, cross_eff_map = _compute_cross_tier_weighted_avg_with_counts(sessions_by_tier, "COC")
 
     participant_rows: Dict[int, Dict[str, Any]] = {}
     for row in results:
@@ -657,9 +772,9 @@ async def update_pk_prices_for_session(
             {"_id": 0, "fis_code": 1, "full_name": 1, "country_code": 1, "status": 1, "isDisabled": 1},
         ).to_list(length=len(fc_list) + 5),
         db["pk_athletes_prices"].find(
-            {"_id": {"$in": fc_list}},
-            {"_id": 1, "price": 1, "full_name": 1, "country_code": 1},
-        ).to_list(length=len(fc_list) + 5),
+            {},
+            {"_id": 1, "price": 1, "full_name": 1, "country_code": 1, "last_coc_points_avg": 1, "ema_starts": 1},
+        ).to_list(length=5000),
     )
     athletes_by_fc = {
         normalize_fis_code(a.get("fis_code")): a
@@ -669,7 +784,9 @@ async def update_pk_prices_for_session(
     price_by_fc = {doc["_id"]: doc for doc in existing_price_docs}
 
     price_ops: List[UpdateOne] = []
+    tier_price_ops: List[UpdateOne] = []
     history_docs: List[Dict[str, Any]] = []
+    tier_history_docs: List[Dict[str, Any]] = []
     place_label = str(session_doc.get("event_place") or "").strip()
     changed_count = 0
 
@@ -681,25 +798,27 @@ async def update_pk_prices_for_session(
 
         existing = price_by_fc.get(fc)
         wc_flag = fc in wc_fis_codes
-        coc_avg_after = float(updated_avg_map.get(fc, cross_avg_map.get(fc, 0.0)))
 
         if existing is not None:
             old_price = round_pk_price(float(existing.get("price", PK_PRICE_MIN)))
+            prev_ema = float(existing.get("last_coc_points_avg") or 0.0)
+            prev_starts = float(existing.get("ema_starts") or 0.0)
             full_name = str(ath.get("full_name") or existing.get("full_name") or row.get("name") or f"Athlete {fc}").strip()
             country_code = str(ath.get("country_code") or existing.get("country_code") or row.get("country") or "").strip().upper()
         else:
             full_name = str(ath.get("full_name") or row.get("name") or f"Athlete {fc}").strip()
             country_code = str(ath.get("country_code") or row.get("country") or "").strip().upper()
+            prev_ema = float(cross_avg_map.get(fc, 0.0))
+            prev_starts = float(cross_eff_map.get(fc, 0.0))
             old_price = _compute_price_from_weighted_avg(
-                float(cross_avg_map.get(fc, 0.0)),
+                prev_ema,
                 has_starts=fc in cross_avg_map,
                 soft_wc_qua_bonus=wc_flag,
             )
 
         actual_pts = _extract_session_points(row)
         expected_pts = _expected_points_for_price(old_price)
-        raw_delta = _delta_from_performance_diff(actual_pts - expected_pts, expected_pts=expected_pts)
-        new_price = round_pk_price(old_price + raw_delta)
+        new_ema, new_starts, new_price = _advance_ema_on_participation(prev_ema, prev_starts, actual_pts)
         actual_delta = round_pk_money(new_price - old_price)
         if actual_delta != 0.0:
             changed_count += 1
@@ -731,14 +850,36 @@ async def update_pk_prices_for_session(
                         "price_delta": actual_delta,
                         "price_updated_at": now,
                         "wc_bonus_flag": wc_flag,
-                        "last_coc_points_avg": coc_avg_after,
+                        "last_coc_points_avg": new_ema,
+                        "ema_starts": new_starts,
                     },
                     "$push": {"price_history": history_entry},
                 },
                 upsert=True,
             )
         )
-        history_docs.append({
+        tier_price_ops.append(
+            UpdateOne(
+                {"_id": f"COC_{fc}"},
+                {
+                    "$set": {
+                        "tier": "COC",
+                        "fis_code": fc,
+                        "full_name": full_name,
+                        "country_code": country_code,
+                        "price": new_price,
+                        "previous_price": old_price,
+                        "price_delta": actual_delta,
+                        "price_updated_at": now,
+                        "last_points_avg": new_ema,
+                        "ema_starts": new_starts,
+                    },
+                    "$push": {"price_history": {**history_entry, "tier": "COC"}},
+                },
+                upsert=True,
+            )
+        )
+        hist_doc_base = {
             "session_id": clean_sid,
             "season": session_season,
             "fis_code": fc,
@@ -751,10 +892,58 @@ async def update_pk_prices_for_session(
             "actual_pts": actual_pts,
             "expected_pts": round(expected_pts, 1),
             "updated_at": now,
-        })
+        }
+        history_docs.append(hist_doc_base)
+        tier_history_docs.append({"tier": "COC", **hist_doc_base})
+
+    # Łagodny spadek EMA dla zawodników z rynku PK, którzy opuścili ten konkurs
+    for fc_doc_id, existing in price_by_fc.items():
+        fc_norm = normalize_fis_code(fc_doc_id)
+        if fc_norm is None or fc_norm in participant_rows:
+            continue
+        prev_ema = float(existing.get("last_coc_points_avg") or 0.0)
+        if prev_ema <= 0.0:
+            continue
+        old_price = round_pk_price(float(existing.get("price", PK_PRICE_MIN)))
+        prev_starts = float(existing.get("ema_starts") or 0.0)
+        decayed_ema, decayed_price = _decay_ema_on_absence(prev_ema, prev_starts)
+        if decayed_ema == prev_ema and decayed_price == old_price:
+            continue
+        decayed_delta = round_pk_money(decayed_price - old_price)
+        price_ops.append(
+            UpdateOne(
+                {"_id": fc_doc_id},
+                {
+                    "$set": {
+                        "price": decayed_price,
+                        "previous_price": old_price,
+                        "price_delta": decayed_delta,
+                        "price_updated_at": now,
+                        "wc_bonus_flag": fc_norm in wc_fis_codes,
+                        "last_coc_points_avg": decayed_ema,
+                    }
+                },
+            )
+        )
+        tier_price_ops.append(
+            UpdateOne(
+                {"_id": f"COC_{fc_norm}"},
+                {
+                    "$set": {
+                        "price": decayed_price,
+                        "previous_price": old_price,
+                        "price_delta": decayed_delta,
+                        "price_updated_at": now,
+                        "last_points_avg": decayed_ema,
+                    }
+                },
+            )
+        )
 
     if price_ops:
         await db["pk_athletes_prices"].bulk_write(price_ops, ordered=False)
+    if tier_price_ops:
+        await db["engine_tier_prices"].bulk_write(tier_price_ops, ordered=False)
     if history_docs:
         try:
             await db["pk_price_history"].insert_many(history_docs, ordered=False)
@@ -762,6 +951,13 @@ async def update_pk_prices_for_session(
             pass
         except Exception as exc:
             logger.warning(f"[Fantasy PK] Błąd zapisu pk_price_history dla {clean_sid}: {exc}")
+    if tier_history_docs:
+        try:
+            await db["engine_tier_price_history"].insert_many(tier_history_docs, ordered=False)
+        except DuplicateKeyError:
+            pass
+        except Exception as exc:
+            logger.warning(f"[FantaSKI Pricing] Błąd zapisu engine_tier_price_history (COC/{clean_sid}): {exc}")
 
     clear_cache("short")
     clear_cache("medium")
@@ -841,7 +1037,6 @@ async def update_engine_tier_prices_for_session(
         return {"status": "no_valid_participants", "tier": tier, "session_id": clean_sid, "updated_count": 0}
 
     fc_list = list(participant_rows.keys())
-    price_ids = [f"{tier}_{fc}" for fc in fc_list]
     session_season = str(session_doc.get("season") or get_current_fis_season_code()).strip()
     date_label = str(session_doc.get("date") or "")[:10]
     place_label = str(session_doc.get("event_place") or "").strip()
@@ -853,9 +1048,9 @@ async def update_engine_tier_prices_for_session(
             {"_id": 0, "fis_code": 1, "full_name": 1, "country_code": 1, "status": 1, "isDisabled": 1},
         ).to_list(length=len(fc_list) + 5),
         db["engine_tier_prices"].find(
-            {"_id": {"$in": price_ids}},
-            {"_id": 1, "fis_code": 1, "price": 1, "full_name": 1, "country_code": 1},
-        ).to_list(length=len(price_ids) + 5),
+            {"tier": tier},
+            {"_id": 1, "fis_code": 1, "price": 1, "full_name": 1, "country_code": 1, "last_points_avg": 1, "ema_starts": 1},
+        ).to_list(length=5000),
         _fetch_all_recent_tier_competitions(
             db,
             limit=_SEED_COMPETITIONS_LIMIT,
@@ -874,10 +1069,7 @@ async def update_engine_tier_prices_for_session(
         if normalize_fis_code(d.get("fis_code")) is not None
     }
 
-    cross_avg_before = _compute_cross_tier_weighted_avg(sessions_by_tier, tier)
-    all_with_cur = dict(sessions_by_tier)
-    all_with_cur[tier] = [session_doc] + list(sessions_by_tier.get(tier) or [])
-    cross_avg_after = _compute_cross_tier_weighted_avg(all_with_cur, tier)
+    cross_avg_before, eff_counts_before = _compute_cross_tier_weighted_avg_with_counts(sessions_by_tier, tier)
 
     price_ops: List[UpdateOne] = []
     history_docs: List[Dict[str, Any]] = []
@@ -891,9 +1083,13 @@ async def update_engine_tier_prices_for_session(
         existing = price_by_fc.get(fc)
         if existing is not None:
             old_price = round_pk_price(float(existing.get("price", PK_PRICE_MIN)))
+            prev_ema = float(existing.get("last_points_avg") or 0.0)
+            prev_starts = float(existing.get("ema_starts") or 0.0)
         else:
+            prev_ema = float(cross_avg_before.get(fc, 0.0))
+            prev_starts = float(eff_counts_before.get(fc, 0.0))
             old_price = _compute_price_from_weighted_avg(
-                float(cross_avg_before.get(fc, 0.0)),
+                prev_ema,
                 has_starts=fc in cross_avg_before,
             )
 
@@ -902,8 +1098,7 @@ async def update_engine_tier_prices_for_session(
 
         actual_pts = _extract_session_points(row)
         expected_pts = _expected_points_for_price(old_price)
-        raw_delta = _delta_from_performance_diff(actual_pts - expected_pts, expected_pts=expected_pts)
-        new_price = round_pk_price(old_price + raw_delta)
+        new_ema, new_starts, new_price = _advance_ema_on_participation(prev_ema, prev_starts, actual_pts)
         actual_delta = round_pk_money(new_price - old_price)
         if actual_delta != 0.0:
             changed_count += 1
@@ -937,7 +1132,8 @@ async def update_engine_tier_prices_for_session(
                         "previous_price": old_price,
                         "price_delta": actual_delta,
                         "price_updated_at": comp_dt,
-                        "last_points_avg": float(cross_avg_after.get(fc, cross_avg_before.get(fc, 0.0))),
+                        "last_points_avg": new_ema,
+                        "ema_starts": new_starts,
                     },
                     "$push": {"price_history": history_entry},
                 },
@@ -959,6 +1155,34 @@ async def update_engine_tier_prices_for_session(
             "expected_pts": round(expected_pts, 1),
             "updated_at": comp_dt,
         })
+
+    # Łagodny spadek EMA dla śledzonych zawodników w cyklu, którzy nie startowali w tym konkursie
+    for fc, existing in price_by_fc.items():
+        if fc in participant_rows:
+            continue
+        prev_ema = float(existing.get("last_points_avg") or 0.0)
+        if prev_ema <= 0.0:
+            continue
+        old_price = round_pk_price(float(existing.get("price", PK_PRICE_MIN)))
+        prev_starts = float(existing.get("ema_starts") or 0.0)
+        decayed_ema, decayed_price = _decay_ema_on_absence(prev_ema, prev_starts)
+        if decayed_ema == prev_ema and decayed_price == old_price:
+            continue
+        doc_id = str(existing.get("_id") or f"{tier}_{fc}")
+        price_ops.append(
+            UpdateOne(
+                {"_id": doc_id},
+                {
+                    "$set": {
+                        "price": decayed_price,
+                        "previous_price": old_price,
+                        "price_delta": round_pk_money(decayed_price - old_price),
+                        "price_updated_at": comp_dt,
+                        "last_points_avg": decayed_ema,
+                    }
+                },
+            )
+        )
 
     if price_ops:
         await db["engine_tier_prices"].bulk_write(price_ops, ordered=False)
@@ -1122,7 +1346,7 @@ async def replay_season_prices(
             ),
         )
 
-        pre_avg_map = _compute_cross_tier_weighted_avg(pre_sessions_by_tier, tier)
+        pre_avg_map, pre_eff_counts = _compute_cross_tier_weighted_avg_with_counts(pre_sessions_by_tier, tier)
         pre_tier_codes: Set[int] = pre_history_info["tier_history_codes"][tier]
         pre_any_codes: Set[int] = pre_history_info["any_history_codes"]
 
@@ -1146,6 +1370,7 @@ async def replay_season_prices(
                 continue
             has_starts = fc in pre_avg_map
             avg_val = float(pre_avg_map.get(fc, 0.0))
+            eff_n = float(pre_eff_counts.get(fc, 0.0))
             open_price = _compute_price_from_weighted_avg(avg_val, has_starts=has_starts)
             seed_entry: Dict[str, Any] = {
                 "source": "seed",
@@ -1175,6 +1400,7 @@ async def replay_season_prices(
                 "price_delta": 0.0,
                 "price_updated_at": seed_dt,
                 "last_avg": avg_val,
+                "ema_starts": eff_n,
                 "wc_bonus_flag": fc in pre_history_info["tier_history_codes"]["WC"],
                 "entries": [seed_entry],
             }
@@ -1256,13 +1482,10 @@ async def replay_season_prices(
                                 if r_fc is not None:
                                     wc_season_starters.add(r_fc)
 
-            debut_avg_map = _compute_cross_tier_weighted_avg(sessions_before_comp, tier)
+            debut_avg_map, debut_eff_map = _compute_cross_tier_weighted_avg_with_counts(sessions_before_comp, tier)
 
-            # Dodaj bieżący konkurs do rolling window dla policzenia średniej po konkursie
+            # Dodaj bieżący konkurs do bufora dla kolejnych debiutantów w trakcie sezonu
             rolling_sessions[tier] = ([comp] + list(rolling_sessions.get(tier) or []))[:_SEED_COMPETITIONS_LIMIT]
-            after_sessions = dict(sessions_before_comp)
-            after_sessions[tier] = rolling_sessions[tier]
-            after_avg_map = _compute_cross_tier_weighted_avg(after_sessions, tier)
 
             results = (comp.get("results_data") or {}).get("results") or []
             seen_participants: Set[int] = set()
@@ -1287,6 +1510,7 @@ async def replay_season_prices(
                 st = state_by_fc.get(fc)
                 if st is None:
                     open_avg = float(debut_avg_map.get(fc, 0.0))
+                    open_starts = float(debut_eff_map.get(fc, 0.0))
                     old_price = _compute_price_from_weighted_avg(
                         open_avg,
                         has_starts=fc in debut_avg_map,
@@ -1300,6 +1524,7 @@ async def replay_season_prices(
                         "price_delta": 0.0,
                         "price_updated_at": comp_dt,
                         "last_avg": open_avg,
+                        "ema_starts": open_starts,
                         "wc_bonus_flag": fc in wc_season_starters,
                         "entries": [],
                     }
@@ -1309,19 +1534,24 @@ async def replay_season_prices(
 
                 actual_pts = _extract_session_points(row)
                 expected_pts = _expected_points_for_price(old_price)
-                raw_delta = _delta_from_performance_diff(actual_pts - expected_pts, expected_pts=expected_pts)
-                new_price = round_pk_price(old_price + raw_delta)
+                new_ema, new_starts, new_price = _advance_ema_on_participation(
+                    st["last_avg"],
+                    st["ema_starts"],
+                    actual_pts,
+                )
                 actual_delta = round_pk_money(new_price - old_price)
 
                 st["previous_price"] = old_price
                 st["price"] = new_price
                 st["price_delta"] = actual_delta
                 st["price_updated_at"] = comp_dt
-                st["last_avg"] = float(after_avg_map.get(fc, st["last_avg"]))
+                st["last_avg"] = new_ema
+                st["ema_starts"] = new_starts
                 if tier == "COC":
                     st["wc_bonus_flag"] = fc in wc_season_starters
 
                 entry: Dict[str, Any] = {
+                    "tier": tier,
                     "source": "competition",
                     "season": clean_season,
                     "session_id": sid,
@@ -1334,11 +1564,10 @@ async def replay_season_prices(
                     "expected_pts": round(expected_pts, 1),
                     "updated_at": comp_dt,
                 }
-                if tier != "COC":
-                    entry["tier"] = tier
                 st["entries"].append(entry)
 
                 hist_doc: Dict[str, Any] = {
+                    "tier": tier,
                     "session_id": sid,
                     "season": clean_season,
                     "fis_code": fc,
@@ -1352,31 +1581,44 @@ async def replay_season_prices(
                     "expected_pts": round(expected_pts, 1),
                     "updated_at": comp_dt,
                 }
-                if tier != "COC":
-                    hist_doc["tier"] = tier
                 history_docs_to_insert.append(hist_doc)
 
-        # Bezpieczne czyszczenie i zapis tylko dla kolekcji cenowych danego cyklu i sezonu
+            # Wygaszanie EMA dla zawodników śledzonych w cyklu, którzy opuścili ten konkurs
+            for abs_fc, st in state_by_fc.items():
+                if abs_fc in seen_participants:
+                    continue
+                if st["last_avg"] <= 0.0:
+                    continue
+                prev_p = round_pk_price(float(st["price"]))
+                decayed_ema, decayed_price = _decay_ema_on_absence(st["last_avg"], st["ema_starts"])
+                st["last_avg"] = decayed_ema
+                st["previous_price"] = prev_p
+                st["price"] = decayed_price
+                st["price_delta"] = round_pk_money(decayed_price - prev_p)
+                st["price_updated_at"] = comp_dt
+
+        # Bezpieczne czyszczenie i zapis wyłącznie kolekcji cenowych danego cyklu i sezonu
+        clean_or: List[Dict[str, Any]] = [
+            {"season": clean_season},
+            {"date": {"$gte": season_date_min, "$lte": season_date_max}},
+        ]
+        if season_comp_ids:
+            clean_or.append({"session_id": {"$in": list(season_comp_ids)}})
+
         if tier == "COC":
-            clean_or: List[Dict[str, Any]] = [
-                {"season": clean_season},
-                {"date": {"$gte": season_date_min, "$lte": season_date_max}},
-            ]
-            if season_comp_ids:
-                clean_or.append({"session_id": {"$in": list(season_comp_ids)}})
             await db["pk_price_history"].delete_many({"$or": clean_or})
 
-            existing_docs = await db["pk_athletes_prices"].find(
+            existing_pk_docs = await db["pk_athletes_prices"].find(
                 {},
                 {"_id": 1, "price_history": 1},
             ).to_list(length=5000)
-            existing_hist_by_fc = {d["_id"]: list(d.get("price_history") or []) for d in existing_docs}
+            existing_hist_by_fc = {d["_id"]: list(d.get("price_history") or []) for d in existing_pk_docs}
 
-            ops: List[Any] = []
+            pk_ops: List[Any] = []
             final_fcs = set(state_by_fc.keys())
             stale_fcs = [doc_id for doc_id in existing_hist_by_fc.keys() if doc_id not in final_fcs]
             if stale_fcs:
-                ops.append(DeleteMany({"_id": {"$in": stale_fcs}}))
+                pk_ops.append(DeleteMany({"_id": {"$in": stale_fcs}}))
 
             for fc, st in state_by_fc.items():
                 preserved = [
@@ -1388,7 +1630,7 @@ async def replay_season_prices(
                     )
                 ]
                 combined_history = preserved + st["entries"]
-                ops.append(
+                pk_ops.append(
                     UpdateOne(
                         {"_id": fc},
                         {
@@ -1402,6 +1644,7 @@ async def replay_season_prices(
                                 "price_updated_at": st["price_updated_at"],
                                 "wc_bonus_flag": st["wc_bonus_flag"],
                                 "last_coc_points_avg": st["last_avg"],
+                                "ema_starts": st["ema_starts"],
                                 "price_history": combined_history,
                             }
                         },
@@ -1409,108 +1652,108 @@ async def replay_season_prices(
                     )
                 )
 
-            if ops:
-                await db["pk_athletes_prices"].bulk_write(ops, ordered=False)
+            if pk_ops:
+                await db["pk_athletes_prices"].bulk_write(pk_ops, ordered=False)
             if history_docs_to_insert:
-                await db["pk_price_history"].insert_many(history_docs_to_insert, ordered=False)
-        else:
-            clean_or = [
-                {"season": clean_season},
-                {"date": {"$gte": season_date_min, "$lte": season_date_max}},
-            ]
-            if season_comp_ids:
-                clean_or.append({"session_id": {"$in": list(season_comp_ids)}})
-            await db["engine_tier_price_history"].delete_many({"tier": tier, "$or": clean_or})
-
-            existing_docs = await db["engine_tier_prices"].find(
-                {"tier": tier},
-                {"_id": 1, "fis_code": 1, "full_name": 1, "country_code": 1, "last_points_avg": 1, "price_history": 1},
-            ).to_list(length=5000)
-            existing_by_id = {d["_id"]: d for d in existing_docs}
-
-            # Dla WC i FC zapisujemy w danym sezonie wyłącznie zawodników, którzy faktycznie w nim wystartowali
-            active_season_state = {
-                fc: st for fc, st in state_by_fc.items() if fc in season_participants
-            }
-            ops = []
-            handled_ids: Set[str] = set()
-
-            for fc, st in active_season_state.items():
-                doc_id = f"{tier}_{fc}"
-                handled_ids.add(doc_id)
-                existing_doc = existing_by_id.get(doc_id) or {}
-                preserved = [
-                    e
-                    for e in list(existing_doc.get("price_history") or [])
-                    if isinstance(e, dict)
-                    and not _entry_belongs_to_season(
-                        e, clean_season, season_comp_ids, season_date_min, season_date_max
-                    )
+                pk_history_docs = [
+                    {k: v for k, v in hd.items() if k != "tier"}
+                    for hd in history_docs_to_insert
                 ]
-                combined_history = preserved + st["entries"]
+                await db["pk_price_history"].insert_many(pk_history_docs, ordered=False)
+
+        # Kanoniczny zapis wielosezonowy dla wszystkich cykli (`COC`, `WC`, `FC`) w `engine_tier_*`
+        await db["engine_tier_price_history"].delete_many({"tier": tier, "$or": clean_or})
+
+        existing_docs = await db["engine_tier_prices"].find(
+            {"tier": tier},
+            {"_id": 1, "fis_code": 1, "full_name": 1, "country_code": 1, "last_points_avg": 1, "price_history": 1},
+        ).to_list(length=5000)
+        existing_by_id = {d["_id"]: d for d in existing_docs}
+
+        # W kanonicznej kolekcji `engine_tier_prices` zapisujemy w danym sezonie uczestników tego cyklu
+        active_season_state = {
+            fc: st for fc, st in state_by_fc.items() if fc in season_participants
+        }
+        ops: List[Any] = []
+        handled_ids: Set[str] = set()
+
+        for fc, st in active_season_state.items():
+            doc_id = f"{tier}_{fc}"
+            handled_ids.add(doc_id)
+            existing_doc = existing_by_id.get(doc_id) or {}
+            preserved = [
+                e
+                for e in list(existing_doc.get("price_history") or [])
+                if isinstance(e, dict)
+                and not _entry_belongs_to_season(
+                    e, clean_season, season_comp_ids, season_date_min, season_date_max
+                )
+            ]
+            combined_history = preserved + st["entries"]
+            ops.append(
+                UpdateOne(
+                    {"_id": doc_id},
+                    {
+                        "$set": {
+                            "tier": tier,
+                            "fis_code": fc,
+                            "full_name": st["full_name"],
+                            "country_code": st["country_code"],
+                            "price": st["price"],
+                            "previous_price": st["previous_price"],
+                            "price_delta": st["price_delta"],
+                            "price_updated_at": st["price_updated_at"],
+                            "last_points_avg": st["last_avg"],
+                            "ema_starts": st["ema_starts"],
+                            "price_history": combined_history,
+                        }
+                    },
+                    upsert=True,
+                )
+            )
+
+        stale_doc_ids: List[str] = []
+        for doc_id, existing_doc in existing_by_id.items():
+            if doc_id in handled_ids:
+                continue
+            doc_fc = normalize_fis_code(existing_doc.get("fis_code"))
+            preserved = [
+                e
+                for e in list(existing_doc.get("price_history") or [])
+                if isinstance(e, dict)
+                and not _entry_belongs_to_season(
+                    e, clean_season, season_comp_ids, season_date_min, season_date_max
+                )
+            ]
+            if preserved and doc_fc in eligible_codes:
+                last_e = preserved[-1]
+                last_p = round_pk_price(float(last_e.get("price", PK_PRICE_MIN)))
+                last_prev = round_pk_price(float(last_e.get("previous_price", last_p)))
+                last_d = round_pk_money(float(last_e.get("delta", 0.0)))
                 ops.append(
                     UpdateOne(
                         {"_id": doc_id},
                         {
                             "$set": {
-                                "tier": tier,
-                                "fis_code": fc,
-                                "full_name": st["full_name"],
-                                "country_code": st["country_code"],
-                                "price": st["price"],
-                                "previous_price": st["previous_price"],
-                                "price_delta": st["price_delta"],
-                                "price_updated_at": st["price_updated_at"],
-                                "last_points_avg": st["last_avg"],
-                                "price_history": combined_history,
+                                "price": last_p,
+                                "previous_price": last_prev,
+                                "price_delta": last_d,
+                                "price_updated_at": last_e.get("updated_at") or seed_dt,
+                                "price_history": preserved,
                             }
                         },
-                        upsert=True,
                     )
                 )
+            else:
+                stale_doc_ids.append(doc_id)
 
-            stale_doc_ids: List[str] = []
-            for doc_id, existing_doc in existing_by_id.items():
-                if doc_id in handled_ids:
-                    continue
-                doc_fc = normalize_fis_code(existing_doc.get("fis_code"))
-                preserved = [
-                    e
-                    for e in list(existing_doc.get("price_history") or [])
-                    if isinstance(e, dict)
-                    and not _entry_belongs_to_season(
-                        e, clean_season, season_comp_ids, season_date_min, season_date_max
-                    )
-                ]
-                if preserved and doc_fc in eligible_codes:
-                    last_e = preserved[-1]
-                    last_p = round_pk_price(float(last_e.get("price", PK_PRICE_MIN)))
-                    last_prev = round_pk_price(float(last_e.get("previous_price", last_p)))
-                    last_d = round_pk_money(float(last_e.get("delta", 0.0)))
-                    ops.append(
-                        UpdateOne(
-                            {"_id": doc_id},
-                            {
-                                "$set": {
-                                    "price": last_p,
-                                    "previous_price": last_prev,
-                                    "price_delta": last_d,
-                                    "price_updated_at": last_e.get("updated_at") or seed_dt,
-                                    "price_history": preserved,
-                                }
-                            },
-                        )
-                    )
-                else:
-                    stale_doc_ids.append(doc_id)
+        if stale_doc_ids:
+            ops.append(DeleteMany({"_id": {"$in": stale_doc_ids}}))
 
-            if stale_doc_ids:
-                ops.append(DeleteMany({"_id": {"$in": stale_doc_ids}}))
-
-            if ops:
-                await db["engine_tier_prices"].bulk_write(ops, ordered=False)
-            if history_docs_to_insert:
-                await db["engine_tier_price_history"].insert_many(history_docs_to_insert, ordered=False)
+        if ops:
+            await db["engine_tier_prices"].bulk_write(ops, ordered=False)
+        if history_docs_to_insert:
+            await db["engine_tier_price_history"].insert_many(history_docs_to_insert, ordered=False)
 
         tier_results[tier] = {
             "seed_date": seed_date_str,
@@ -1646,6 +1889,7 @@ async def ensure_debutant_pk_prices(
             "price_updated_at": now,
             "wc_bonus_flag": False,
             "last_coc_points_avg": 0.0,
+            "ema_starts": 0.0,
             "price_history": [history_entry],
         }
         ops.append(
@@ -1663,4 +1907,129 @@ async def ensure_debutant_pk_prices(
         clear_cache("medium")
 
     return created_by_fc
+
+
+_BOOTSTRAP_LOCK = asyncio.Lock()
+
+
+async def get_tier_prices_map(db, tier: str) -> Dict[int, Dict[str, Any]]:
+    """
+    Uniwersalny odczyt bieżących wycen wybranego cyklu (`WC`, `COC`, `FC`) z kanonicznej
+    kolekcji `engine_tier_prices` (z fallbackiem do `pk_athletes_prices` dla `COC`),
+    przygotowany pod rozdzielone moduły Fantasy PK (`COC`), przyszły Fantasy WC (`WC`)
+    oraz łączony Fantasy.
+    """
+    if db is None:
+        return {}
+    clean_tier = str(tier or "").strip().upper()
+    if clean_tier not in ENGINE_TIERS:
+        raise ValueError(f"Nieobsługiwany cykl cenowy: {tier}")
+
+    docs = await db["engine_tier_prices"].find(
+        {"tier": clean_tier},
+        {
+            "_id": 0,
+            "tier": 1,
+            "fis_code": 1,
+            "full_name": 1,
+            "country_code": 1,
+            "price": 1,
+            "previous_price": 1,
+            "price_delta": 1,
+            "price_updated_at": 1,
+            "last_points_avg": 1,
+            "ema_starts": 1,
+        },
+    ).to_list(length=5000)
+
+    out: Dict[int, Dict[str, Any]] = {}
+    for doc in docs:
+        fc = normalize_fis_code(doc.get("fis_code"))
+        if fc is not None:
+            out[fc] = doc
+
+    if clean_tier == "COC" and not out:
+        pk_docs = await db["pk_athletes_prices"].find(
+            {},
+            {
+                "_id": 1,
+                "fis_code": 1,
+                "full_name": 1,
+                "country_code": 1,
+                "price": 1,
+                "previous_price": 1,
+                "price_delta": 1,
+                "price_updated_at": 1,
+                "last_coc_points_avg": 1,
+                "ema_starts": 1,
+            },
+        ).to_list(length=5000)
+        for doc in pk_docs:
+            fc = normalize_fis_code(doc.get("fis_code") or doc.get("_id"))
+            if fc is not None:
+                out[fc] = {
+                    "tier": "COC",
+                    "fis_code": fc,
+                    "full_name": doc.get("full_name"),
+                    "country_code": doc.get("country_code"),
+                    "price": doc.get("price"),
+                    "previous_price": doc.get("previous_price"),
+                    "price_delta": doc.get("price_delta"),
+                    "price_updated_at": doc.get("price_updated_at"),
+                    "last_points_avg": doc.get("last_coc_points_avg"),
+                    "ema_starts": doc.get("ema_starts"),
+                }
+    return out
+
+
+async def _find_missing_bootstrap_tiers(db) -> List[str]:
+    missing_tiers: List[str] = []
+    for t in ENGINE_TIERS:
+        has_tier = await db["engine_tier_prices"].count_documents({"tier": t}, limit=1)
+        if has_tier > 0:
+            continue
+        has_tier_sessions = await db["sessions"].count_documents(
+            {
+                "category_code": {"$in": _tier_categories_for(t)},
+                "session_type": "COMPETITION",
+            },
+            limit=1,
+        )
+        if has_tier_sessions > 0:
+            missing_tiers.append(t)
+    if "COC" not in missing_tiers:
+        has_pk = await db["pk_athletes_prices"].count_documents({}, limit=1)
+        if has_pk == 0:
+            has_any_sessions = await db["sessions"].count_documents(
+                {"session_type": "COMPETITION"},
+                limit=1,
+            )
+            if has_any_sessions > 0:
+                missing_tiers.append("COC")
+    return missing_tiers
+
+
+async def ensure_engine_prices_bootstrapped(db) -> Dict[str, Any]:
+    """
+    Bezpieczny auto-bootstrap brakujących cykli (`COC`, `WC`, `FC`) w kanonicznej kolekcji
+    `engine_tier_prices` (oraz `pk_athletes_prices`), wykonywany raz przy starcie lub pierwszym
+    zapytaniu o historię cen bez naruszania klubów, kolejek, rozliczeń ani snapshotów ESM.
+    """
+    if db is None:
+        return {"status": "no_db", "replayed_tiers": []}
+
+    if not await _find_missing_bootstrap_tiers(db):
+        return {"status": "already_ready", "replayed_tiers": []}
+
+    async with _BOOTSTRAP_LOCK:
+        missing_tiers = await _find_missing_bootstrap_tiers(db)
+        if not missing_tiers:
+            return {"status": "already_ready", "replayed_tiers": []}
+
+        res = await replay_seasons_prices(db, seasons=None, tiers=missing_tiers)
+        return {
+            "status": "bootstrapped",
+            "replayed_tiers": missing_tiers,
+            "seasons": res.get("seasons", []),
+        }
 

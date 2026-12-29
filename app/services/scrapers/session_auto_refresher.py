@@ -1258,15 +1258,26 @@ async def run_auto_refresh_cycle(
                 logger.warning(f"[ESM] Nieoczekiwany błąd triggera cen po konkursie {triggered_competition_session_id}: {e}")
 
         # Fantasy PK (BETA): przeliczenie cen PK + rozliczenie kolejki PK po oficjalnym konkursie COC
-        if settings.FANTASY_PK_ENABLED and triggered_coc_official_session_ids:
-            try:
-                from app.services.fantasy_pk.scoring_service import handle_official_coc_competitions
+        if triggered_coc_official_session_ids:
+            if settings.FANTASY_PK_ENABLED:
+                try:
+                    from app.services.fantasy_pk.scoring_service import handle_official_coc_competitions
 
-                await handle_official_coc_competitions(db, triggered_coc_official_session_ids)
-            except Exception as pk_exc:
-                logger.warning(
-                    f"[Fantasy PK] Błąd rozliczania po konkursach COC {triggered_coc_official_session_ids}: {pk_exc}"
-                )
+                    await handle_official_coc_competitions(db, triggered_coc_official_session_ids)
+                except Exception as pk_exc:
+                    logger.warning(
+                        f"[Fantasy PK] Błąd rozliczania po konkursach COC {triggered_coc_official_session_ids}: {pk_exc}"
+                    )
+            else:
+                try:
+                    from app.services.fantasy_pk.pricing_engine import update_pk_prices_for_session
+
+                    for coc_sid in dict.fromkeys(triggered_coc_official_session_ids):
+                        await update_pk_prices_for_session(db, coc_sid)
+                except Exception as pk_exc:
+                    logger.warning(
+                        f"[FantaSKI Pricing] Błąd aktualizacji cen COC dla {triggered_coc_official_session_ids}: {pk_exc}"
+                    )
 
         # Silnik cen FantaSKI (WC / FC): idempotentna aktualizacja po oficjalnych konkursach indywidualnych
         if triggered_engine_tier_official_session_ids:

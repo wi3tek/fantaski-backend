@@ -862,7 +862,15 @@ async def _load_tier_price_series(
 
     if clean_tier == "COC":
         cats: Any = "COC"
-        price_doc, ph_docs, participation = await asyncio.gather(
+        tier_price_doc, tier_ph_docs, pk_price_doc, pk_ph_docs, participation = await asyncio.gather(
+            db["engine_tier_prices"].find_one(
+                {"_id": f"COC_{fis_code}"},
+                {"_id": 1, "price": 1, "price_history": 1},
+            ),
+            db["engine_tier_price_history"]
+            .find({"tier": "COC", "fis_code": fis_code}, {"_id": 0})
+            .sort("updated_at", 1)
+            .to_list(length=500),
             db["pk_athletes_prices"].find_one(
                 {"_id": fis_code},
                 {"_id": 1, "price": 1, "price_history": 1},
@@ -883,6 +891,10 @@ async def _load_tier_price_series(
                 {"_id": 1},
             ),
         )
+        price_doc = tier_price_doc or pk_price_doc
+        ph_docs = tier_ph_docs or pk_ph_docs
+        if pk_price_doc and tier_price_doc and not tier_price_doc.get("price_history") and pk_price_doc.get("price_history"):
+            price_doc = pk_price_doc
         has_participation = bool(ph_docs or participation)
     else:
         cats = {"$in": list(WC_TIER_CATEGORIES)} if clean_tier == "WC" else "FC"
@@ -981,6 +993,12 @@ async def get_athlete_engine_price_history(
             "seasons": [],
             "series": {},
         }
+
+    # Samonaprawa zimnej bazy: uzupełnia brakujące cykle WC/COC/FC w `engine_tier_prices`,
+    # jeśli istnieją dla nich konkursy w `sessions` (bez naruszania danych klubów PK i ESM).
+    from app.services.fantasy_pk.pricing_engine import ensure_engine_prices_bootstrapped
+
+    await ensure_engine_prices_bootstrapped(db)
 
     starts_counts = await _count_tier_season_starts(db, fis_code)
     eligible_seasons_by_tier = {
