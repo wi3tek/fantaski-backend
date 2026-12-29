@@ -1,13 +1,22 @@
 # app/services/prediction/calendar_service.py
+import asyncio
 import datetime
+import logging
 import re
 import time
-import logging
-from typing import Optional, Dict, Any
+from typing import Any, Dict, Optional
 
-from app.services.scrapers.scraper import fetch_fis_calendar
+from app.infrastructure.cache import register_cache_clear_hook
+from app.services.competition_metadata import (
+    detect_tournament_info,
+    is_generic_tour_place,
+    is_missing_event_country,
+    resolve_hill_from_db,
+)
+from app.services.hill_service import normalize_hill_type, normalize_place_name
 from app.services.scrapers.event_scraper import fetch_event_details
-from app.services.hill_service import normalize_place_name, normalize_hill_type
+from app.services.scrapers.schedule_window import WARSAW_TZ, parse_session_start_dt
+from app.services.scrapers.scraper import fetch_fis_calendar
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +24,16 @@ logger = logging.getLogger(__name__)
 _NEXT_COMPETITION_CACHE: Dict[str, Any] = {}
 _CACHE_TIMESTAMP: float = 0.0
 _CACHE_TTL_SECONDS: float = 900.0  # 15 minut
+
+
+def _clear_next_competition_cache_hook(cache_tier: Optional[str] = None) -> None:
+    global _CACHE_TIMESTAMP
+    if cache_tier is None or cache_tier in {"short", "medium"}:
+        _NEXT_COMPETITION_CACHE.clear()
+        _CACHE_TIMESTAMP = 0.0
+
+
+register_cache_clear_hook(_clear_next_competition_cache_hook)
 
 
 def parse_date_range_end(date_str: str, default_year: int) -> datetime.date:
@@ -123,6 +142,21 @@ def parse_date_range_start(date_str: str, default_year: int) -> datetime.date:
     return datetime.date(default_year, 11, 1)
 
 
+def _is_db_session_done(doc: Dict[str, Any], now_pl: datetime.datetime) -> bool:
+    if doc.get("is_cancelled") is True or (doc.get("results_data") or {}).get("is_cancelled") is True:
+        return True
+    if doc.get("live_finished_at"):
+        return True
+    if str(doc.get("results_status") or "").strip().upper() == "OFFICIAL":
+        return True
+    if (doc.get("results_data") or {}).get("results"):
+        return True
+    start_dt = parse_session_start_dt(doc)
+    if start_dt is not None and (start_dt + datetime.timedelta(hours=3)) <= now_pl:
+        return True
+    return False
+
+
 async def get_next_upcoming_competition(
     db,
     target_category: str = "WC",
@@ -130,11 +164,11 @@ async def get_next_upcoming_competition(
     force_refresh: bool = False
 ) -> Dict[str, Any]:
     """
-    Identyfikuje najbliższe nadchodzące zawody w kalendarzu FIS (np. Ruka, Wisła, Titisee).
-    1. Sprawdza czy w bazie sessions istnieją zaplanowane sesje na przyszłość.
-    2. Jeśli nie, pobiera oficjalny kalendarz FIS z aktualnego sezonu (eventselection='actual').
-    3. Pobiera szczegóły najbliższego weekendu i dopasowuje skocznię z bazy hills.
-    Wynik jest buforowany w pamięci RAM przez 15 minut.
+    Identyfikuje najbliższe nadchodzące zawody w kalendarzu FIS (np. Oberstdorf, Ruka, Wisła).
+    1. Sprawdza czy w bazie sessions istnieją niezakończone zaplanowane sesje na przyszłość.
+    2. Jeśli nie, pobiera oficjalny kalendarz FIS z aktualnego sezonu (eventselection='actual'),
+       pomijając zbiorcze nagłówki typu 'FIS Four Hills Tournament'.
+    3. Dopasowuje skocznię z bazy hills (dokładny HS) oraz rozpoznaje turniej (np. TCS 2027).
     """
     global _NEXT_COMPETITION_CACHE, _CACHE_TIMESTAMP
 
@@ -144,69 +178,172 @@ async def get_next_upcoming_competition(
     if not force_refresh and (now_ts - _CACHE_TIMESTAMP < _CACHE_TTL_SECONDS) and cache_key in _NEXT_COMPETITION_CACHE:
         return _NEXT_COMPETITION_CACHE[cache_key]
 
-    today = datetime.date.today()
-    today_str = today.isoformat()
+    now_pl = datetime.datetime.now(WARSAW_TZ)
+    today_pl = now_pl.date()
+    today_str = today_pl.isoformat()
+    min_date_str = (today_pl - datetime.timedelta(days=1)).isoformat()
 
     # --- KROK 1: Sprawdzenie sesji w bazie MongoDB ---
     target_cat = (target_category or "WC").upper().strip()
-    try:
-        future_query: Dict[str, Any] = {
-            "date": {"$gte": today_str},
-            "session_type": {"$in": ["COMPETITION", "QUA"]},
-            "category_code": target_cat,
-            "is_cancelled": {"$ne": True},
-        }
-        future_session = await db["sessions"].find_one(
-            future_query,
-            sort=[("date", 1), ("time", 1)],
-        )
-
-        if future_session:
-            place_name = normalize_place_name(future_session.get("event_place"), future_session.get("event_country"))
-            hill_size = int(future_session.get("hillSize") or 130)
-            hill_type = normalize_hill_type(future_session.get("hillType"), hill_size)
-            hill = await db["hills"].find_one({
-                "place": {"$regex": f"^{re.escape(place_name)}$", "$options": "i"},
-                "size": hill_size
-            })
-            if not hill:
-                hill = await db["hills"].find_one({
-                    "place": {"$regex": f"^{re.escape(place_name)}$", "$options": "i"},
-                    "is_current": True
-                })
-            if not hill:
-                hill = await db["hills"].find_one({
-                    "place": {"$regex": f"^{re.escape(place_name)}$", "$options": "i"},
-                })
-
-            res = {
-                "found": True,
-                "source": "database",
-                "place": place_name,
-                "country": future_session.get("event_country") or "",
-                "country_code": future_session.get("event_country") or "",
-                "hill_id": hill["_id"] if hill else f"{place_name.upper()}_HS{hill_size}",
-                "hill_size": int(hill["size"]) if hill and hill.get("size") else hill_size,
-                "hill_type": normalize_hill_type(hill.get("type") if hill else hill_type, int(hill["size"]) if hill and hill.get("size") else hill_size),
-                "date": future_session.get("date"),
-                "time": future_session.get("time") or "16:00",
-                "competition_type": future_session.get("category_code") or target_category,
-                "event_name": f"{place_name} ({future_session.get('event_country') or ''})",
-                "session_title": future_session.get("title") or "Konkurs Indywidualny",
-                "qualification": None
+    if db is not None:
+        try:
+            future_query: Dict[str, Any] = {
+                "date": {"$gte": min_date_str},
+                "session_type": {"$in": ["COMPETITION", "QUA", "QUALIFICATION"]},
+                "category_code": target_cat,
+                "is_cancelled": {"$ne": True},
             }
-            _NEXT_COMPETITION_CACHE[cache_key] = res
-            _CACHE_TIMESTAMP = now_ts
-            return res
-    except Exception as e:
-        logger.warning(f"Błąd podczas szukania przyszłych sesji w bazie: {e}")
+            candidates = await (
+                db["sessions"]
+                .find(
+                    future_query,
+                    {
+                        "_id": 1,
+                        "event_id": 1,
+                        "event_place": 1,
+                        "event_country": 1,
+                        "category_code": 1,
+                        "session_type": 1,
+                        "type": 1,
+                        "title": 1,
+                        "date": 1,
+                        "time": 1,
+                        "hillSize": 1,
+                        "hillType": 1,
+                        "season": 1,
+                        "gender": 1,
+                        "is_cancelled": 1,
+                        "live_finished_at": 1,
+                        "results_status": 1,
+                        "results_data.is_cancelled": 1,
+                        "results_data.results": {"$slice": 1},
+                    },
+                )
+                .sort([("date", 1), ("time", 1)])
+                .to_list(length=50)
+            )
+
+            upcoming_candidates = []
+            for doc in candidates:
+                if _is_db_session_done(doc, now_pl):
+                    continue
+                doc_gender = str(doc.get("gender") or "").strip().upper()
+                if gender and doc_gender and doc_gender != gender.upper():
+                    continue
+                if is_generic_tour_place(doc.get("event_place")) or is_missing_event_country(doc.get("event_country")):
+                    continue
+                start_dt = parse_session_start_dt(doc)
+                if start_dt is None:
+                    continue
+                upcoming_candidates.append((start_dt, doc))
+
+            if upcoming_candidates:
+                upcoming_candidates.sort(key=lambda item: item[0])
+                comp_candidates = [
+                    (dt, d)
+                    for dt, d in upcoming_candidates
+                    if str(d.get("session_type") or "").upper() == "COMPETITION"
+                ]
+                chosen_dt, future_session = (comp_candidates[0] if comp_candidates else upcoming_candidates[0])
+
+                raw_place = future_session.get("event_place")
+                raw_country = str(future_session.get("event_country") or "").strip().upper()
+                place_name = normalize_place_name(raw_place, raw_country)
+                raw_hs = int(future_session["hillSize"]) if future_session.get("hillSize") else None
+                raw_type = future_session.get("hillType") or None
+                title_raw = str(future_session.get("title") or "").strip()
+
+                hill = await resolve_hill_from_db(
+                    db,
+                    place_name,
+                    preferred_size=raw_hs,
+                    preferred_type=raw_type,
+                    title=title_raw,
+                )
+                resolved_size = int(hill["size"]) if (hill and hill.get("size")) else (raw_hs or 130)
+                resolved_type = normalize_hill_type(
+                    hill.get("type") if hill else raw_type,
+                    resolved_size,
+                )
+                country_code = raw_country
+                if is_missing_event_country(country_code) and hill and hill.get("country_code"):
+                    country_code = str(hill["country_code"]).strip().upper()
+
+                sess_date = str(future_session.get("date") or "")[:10]
+                sess_time = str(future_session.get("time") or "").strip() or "16:00"
+                sess_season = str(future_session.get("season") or "").strip()
+                t_tag, t_season = detect_tournament_info(place_name, sess_date, target_cat, sess_season)
+
+                # Dopasuj kwalifikacje (QUA) powiązane z tym konkursem w bazie
+                qual_info = None
+                if str(future_session.get("session_type") or "").upper() == "COMPETITION":
+                    ev_id = str(future_session.get("event_id") or "").strip()
+                    qua_q: Dict[str, Any] = {
+                        "session_type": {"$in": ["QUA", "QUALIFICATION"]},
+                        "category_code": target_cat,
+                        "is_cancelled": {"$ne": True},
+                    }
+                    if ev_id:
+                        qua_q["event_id"] = ev_id
+                    elif sess_date:
+                        d_comp = datetime.date.fromisoformat(sess_date)
+                        qua_q["event_place"] = {"$regex": f"^{re.escape(place_name)}$", "$options": "i"}
+                        qua_q["date"] = {
+                            "$gte": (d_comp - datetime.timedelta(days=2)).isoformat(),
+                            "$lte": sess_date,
+                        }
+                    qua_doc = await db["sessions"].find_one(
+                        qua_q,
+                        {"date": 1, "time": 1, "title": 1},
+                        sort=[("date", 1), ("time", 1)],
+                    )
+                    if qua_doc and qua_doc.get("date"):
+                        qual_info = {
+                            "date": str(qua_doc.get("date"))[:10],
+                            "time": str(qua_doc.get("time") or "").strip() or None,
+                            "title": qua_doc.get("title") or None,
+                        }
+
+                sess_type_norm = str(future_session.get("session_type") or "COMPETITION").upper()
+                if sess_type_norm == "QUALIFICATION":
+                    sess_type_norm = "QUA"
+                comp_mode = str(future_session.get("type") or "").strip().upper()
+                if not comp_mode:
+                    comp_mode = "TEAM" if "team" in title_raw.lower() else "IND"
+
+                res = {
+                    "found": True,
+                    "source": "database",
+                    "place": place_name,
+                    "country": country_code,
+                    "country_code": country_code,
+                    "hill_id": hill["_id"] if hill else f"{place_name.upper()}_HS{resolved_size}",
+                    "hill_size": resolved_size,
+                    "hill_type": resolved_type,
+                    "date": sess_date,
+                    "time": sess_time,
+                    "competition_type": future_session.get("category_code") or target_cat,
+                    "session_type": sess_type_norm,
+                    "type": comp_mode,
+                    "season": sess_season or t_season,
+                    "tournament_tag": t_tag,
+                    "tournament_season": t_season,
+                    "event_id": str(future_session.get("event_id") or "") or None,
+                    "event_name": f"{place_name} ({country_code})" if country_code else place_name,
+                    "session_title": title_raw or "Konkurs Indywidualny",
+                    "qualification": qual_info,
+                }
+                _NEXT_COMPETITION_CACHE[cache_key] = res
+                _CACHE_TIMESTAMP = now_ts
+                return res
+        except Exception as e:
+            logger.warning(f"Błąd podczas szukania przyszłych sesji w bazie: {e}")
 
     # --- KROK 2: Sprawdzenie kalendarza FIS ---
-    year = today.year
-    season = str(year + 1 if today.month >= 10 else year)
+    year = today_pl.year
+    season = str(year + 1 if today_pl.month >= 10 else year)
 
     try:
-        import asyncio
         cal = await asyncio.to_thread(
             fetch_fis_calendar,
             seasoncode=season,
@@ -216,17 +353,22 @@ async def get_next_upcoming_competition(
             eventselection="actual"
         )
 
+        filtered_cal = [
+            ev
+            for ev in (cal or [])
+            if not is_generic_tour_place(ev.get("place")) and not is_missing_event_country(ev.get("country"))
+        ]
+
         upcoming_event = None
-        for ev in cal:
+        for ev in filtered_cal:
             d_str = ev.get("date", "")
             end_date = parse_date_range_end(d_str, year)
-            if end_date >= today:
+            if end_date >= today_pl:
                 upcoming_event = ev
                 break
 
         if not upcoming_event:
-            # Fallback: zwróć pierwszy element jeśli wszystkie wydają się przeszłe
-            upcoming_event = cal[0] if cal else None
+            upcoming_event = filtered_cal[0] if filtered_cal else None
 
         if not upcoming_event:
             return {"found": False, "message": "Brak nadchodzących zawodów w kalendarzu FIS"}
@@ -250,22 +392,25 @@ async def get_next_upcoming_competition(
                 qua_race = r
 
         target_race = comp_race or qua_race or (races[0] if races else {})
-        place_name = normalize_place_name(upcoming_event.get("place"), upcoming_event.get("country"))
-        country_code = upcoming_event.get("country") or ""
+        raw_country = str(upcoming_event.get("country") or "").strip().upper()
+        place_name = normalize_place_name(upcoming_event.get("place"), raw_country)
+        target_title = str(target_race.get("title") or "").strip()
 
-        # Dopasowanie skoczni z bazy
-        hill = await db["hills"].find_one({
-            "place": {"$regex": f"^{re.escape(place_name)}$", "$options": "i"},
-            "is_current": True
-        })
-        if not hill:
-            hill = await db["hills"].find_one({
-                "place": {"$regex": f"^{re.escape(place_name)}$", "$options": "i"}
-            })
-
+        hill = await resolve_hill_from_db(db, place_name, title=target_title)
         default_size = 142 if "ruka" in place_name.lower() else (hill.get("size", 130) if hill else 130)
         resolved_size = int(hill.get("size", default_size)) if hill else int(default_size)
         default_type = normalize_hill_type(hill.get("type") if hill else None, resolved_size)
+        country_code = raw_country
+        if is_missing_event_country(country_code) and hill and hill.get("country_code"):
+            country_code = str(hill["country_code"]).strip().upper()
+
+        race_date = str(target_race.get("date") or today_str)[:10]
+        race_time = str(target_race.get("time") or "").strip() or "16:00"
+        t_tag, t_season = detect_tournament_info(place_name, race_date, target_cat, season)
+        sess_type_norm = str(target_race.get("session_type") or "COMPETITION").upper()
+        comp_mode = str(target_race.get("type") or "").strip().upper() or (
+            "TEAM" if "team" in target_title.lower() else "IND"
+        )
 
         res = {
             "found": True,
@@ -276,12 +421,17 @@ async def get_next_upcoming_competition(
             "hill_id": hill["_id"] if hill else f"{place_name.upper()}_HS{resolved_size}",
             "hill_size": resolved_size,
             "hill_type": default_type,
-            "date": target_race.get("date") or today_str,
-            "time": target_race.get("time") or "16:00",
+            "date": race_date,
+            "time": race_time,
             "competition_type": target_category,
+            "session_type": sess_type_norm,
+            "type": comp_mode,
+            "season": season,
+            "tournament_tag": t_tag,
+            "tournament_season": t_season,
             "event_id": event_id,
-            "event_name": f"{place_name} ({country_code})",
-            "session_title": target_race.get("title") or "Konkurs Indywidualny",
+            "event_name": f"{place_name} ({country_code})" if country_code else place_name,
+            "session_title": target_title or "Konkurs Indywidualny",
             "qualification": {
                 "date": qua_race.get("date") if qua_race else None,
                 "time": qua_race.get("time") if qua_race else None,

@@ -178,6 +178,7 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         "event_country": 1,
         "category_code": 1,
         "session_type": 1,
+        "type": 1,
         "hillType": 1,
         "hillSize": 1,
         "season": 1,
@@ -193,25 +194,67 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         "results_data.results": {"$slice": [{"$ifNull": ["$results_data.results", []]}, 1]},
     }
 
+    from app.services.scrapers.schedule_window import WARSAW_TZ
+
+    today_pl = datetime.datetime.now(WARSAW_TZ).date()
+    near_min = (today_pl - datetime.timedelta(days=2)).isoformat()
+    near_max = (today_pl + datetime.timedelta(days=7)).isoformat()
+    has_explicit_date_filter = bool(
+        (filters.date_from and filters.date_from.strip())
+        or (filters.date_to and filters.date_to.strip())
+    )
+
     fetch_limit = min(filters.limit * 2 + 20, 250)
-    pipeline = [
-        {"$match": query},
-        {
-            "$addFields": {
-                "_has_results_sort": {
-                    "$cond": [
-                        {"$gt": [{"$size": {"$ifNull": ["$results_data.results", []]}}, 0]},
-                        1,
-                        0,
-                    ]
+    if has_explicit_date_filter:
+        pipeline = [
+            {"$match": query},
+            {"$sort": {"date": -1, "time": -1, "_id": -1}},
+            {"$skip": filters.skip},
+            {"$limit": fetch_limit},
+            {"$project": projection},
+        ]
+    else:
+        pipeline = [
+            {"$match": query},
+            {
+                "$addFields": {
+                    "_has_results_sort": {
+                        "$cond": [
+                            {"$gt": [{"$size": {"$ifNull": ["$results_data.results", []]}}, 0]},
+                            1,
+                            0,
+                        ]
+                    },
+                    "_session_bucket": {
+                        "$cond": [
+                            {
+                                "$and": [
+                                    {"$gte": ["$date", near_min]},
+                                    {"$lte": ["$date", near_max]},
+                                ]
+                            },
+                            2,
+                            {
+                                "$cond": [
+                                    {
+                                        "$and": [
+                                            {"$lt": ["$date", near_min]},
+                                            {"$gt": [{"$size": {"$ifNull": ["$results_data.results", []]}}, 0]},
+                                        ]
+                                    },
+                                    1,
+                                    0,
+                                ]
+                            },
+                        ]
+                    },
                 }
-            }
-        },
-        {"$sort": {"_has_results_sort": -1, "date": -1, "time": -1, "_id": -1}},
-        {"$skip": filters.skip},
-        {"$limit": fetch_limit},
-        {"$project": projection},
-    ]
+            },
+            {"$sort": {"_session_bucket": -1, "date": -1, "time": -1, "_id": -1}},
+            {"$skip": filters.skip},
+            {"$limit": fetch_limit},
+            {"$project": projection},
+        ]
     raw_sessions = await db["sessions"].aggregate(pipeline).to_list(length=fetch_limit)
 
     deduped: dict = {}
@@ -1866,6 +1909,7 @@ async def build_dashboard_payload(db, dictionaries: DictionaryService) -> dict:
         "event_country": 1,
         "category_code": 1,
         "session_type": 1,
+        "type": 1,
         "hillSize": 1,
         "hillType": 1,
         "season": 1,
@@ -1925,6 +1969,7 @@ async def build_dashboard_payload(db, dictionaries: DictionaryService) -> dict:
                 "event_country": s.get("event_country") or "",
                 "category_code": s.get("category_code") or "",
                 "session_type": sess_type,
+                "type": s.get("type") or "",
                 "hillSize": s.get("hillSize"),
                 "hillType": s.get("hillType") or "",
                 "season": str(s.get("season") or ""),

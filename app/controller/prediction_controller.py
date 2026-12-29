@@ -23,7 +23,6 @@ from app.services.prediction.calendar_service import get_next_upcoming_competiti
 from app.services.prediction.retrain_state import clear_model_needs_retrain, get_model_retrain_state
 from app.services.prediction.start_list_service import (
     detect_qualified_fis_codes_from_qua,
-    detect_start_list_fis_codes_for_event,
 )
 from app.services.prediction.pk_gem import (
     build_fc_gem_profile,
@@ -127,17 +126,19 @@ async def get_official_start_list(
     hill_place: str = Query(..., description="Nazwa miejscowości skoczni"),
     date: str = Query(..., description="Data konkursu w formacie YYYY-MM-DD"),
     competition_type: str = Query("WC", description="Kategoria zawodów (WC, GP, COC, FC)"),
+    hill_type: str = Query("LARGE", description="Typ skoczni (NORMAL, LARGE, FLYING)"),
 ):
     """
-    Zwraca oficjalną listę startową FIS (PDF), jeśli została opublikowana dla danego konkursu.
-    Gdy brak PDF zwraca found=false, count=0, athletes=[] (bez błędu 404).
+    Zwraca listę zakwalifikowanych zawodników na podstawie wyników kwalifikacji (QUA) z bazy
+    (TOP 50 lub TOP 40 na skoczni mamuciej). Gdy brak QUA w bazie, zwraca found=false.
     """
     db = request.app.database
-    detected_codes, detected_src = await detect_start_list_fis_codes_for_event(
+    detected_codes, detected_src = await detect_qualified_fis_codes_from_qua(
         db,
         hill_place=hill_place,
         target_date_str=date,
         competition_type=(competition_type or "WC").upper().strip(),
+        hill_type=(hill_type or "LARGE").upper().strip(),
     )
     if not detected_codes:
         return {
@@ -354,28 +355,16 @@ async def predict_competition(
     except Exception as e:
         logger.warning(f"Błąd podczas wyszukiwania sesji weekendowych: {e}")
 
-    # 4. Pobierz skoczków z bazy (z uwzględnieniem oficjalnej listy startowej PDF, jeśli została opublikowana)
+    # 4. Pobierz skoczków z bazy (opcjonalnie zawężone wyłącznie do zakwalifikowanych z QUA)
     athletes_col = db["athletes"]
     athletes = []
     start_list_applied = False
     start_list_source = ""
 
     effective_fis_codes = list(payload.fis_codes) if payload.fis_codes else []
-    if not effective_fis_codes and payload.use_official_start_list:
-        detected_codes, detected_src = await detect_start_list_fis_codes_for_event(
-            db,
-            hill_place=payload.hill_place,
-            target_date_str=target_date_str,
-            competition_type=payload.competition_type or "WC",
-            hill_type=payload.hill_type or "LARGE",
-        )
-        if detected_codes:
-            effective_fis_codes = detected_codes
-            start_list_applied = True
-            start_list_source = detected_src
 
-    # Jeśli kwalifikacje (QUA) już się odbyły, nigdy nie wpuszczaj do prognozy konkursu
-    # zawodnika, który odpadł w kwalifikacjach (np. >50 na dużej/normalnej lub >40 na mamucie).
+    # Jeśli kwalifikacje (QUA) już się odbyły i opcja „Tylko zakwalifikowani” jest aktywna,
+    # ogranicz stawkę wyłącznie do zakwalifikowanych (TOP 50 / TOP 40 na mamucie).
     if payload.use_official_start_list:
         qua_codes, qua_label = await detect_qualified_fis_codes_from_qua(
             db,
@@ -388,13 +377,11 @@ async def predict_competition(
             qua_set = {str(c) for c in qua_codes}
             if effective_fis_codes:
                 filtered = [c for c in effective_fis_codes if str(c).strip() in qua_set]
-                if filtered:
-                    effective_fis_codes = filtered
+                effective_fis_codes = filtered if filtered else qua_codes
             else:
                 effective_fis_codes = qua_codes
-            if not start_list_applied:
-                start_list_applied = True
-                start_list_source = qua_label
+            start_list_applied = True
+            start_list_source = qua_label
 
     pk_prices_map = await fetch_pk_prices_map(db) if is_coc else {}
 

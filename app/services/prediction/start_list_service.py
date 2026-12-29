@@ -90,6 +90,30 @@ def _extract_and_match_start_list_sync(pdf_bytes: bytes, active_athletes: List[D
 _DISQUALIFIED_QUA_STATUSES = {"DNS", "DSQ", "DQ", "DNF", "NPS", "SCR", "DISQ", "DISQUALIFIED"}
 
 
+def _parse_qua_rank(rk_raw: Any) -> int | None:
+    if rk_raw is None:
+        return None
+    m = re.match(r"^[=*#\s]*(\d+)", str(rk_raw).strip())
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val >= 1 else None
+
+
+def _parse_qua_points(row: Dict[str, Any]) -> float | None:
+    raw = row.get("total_points")
+    if raw is None and isinstance(row.get("jumps"), list) and row["jumps"]:
+        j0 = row["jumps"][0]
+        if isinstance(j0, dict):
+            raw = j0.get("points")
+    if raw is None:
+        return None
+    try:
+        return round(float(str(raw).strip().replace(",", ".")), 2)
+    except (TypeError, ValueError):
+        return None
+
+
 async def detect_qualified_fis_codes_from_qua(
     db,
     hill_place: str,
@@ -100,7 +124,7 @@ async def detect_qualified_fis_codes_from_qua(
     """
     Jeśli kwalifikacje (QUA) dla danego konkursu już się odbyły i mają wyniki w bazie,
     zwraca wyłącznie zawodników, którzy awansowali do konkursu (TOP 50 na skoczni normalnej/dużej,
-    TOP 40 na skoczni mamuciej — wykluczając DNS/DSQ/DNF oraz tych spoza limitu awansu, np. >50).
+    TOP 40 na skoczni mamuciej — wykluczając DNS/DSQ/DNF oraz obsługując remisy ex aequo).
     """
     if db is None or not hill_place or not target_date_str:
         return [], ""
@@ -128,31 +152,31 @@ async def detect_qualified_fis_codes_from_qua(
 
     qua_doc = await db["sessions"].find_one(
         q,
-        {"_id": 1, "date": 1, "title": 1, "results_data.results": 1},
+        {"_id": 1, "date": 1, "title": 1, "hillType": 1, "hillSize": 1, "results_data.results": 1},
         sort=[("date", -1), ("time", -1)],
     )
     if not qua_doc:
         return [], ""
 
     rows = (qua_doc.get("results_data") or {}).get("results") or []
-    cutoff = 40 if str(hill_type or "").upper() == "FLYING" else 50
+    try:
+        doc_hs = int(qua_doc.get("hillSize") or 0)
+    except (TypeError, ValueError):
+        doc_hs = 0
+    is_flying = (
+        str(hill_type or "").upper() == "FLYING"
+        or str(qua_doc.get("hillType") or "").upper() == "FLYING"
+        or doc_hs >= 185
+    )
+    cutoff = 40 if is_flying else 50
 
-    qualified: List[Tuple[int, int]] = []
+    candidates: List[Tuple[int | None, float | None, int, int]] = []
     seen = set()
-    for row in rows:
+    for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         status_up = str(row.get("status") or "").strip().upper()
         if status_up in _DISQUALIFIED_QUA_STATUSES:
-            continue
-        rk_raw = row.get("rank")
-        if rk_raw is None:
-            continue
-        try:
-            rk = int(str(rk_raw).strip().rstrip("."))
-        except (TypeError, ValueError):
-            continue
-        if rk < 1 or rk > cutoff:
             continue
         fc_raw = row.get("fis_code")
         if fc_raw is None:
@@ -164,15 +188,62 @@ async def detect_qualified_fis_codes_from_qua(
         if fc in seen:
             continue
         seen.add(fc)
-        qualified.append((rk, fc))
+        rk = _parse_qua_rank(row.get("rank"))
+        pts = _parse_qua_points(row)
+        candidates.append((rk, pts, idx, fc))
+
+    if len(candidates) < 20:
+        return [], ""
+
+    ranked_count = sum(1 for rk, _, _, _ in candidates if rk is not None)
+    qualified: List[Tuple[int, float, int, int]] = []
+
+    if ranked_count >= 20:
+        ranked_qualified = [
+            (rk, pts, idx, fc)
+            for rk, pts, idx, fc in candidates
+            if rk is not None and 1 <= rk <= cutoff
+        ]
+        cutoff_pts: float | None = None
+        at_cutoff_pts = [pts for rk, pts, _, _ in ranked_qualified if rk == cutoff and pts is not None]
+        if at_cutoff_pts:
+            cutoff_pts = min(at_cutoff_pts)
+        elif len(ranked_qualified) >= cutoff:
+            pts_vals = [pts for _, pts, _, _ in ranked_qualified if pts is not None]
+            if pts_vals:
+                cutoff_pts = min(pts_vals)
+
+        for rk, pts, idx, fc in candidates:
+            if rk is not None:
+                if 1 <= rk <= cutoff:
+                    qualified.append((rk, pts if pts is not None else 0.0, idx, fc))
+            elif pts is not None and (cutoff_pts is None or pts >= cutoff_pts - 1e-6):
+                eff_rk = cutoff if cutoff_pts is not None else (len(ranked_qualified) + 1)
+                qualified.append((eff_rk, pts, idx, fc))
+    else:
+        # Gdy brakuje rankingu w rekordach QUA, wylicz klasyfikację po nocie z obsługą remisów ex aequo
+        scored = [
+            (pts, idx, fc)
+            for _, pts, idx, fc in candidates
+            if pts is not None
+        ]
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        prev_pts: float | None = None
+        prev_rk = 0
+        for pos, (pts, idx, fc) in enumerate(scored, start=1):
+            eff_rk = prev_rk if (prev_pts is not None and abs(pts - prev_pts) <= 1e-6) else pos
+            prev_pts = pts
+            prev_rk = eff_rk
+            if eff_rk <= cutoff:
+                qualified.append((eff_rk, pts, idx, fc))
 
     if len(qualified) < 20:
         return [], ""
 
     # Odwrotna kolejność miejsc z kwalifikacji (50 -> 1, jak na liście startowej konkursu)
-    qualified.sort(key=lambda item: -item[0])
+    qualified.sort(key=lambda item: (-item[0], item[1], -item[2]))
     label = f"Kwalifikacje {str(qua_doc.get('date') or '')[:10]} (TOP {cutoff})".strip()
-    return [fc for _, fc in qualified], label
+    return [fc for _, _, _, fc in qualified], label
 
 
 async def detect_start_list_fis_codes_for_event(

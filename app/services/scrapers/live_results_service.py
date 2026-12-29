@@ -21,6 +21,13 @@ from app.config import (
     settings,
 )
 from app.infrastructure.cache import register_cache_clear_hook
+from app.services.competition_metadata import (
+    detect_tournament_info,
+    is_generic_tour_place as _is_generic_tour_place,
+    is_missing_event_country as _is_missing_event_country,
+    resolve_hill_from_db,
+)
+from app.services.hill_service import normalize_hill_type, normalize_place_name
 from app.services.scrapers.schedule_window import WARSAW_TZ, parse_session_start_dt, parse_utc_datetime
 
 logger = logging.getLogger(__name__)
@@ -73,12 +80,16 @@ _DISALLOWED_META_KEYS = {"url", "href", "link", "src", "endpoint", "source_url",
 
 _SESSION_PROJECTION = {
     "_id": 1,
+    "event_id": 1,
     "title": 1,
     "event_place": 1,
     "event_country": 1,
     "session_type": 1,
     "type": 1,
     "category_code": 1,
+    "hillSize": 1,
+    "hillType": 1,
+    "season": 1,
     "date": 1,
     "time": 1,
     "codex": 1,
@@ -406,49 +417,50 @@ def _match_athlete(
 # ==========================================
 # DYNAMICZNY WYBÓR SESJI Z BAZY
 # ==========================================
-_GENERIC_TOUR_PLACE_TOKENS = (
-    "four hills",
-    "czterech skoczni",
-    "vierschanzentournee",
-    "raw air",
-    "planica 7",
-    "polski turniej",
-    "world cup",
-    "continental cup",
-)
-
-
-def _is_generic_tour_place(place: str) -> bool:
-    low = str(place or "").strip().lower()
-    if not low:
-        return True
-    return any(tok in low for tok in _GENERIC_TOUR_PLACE_TOKENS)
-
-
 def _serialize_session_summary(
     doc: Optional[Dict[str, Any]],
     round_code: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     if not doc:
         return None
+    raw_place = str(doc.get("event_place") or "").strip()
+    raw_country = str(doc.get("event_country") or "").strip().upper()
+    norm_place = (
+        raw_place
+        if _is_generic_tour_place(raw_place)
+        else normalize_place_name(raw_place, raw_country)
+    )
+    raw_hs = doc.get("hillSize")
+    try:
+        hill_size = int(raw_hs) if raw_hs is not None and int(raw_hs) > 0 else None
+    except (TypeError, ValueError):
+        hill_size = None
+    raw_ht = str(doc.get("hillType") or "").strip().upper()
+    hill_type = normalize_hill_type(raw_ht, hill_size) if (raw_ht or hill_size) else ""
+    raw_title = str(doc.get("title") or "").strip()
+    comp_mode = str(doc.get("type") or "").strip().upper()
+    if not comp_mode and raw_title:
+        comp_mode = "TEAM" if "team" in raw_title.lower() else "IND"
+
     return {
         "id": str(doc.get("_id") or ""),
         "event_id": str(doc.get("event_id") or ""),
-        "event_place": doc.get("event_place") or "",
-        "event_country": str(doc.get("event_country") or "").strip().upper(),
+        "event_place": norm_place,
+        "event_country": raw_country,
         "category_code": str(doc.get("category_code") or "").strip().upper(),
-        "title": doc.get("title") or "",
+        "title": raw_title,
         "session_type": _normalize_session_type(doc),
+        "type": comp_mode,
+        "hill_size": hill_size,
+        "hill_type": hill_type,
+        "season": str(doc.get("season") or "").strip(),
         "date": str(doc.get("date") or "")[:10],
         "time": str(doc.get("time") or ""),
         "codex": _normalize_codex(doc.get("codex")),
         "round_code": round_code,
+        "tournament_tag": None,
+        "tournament_season": None,
     }
-
-
-def _is_missing_event_country(country: Any) -> bool:
-    code = str(country or "").strip().upper()
-    return code in {"", "FIS"}
 
 
 async def _resolve_session_display_summary(
@@ -457,79 +469,138 @@ async def _resolve_session_display_summary(
     round_code: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     summary = _serialize_session_summary(doc, round_code=round_code)
-    if not summary or db is None:
+    if not summary:
+        return summary
+    if db is None:
+        t_tag, t_season = detect_tournament_info(
+            summary.get("event_place"),
+            summary.get("date"),
+            summary.get("category_code"),
+            summary.get("season"),
+        )
+        summary["tournament_tag"] = t_tag
+        summary["tournament_season"] = t_season
         return summary
 
     need_place = _is_generic_tour_place(summary.get("event_place") or "")
     need_country = _is_missing_event_country(summary.get("event_country"))
     need_cat = not summary.get("category_code")
     need_time = not str(summary.get("time") or "").strip()
-    if not (need_place or need_country or need_cat or need_time):
-        return summary
+    need_hill = not summary.get("hill_size") or not summary.get("hill_type")
 
-    # Spróbuj uzupełnić rzeczywistą nazwę miejscowości, flagę i godzinę z sąsiednich sesji tego samego eventu / weekendu
-    d_str = summary.get("date") or ""
-    or_clauses = []
-    if summary.get("event_id"):
-        or_clauses.append({"event_id": summary["event_id"]})
-    if d_str and len(d_str) == 10:
-        try:
-            d0 = datetime.date.fromisoformat(d_str)
-            d_min = (d0 - datetime.timedelta(days=2)).isoformat()
-            d_max = (d0 + datetime.timedelta(days=1)).isoformat()
-            or_clauses.append({"date": {"$gte": d_min, "$lte": d_max}})
-        except ValueError:
-            pass
+    if need_place or need_country or need_cat or need_time or need_hill:
+        # Spróbuj uzupełnić rzeczywistą nazwę miejscowości, flagę, godzinę i skocznię z sąsiednich sesji
+        d_str = summary.get("date") or ""
+        or_clauses = []
+        if summary.get("event_id"):
+            or_clauses.append({"event_id": summary["event_id"]})
+        if d_str and len(d_str) == 10:
+            try:
+                d0 = datetime.date.fromisoformat(d_str)
+                d_min = (d0 - datetime.timedelta(days=2)).isoformat()
+                d_max = (d0 + datetime.timedelta(days=1)).isoformat()
+                or_clauses.append({"date": {"$gte": d_min, "$lte": d_max}})
+            except ValueError:
+                pass
 
-    if or_clauses:
-        siblings = await db["sessions"].find(
-            {"$or": or_clauses, "is_cancelled": {"$ne": True}},
-            {
-                "event_id": 1,
-                "event_place": 1,
-                "event_country": 1,
-                "category_code": 1,
-                "date": 1,
-                "time": 1,
-                "session_type": 1,
-            },
-        ).to_list(length=30)
+        if or_clauses:
+            siblings = await db["sessions"].find(
+                {"$or": or_clauses, "is_cancelled": {"$ne": True}},
+                {
+                    "event_id": 1,
+                    "event_place": 1,
+                    "event_country": 1,
+                    "category_code": 1,
+                    "hillSize": 1,
+                    "hillType": 1,
+                    "season": 1,
+                    "date": 1,
+                    "time": 1,
+                    "session_type": 1,
+                },
+            ).to_list(length=30)
 
-        target_cat = summary.get("category_code") or "WC"
-        target_type = str(summary.get("session_type") or "").strip().upper()
-        for sib in siblings:
-            sib_place = str(sib.get("event_place") or "").strip()
-            sib_country = str(sib.get("event_country") or "").strip().upper()
-            sib_cat = str(sib.get("category_code") or "").strip().upper()
-            sib_date = str(sib.get("date") or "")[:10]
-            sib_time = str(sib.get("time") or "").strip()
-            sib_type = _normalize_session_type(sib)
-            if sib_cat and target_cat and sib_cat != target_cat:
-                continue
-            if need_place and sib_place and not _is_generic_tour_place(sib_place):
-                summary["event_place"] = sib_place
-                need_place = False
-            if need_country and not _is_missing_event_country(sib_country):
-                summary["event_country"] = sib_country
-                need_country = False
-            if need_cat and sib_cat:
-                summary["category_code"] = sib_cat
-                need_cat = False
-            if (
-                need_time
-                and sib_time
-                and d_str
-                and sib_date == d_str
-                and target_type
-                and sib_type == target_type
-            ):
-                summary["time"] = sib_time
-                need_time = False
-            if not (need_place or need_country or need_cat or need_time):
-                break
+            target_cat = summary.get("category_code") or "WC"
+            target_type = str(summary.get("session_type") or "").strip().upper()
+            for sib in siblings:
+                sib_place = str(sib.get("event_place") or "").strip()
+                sib_country = str(sib.get("event_country") or "").strip().upper()
+                sib_cat = str(sib.get("category_code") or "").strip().upper()
+                sib_date = str(sib.get("date") or "")[:10]
+                sib_time = str(sib.get("time") or "").strip()
+                sib_type = _normalize_session_type(sib)
+                if sib_cat and target_cat and sib_cat != target_cat:
+                    continue
+                if need_place and sib_place and not _is_generic_tour_place(sib_place):
+                    summary["event_place"] = normalize_place_name(sib_place, sib_country)
+                    need_place = False
+                if need_country and not _is_missing_event_country(sib_country):
+                    summary["event_country"] = sib_country
+                    need_country = False
+                if need_cat and sib_cat:
+                    summary["category_code"] = sib_cat
+                    need_cat = False
+                if (
+                    need_time
+                    and sib_time
+                    and d_str
+                    and sib_date == d_str
+                    and target_type
+                    and sib_type == target_type
+                ):
+                    summary["time"] = sib_time
+                    need_time = False
+                if need_hill and sib.get("hillSize"):
+                    try:
+                        sib_hs = int(sib["hillSize"])
+                        if sib_hs > 0:
+                            summary["hill_size"] = sib_hs
+                            summary["hill_type"] = normalize_hill_type(sib.get("hillType"), sib_hs)
+                            need_hill = False
+                    except (TypeError, ValueError):
+                        pass
+                if not summary.get("season") and sib.get("season"):
+                    summary["season"] = str(sib["season"]).strip()
+                if not (need_place or need_country or need_cat or need_time or need_hill):
+                    break
+
+    # Jeśli nadal brakuje dokładnego rozmiaru skoczni lub kraju (przy znanej miejscowości), sięgnij do `hills`
+    if not _is_generic_tour_place(summary.get("event_place") or "") and (
+        _is_missing_event_country(summary.get("event_country"))
+        or not summary.get("hill_size")
+        or not summary.get("hill_type")
+    ):
+        hill = await resolve_hill_from_db(
+            db,
+            summary.get("event_place"),
+            preferred_size=summary.get("hill_size"),
+            preferred_type=summary.get("hill_type") or None,
+            title=summary.get("title"),
+        )
+        if hill:
+            if _is_missing_event_country(summary.get("event_country")) and hill.get("country_code"):
+                hc = str(hill["country_code"]).strip().upper()
+                if not _is_missing_event_country(hc):
+                    summary["event_country"] = hc
+            if not summary.get("hill_size") and hill.get("size"):
+                try:
+                    summary["hill_size"] = int(hill["size"])
+                except (TypeError, ValueError):
+                    pass
+            if (not summary.get("hill_type") or summary.get("hill_size")) and (hill.get("type") or summary.get("hill_size")):
+                summary["hill_type"] = normalize_hill_type(hill.get("type"), summary.get("hill_size"))
 
     if _is_missing_event_country(summary.get("event_country")):
         summary["event_country"] = ""
+
+    t_tag, t_season = detect_tournament_info(
+        summary.get("event_place"),
+        summary.get("date"),
+        summary.get("category_code"),
+        summary.get("season"),
+    )
+    summary["tournament_tag"] = t_tag
+    summary["tournament_season"] = t_season
 
     return summary
 
@@ -619,7 +690,17 @@ async def find_active_or_next_live_session(
             training_probe_session = training_in_window[0][1]
 
         if future_hits:
-            future_hits.sort(key=lambda item: item[0])
+            future_hits.sort(
+                key=lambda item: (
+                    item[0],
+                    1
+                    if (
+                        _is_generic_tour_place(item[1].get("event_place") or "")
+                        or _is_missing_event_country(item[1].get("event_country"))
+                    )
+                    else 0,
+                )
+            )
             active_id = str(active_session.get("_id")) if active_session else None
             for _, cand in future_hits:
                 if active_id is None or str(cand.get("_id")) != active_id:
@@ -1824,6 +1905,36 @@ async def get_live_status(db) -> Dict[str, Any]:
         _resolve_session_display_summary(db, active_session, round_code=round_code),
         _resolve_session_display_summary(db, next_session),
     )
+
+    if next_summary is None and active_summary is None and db is not None:
+        try:
+            from app.services.prediction.calendar_service import get_next_upcoming_competition
+
+            fallback_comp = await get_next_upcoming_competition(
+                db, target_category="WC", gender="M", force_refresh=False
+            )
+            if fallback_comp and fallback_comp.get("found"):
+                next_summary = {
+                    "id": "",
+                    "event_id": str(fallback_comp.get("event_id") or ""),
+                    "event_place": fallback_comp.get("place") or "",
+                    "event_country": str(fallback_comp.get("country_code") or fallback_comp.get("country") or "").upper(),
+                    "category_code": str(fallback_comp.get("competition_type") or "WC").upper(),
+                    "title": fallback_comp.get("session_title") or "",
+                    "session_type": str(fallback_comp.get("session_type") or "COMPETITION").upper(),
+                    "type": str(fallback_comp.get("type") or "IND").upper(),
+                    "hill_size": fallback_comp.get("hill_size"),
+                    "hill_type": fallback_comp.get("hill_type") or "",
+                    "season": str(fallback_comp.get("season") or ""),
+                    "date": str(fallback_comp.get("date") or "")[:10],
+                    "time": str(fallback_comp.get("time") or ""),
+                    "codex": None,
+                    "round_code": None,
+                    "tournament_tag": fallback_comp.get("tournament_tag"),
+                    "tournament_season": fallback_comp.get("tournament_season"),
+                }
+        except Exception:
+            pass
 
     payload = {
         "enabled": True,

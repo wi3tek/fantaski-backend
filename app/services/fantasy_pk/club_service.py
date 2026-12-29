@@ -178,7 +178,7 @@ async def get_transfer_market(db) -> Dict[str, Any]:
     punktami generalnymi PK z bieżącego i poprzedniego sezonu
     oraz flagą oficjalnej listy startowej PDF jeśli istnieje.
     """
-    cached = get_cached_value("short", "pk_transfer_market_v2")
+    cached = get_cached_value("short", "pk_transfer_market_v3")
     if cached is not None:
         return cached
 
@@ -187,8 +187,9 @@ async def get_transfer_market(db) -> Dict[str, Any]:
 
     cur_season = get_current_fis_season_code()
     prev_season = str(int(cur_season) - 1) if cur_season.isdigit() else cur_season
+    prev2_season = str(int(cur_season) - 2) if cur_season.isdigit() else cur_season
 
-    price_docs, gameweeks, coc_pts_curr_map, coc_pts_prev_map = await asyncio.gather(
+    price_docs, gameweeks, coc_pts_curr_map, coc_pts_prev_map, coc_pts_prev2_map = await asyncio.gather(
         db["pk_athletes_prices"]
         .find({}, {"price_history": 0})
         .sort([("price", -1), ("full_name", 1)])
@@ -196,6 +197,7 @@ async def get_transfer_market(db) -> Dict[str, Any]:
         get_pk_gameweeks(db),
         _fetch_coc_season_points_map(db, cur_season),
         _fetch_coc_season_points_map(db, prev_season),
+        _fetch_coc_season_points_map(db, prev2_season),
     )
 
     fis_codes = [d["fis_code"] for d in price_docs if d.get("fis_code") is not None]
@@ -230,6 +232,7 @@ async def get_transfer_market(db) -> Dict[str, Any]:
             "last_coc_points_avg": float(doc.get("last_coc_points_avg") or 0.0),
             "coc_pts_current": int(coc_pts_curr_map.get(fc, 0)),
             "coc_pts_prev": int(coc_pts_prev_map.get(fc, 0)),
+            "coc_pts_prev2": int(coc_pts_prev2_map.get(fc, 0)),
             "recent_ranks": form.get("recent_ranks") or [],
             "recent_form": form.get("recent_form") or [],
             "on_start_list": fc in start_codes if start_list_info["found"] else False,
@@ -238,6 +241,7 @@ async def get_transfer_market(db) -> Dict[str, Any]:
     payload = {
         "season_current": cur_season,
         "season_prev": prev_season,
+        "season_prev2": prev2_season,
         "start_list": {
             "found": start_list_info["found"],
             "source_label": start_list_info["source_label"],
@@ -246,7 +250,7 @@ async def get_transfer_market(db) -> Dict[str, Any]:
         },
         "athletes": athletes,
     }
-    set_cached_value("short", "pk_transfer_market_v2", payload)
+    set_cached_value("short", "pk_transfer_market_v3", payload)
     return payload
 
 
