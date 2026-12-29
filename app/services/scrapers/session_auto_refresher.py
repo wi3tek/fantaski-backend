@@ -586,6 +586,11 @@ async def sync_season_calendar_metadata(
                         "gender": race.get("gender") or "M",
                         "date": race.get("date"),
                         "time": race.get("time"),
+                        "training_date": race.get("training_date"),
+                        "training_time": race.get("training_time"),
+                        "training_codex": race.get("training_codex"),
+                        "trial_date": race.get("trial_date"),
+                        "trial_time": race.get("trial_time"),
                         "documents": race.get("documents") or [],
                         "results_status": "PENDING",
                         "results_data": {"results": []},
@@ -607,7 +612,19 @@ async def sync_season_calendar_metadata(
                         continue
 
                     meta_updates: Dict[str, Any] = {}
-                    for fld in ("date", "time", "documents", "raceUrl", "codex", "title"):
+                    for fld in (
+                        "date",
+                        "time",
+                        "documents",
+                        "raceUrl",
+                        "codex",
+                        "title",
+                        "training_date",
+                        "training_time",
+                        "training_codex",
+                        "trial_date",
+                        "trial_time",
+                    ):
                         new_val = race.get(fld)
                         if new_val and new_val != existing.get(fld):
                             meta_updates[fld] = new_val

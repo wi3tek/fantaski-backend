@@ -3,15 +3,18 @@ import unittest
 
 from app.services.scrapers.live_results_service import (
     _confront_primary_and_fallback,
+    _extract_fis_schedule_info,
     _extract_trial_time_from_fis_html,
     _is_competition_context,
     _is_probe_worthy_snapshot,
     _merge_r1_and_r2_entries,
     _parse_fallback_html_results,
     _parse_primary_json,
+    _recompute_live_rankings,
     _resolve_live_save_target_doc,
     _resolve_session_display_summary,
     evaluate_live_finish_eligibility,
+    is_live_session_complete,
 )
 
 
@@ -437,6 +440,110 @@ class LiveResolverTests(unittest.TestCase):
         self.assertEqual(chosen["state"], "LIVE")
         self.assertEqual(chosen["round_code"], "tr")
         self.assertEqual(chosen["messages"], ["Gate 12"])
+
+    def test_recompute_ranks_overwrites_frozen_ranks_handles_ties_and_rank_change(self):
+        comp_sess = {
+            "_id": "7830_22",
+            "session_type": "COMPETITION",
+            "type": "IND",
+            "date": "2026-12-29",
+        }
+        payload = {
+            "data": {
+                "status": {"round": "r2", "label": "Competition completed"},
+                "current": {"bib": 1, "name": "LINDVIK Marius", "distance": 137.0, "points": 168.7},
+                "next": None,
+                "results": [
+                    {
+                        "rank": 1,
+                        "bib": 1,
+                        "name": "LINDVIK Marius",
+                        "nsa": "NOR",
+                        "jumps": [{"round": 1, "points": 139.7}, {"round": 2, "points": 168.7}],
+                        "total": 308.4,
+                    },
+                    {
+                        "rank": 1,  # Zamrożony rank z momentu skoku w R2!
+                        "bib": 20,
+                        "name": "PREVC Domen",
+                        "nsa": "SLO",
+                        "jumps": [{"round": 1, "points": 138.6}, {"round": 2, "points": 155.9}],
+                        "total": 294.5,
+                    },
+                    {
+                        "rank": 1,  # Remis o 3. miejsce!
+                        "bib": 12,
+                        "name": "EMBACHER Stephan",
+                        "nsa": "AUT",
+                        "jumps": [{"round": 1, "points": 130.0}, {"round": 2, "points": 150.0}],
+                        "total": 280.0,
+                    },
+                    {
+                        "rank": 3,
+                        "bib": 11,
+                        "name": "DESCHWANDEN Gregor",
+                        "nsa": "SUI",
+                        "jumps": [{"round": 1, "points": 135.0}, {"round": 2, "points": 145.0}],
+                        "total": 280.0,
+                    },
+                    {
+                        "rank": 2,  # Po remisie na 3. kolejna pozycja MUSI być 5., nie 4.!
+                        "bib": 8,
+                        "name": "KOBAYASHI Ryoyu",
+                        "nsa": "JPN",
+                        "jumps": [{"round": 1, "points": 136.3}, {"round": 2, "points": 141.2}],
+                        "total": 277.5,
+                    },
+                ],
+            }
+        }
+        parsed = _parse_primary_json(payload, "22", {}, {}, comp_sess)
+        self.assertIsNotNone(parsed)
+        ranks = [e["rank"] for e in parsed["entries"]]
+        self.assertEqual(ranks, [1, 2, 3, 3, 5])
+
+        # R1 kolejność wg punktów R1: LINDVIK(1), PREVC(2), KOBAYASHI(3), DESCHWANDEN(4), EMBACHER(5)
+        # R2 kolejność: LINDVIK(1 -> 0), PREVC(2 -> 0), EMBACHER(3 -> +2), DESCHWANDEN(3 -> +1), KOBAYASHI(5 -> -2)
+        changes = {e["name"]: e["rank_change"] for e in parsed["entries"]}
+        self.assertEqual(changes["LINDVIK Marius"], 0)
+        self.assertEqual(changes["EMBACHER Stephan"], 2)
+        self.assertEqual(changes["DESCHWANDEN Gregor"], 1)
+        self.assertEqual(changes["KOBAYASHI Ryoyu"], -2)
+
+        # Choć current_jumper nie jest None (zawiera ostatni oddany skok), sesja FINISHED musi dać się zakończyć
+        self.assertEqual(parsed["state"], "FINISHED")
+        self.assertTrue(is_live_session_complete(parsed))
+        ok, msg = evaluate_live_finish_eligibility(parsed, comp_sess)
+        self.assertTrue(ok, msg)
+
+    def test_extracts_official_training_and_qualification_times_from_fis_event_html(self):
+        event_html = """
+        <div class="table-row">
+          <div class="gender__item">M</div>
+          <a class="g-lg-2 g-xs-2 justify-center hidden-sm-down">TRA</a>
+          <div class="clip">Official Training</div>
+          <div class="timezone-date" data-date="2026-12-31"></div>
+          <div class="timezone-time" data-time="11:30" data-timezone="Europe/Berlin">11:30</div>
+          <a href="/DB/general/results.html?sectorcode=JP&raceid=7831" data-ga-codex="329"></a>
+        </div>
+        <div class="table-row">
+          <div class="gender__item">M</div>
+          <a class="g-lg-2 g-xs-2 justify-center hidden-sm-down">QUA</a>
+          <div class="clip">Qualification</div>
+          <div class="timezone-date" data-date="2026-12-31"></div>
+          <div class="timezone-time" data-time="14:00" data-timezone="Europe/Berlin">14:00</div>
+        </div>
+        """
+        info = _extract_fis_schedule_info(
+            event_html,
+            session_type="QUA",
+            fallback_date="2026-12-31",
+            target_gender="M",
+        )
+        self.assertEqual(info.get("training_date"), "2026-12-31")
+        self.assertEqual(info.get("training_time"), "11:30")
+        self.assertEqual(info.get("training_codex"), "329")
+        self.assertEqual(info.get("main_time"), "14:00")
 
 
 if __name__ == "__main__":

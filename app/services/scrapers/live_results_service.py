@@ -43,6 +43,9 @@ _FIS_SCHEDULE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=600)
 _CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
 
 
+_AUTO_FINALIZE_IN_FLIGHT: set = set()
+
+
 def _clear_live_status_cache_hook(cache_tier: Optional[str] = None) -> None:
     if cache_tier is None or cache_tier in {"short", "medium"}:
         _LIVE_STATUS_CACHE.clear()
@@ -98,6 +101,11 @@ _SESSION_PROJECTION = {
     "season": 1,
     "date": 1,
     "time": 1,
+    "training_date": 1,
+    "training_time": 1,
+    "training_codex": 1,
+    "trial_date": 1,
+    "trial_time": 1,
     "codex": 1,
     "raceId": 1,
     "gender": 1,
@@ -502,6 +510,11 @@ def _serialize_session_summary(
         "season": str(doc.get("season") or "").strip(),
         "date": str(doc.get("date") or "")[:10],
         "time": str(doc.get("time") or ""),
+        "training_date": str(doc.get("training_date") or "")[:10] or None,
+        "training_time": str(doc.get("training_time") or "").strip() or None,
+        "training_codex": _normalize_codex(doc.get("training_codex")),
+        "trial_date": str(doc.get("trial_date") or "")[:10] or None,
+        "trial_time": str(doc.get("trial_time") or "").strip() or None,
         "codex": _normalize_codex(doc.get("codex")),
         "round_code": round_code,
         "has_results": has_results,
@@ -658,75 +671,247 @@ async def _resolve_session_display_summary(
     return summary
 
 
+def _extract_fis_schedule_info(
+    html_text: str,
+    *,
+    session_type: Optional[str] = None,
+    fallback_date: Optional[str] = None,
+    target_gender: Optional[str] = "M",
+) -> Dict[str, Any]:
+    """
+    Wyciąga z HTML strony FIS (`results.html` lub `event-details.html`) planowane godziny
+    Oficjalnego Treningu (`training_time`), Serii Próbnej (`trial_time`) oraz głównej sesji
+    (`main_time`), przeliczone na strefę `Europe/Warsaw`.
+    """
+    raw = str(html_text or "").strip()
+    out: Dict[str, Any] = {}
+    if not raw:
+        return out
+
+    soup = BeautifulSoup(raw, "html.parser")
+    stype_up = str(session_type or "").strip().upper()
+    gender_up = str(target_gender or "").strip().upper()
+
+    # 1. Sprawdź wiersze `div.table-row` (układ `event-details.html` FIS)
+    training_hits: List[Tuple[str, str, Optional[str]]] = []
+    trial_hits: List[Tuple[str, str]] = []
+    main_hits: List[Tuple[str, str]] = []
+
+    for row in soup.select("div.table-row, tr, li, div.g-row, div.program-row"):
+        row_text = re.sub(r"\s+", " ", row.get_text(" ", strip=True))
+        if not row_text or len(row_text) > 320:
+            continue
+        low = row_text.lower()
+
+        g_el = row.select_one("div.gender__item")
+        if g_el and gender_up in {"M", "W"}:
+            row_gender = re.sub(r"\s+", "", g_el.get_text(strip=True)).upper()
+            if row_gender in {"M", "W"} and row_gender != gender_up:
+                continue
+
+        date_div = row.find(attrs={"data-date": True}) or row.select_one("div.timezone-date")
+        time_div = row.find(attrs={"data-time": True}) or row.select_one("div.timezone-time")
+        pl_date: Optional[str] = None
+        pl_time: Optional[str] = None
+
+        if time_div or date_div:
+            d_raw, t_raw = parse_fis_datetime_to_warsaw(date_div, time_div)
+            pl_date = str(d_raw or fallback_date or "")[:10] or None
+            if t_raw and re.match(r"^\d{1,2}:\d{2}$", str(t_raw).strip()):
+                hh_i, mm_i = map(int, str(t_raw).strip().split(":"))
+                pl_time = f"{hh_i:02d}:{mm_i:02d}"
+
+        if not pl_time:
+            if any(skip in low for skip in ("start list", "pdf", ".pdf", "media stats")) and not any(
+                tok in low for tok in ("round", "training", "qualification", "competition")
+            ):
+                continue
+            m_time = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", row_text)
+            if m_time:
+                hh_i, mm_i = int(m_time.group(1)), int(m_time.group(2))
+                pl_time = f"{hh_i:02d}:{mm_i:02d}"
+                if not pl_date and fallback_date:
+                    pl_date = str(fallback_date)[:10]
+
+        if not pl_time:
+            continue
+
+        cat_el = row.select_one("a.g-lg-2, div.g-xs-12")
+        cat_txt = re.sub(r"\s+", " ", cat_el.get_text(" ", strip=True)).upper() if cat_el else ""
+
+        if "trial" in low or cat_txt in {"TRI", "TRL"}:
+            if not any(skip in low for skip in ("start list", ".pdf", "media stats")) or "round" in low:
+                trial_hits.append((pl_date or str(fallback_date or "")[:10], pl_time))
+                continue
+
+        if "training" in low or cat_txt in {"TRA", "TRN"}:
+            if not any(skip in low for skip in ("start list", ".pdf", "media stats")) or "training" in low:
+                codex_el = row.select_one("[data-ga-codex]")
+                tr_codex = _normalize_codex(codex_el.get("data-ga-codex")) if codex_el else None
+                training_hits.append((pl_date or str(fallback_date or "")[:10], pl_time, tr_codex))
+                continue
+
+        is_qua_row = cat_txt == "QUA" or "qualification" in low
+        is_comp_row = cat_txt in {"WC", "GP", "OWG", "WSC", "SFWC", "COC"} or (
+            "competition" in low and "training" not in low and "trial" not in low and "qualification" not in low
+        )
+        if stype_up in {"QUA", "QUALIFICATION"} and is_qua_row:
+            if not fallback_date or not pl_date or pl_date == str(fallback_date)[:10]:
+                main_hits.append((pl_date or str(fallback_date or "")[:10], pl_time))
+        elif stype_up == "COMPETITION" and is_comp_row:
+            if not fallback_date or not pl_date or pl_date == str(fallback_date)[:10]:
+                main_hits.append((pl_date or str(fallback_date or "")[:10], pl_time))
+
+    if main_hits:
+        main_hits.sort(key=lambda item: (item[0], item[1]))
+        out["main_date"] = main_hits[0][0]
+        out["main_time"] = main_hits[0][1]
+    if training_hits:
+        training_hits.sort(key=lambda item: (item[0], item[1]))
+        out["training_date"] = training_hits[0][0]
+        out["training_time"] = training_hits[0][1]
+        if training_hits[0][2]:
+            out["training_codex"] = training_hits[0][2]
+    if trial_hits:
+        trial_hits.sort(key=lambda item: (item[0], item[1]))
+        out["trial_date"] = trial_hits[0][0]
+        out["trial_time"] = trial_hits[0][1]
+
+    return out
+
+
 def _extract_trial_time_from_fis_html(
     html_text: str,
     fallback_date: Optional[str] = None,
 ) -> Optional[Dict[str, str]]:
     """Wyciąga planowaną godzinę Serii Próbnej (Trial Round) ze strony harmonogramu FIS (czas Europe/Warsaw)."""
-    raw = str(html_text or "").strip()
-    if not raw:
-        return None
-    soup = BeautifulSoup(raw, "html.parser")
-    candidates = soup.select("div.table-row, tr, li, div.g-row, div.program-row")
-    if not candidates:
-        candidates = soup.find_all(["div", "p"])
-
-    for row in candidates:
-        row_text = re.sub(r"\s+", " ", row.get_text(" ", strip=True))
-        if not row_text or len(row_text) > 260:
-            continue
-        low = row_text.lower()
-        if "trial" not in low:
-            continue
-        if any(skip in low for skip in ("start list", "pdf", ".pdf", "media stats")) and "round" not in low:
-            continue
-
-        date_div = row.find(attrs={"data-date": True}) or row.select_one("div.timezone-date")
-        time_div = row.find(attrs={"data-time": True}) or row.select_one("div.timezone-time")
-        if time_div or date_div:
-            pl_date, pl_time = parse_fis_datetime_to_warsaw(date_div, time_div)
-            if pl_time and re.match(r"^\d{1,2}:\d{2}$", str(pl_time).strip()):
-                hh_i, mm_i = map(int, str(pl_time).strip().split(":"))
-                return {
-                    "trial_date": str(pl_date or fallback_date or "")[:10],
-                    "trial_time": f"{hh_i:02d}:{mm_i:02d}",
-                }
-
-        m_time = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", row_text)
-        if m_time:
-            hh_i, mm_i = int(m_time.group(1)), int(m_time.group(2))
-            return {
-                "trial_date": str(fallback_date or "")[:10],
-                "trial_time": f"{hh_i:02d}:{mm_i:02d}",
-            }
-
+    info = _extract_fis_schedule_info(html_text, session_type="COMPETITION", fallback_date=fallback_date)
+    if info.get("trial_time"):
+        return {
+            "trial_date": str(info.get("trial_date") or fallback_date or "")[:10],
+            "trial_time": str(info["trial_time"]),
+        }
     return None
+
+
+async def _get_fis_event_schedule_info(
+    race_url: Optional[str] = None,
+    *,
+    event_id: Optional[str] = None,
+    season: Optional[str] = None,
+    session_type: Optional[str] = None,
+    fallback_date: Optional[str] = None,
+    target_gender: str = "M",
+) -> Dict[str, Any]:
+    clean_url = str(race_url or "").strip()
+    clean_ev = str(event_id or "").strip()
+    clean_season = str(season or "").strip()
+    stype_up = str(session_type or "").strip().upper()
+    if not clean_url and not clean_ev:
+        return {}
+
+    cache_key = f"{clean_url}|{clean_ev}|{clean_season}|{stype_up}|{fallback_date or ''}|{target_gender}"
+    if cache_key in _FIS_SCHEDULE_CACHE:
+        return dict(_FIS_SCHEDULE_CACHE[cache_key] or {})
+
+    merged: Dict[str, Any] = {}
+    urls_to_check: List[str] = []
+    if clean_url.startswith(("https://", "http://")):
+        urls_to_check.append(clean_url)
+    if clean_ev:
+        from app import config as app_config
+
+        ev_url = f"{app_config.FIS_BASE_URL.rstrip('/')}/general/event-details.html?sectorcode=JP&eventid={clean_ev}"
+        if clean_season:
+            ev_url += f"&seasoncode={clean_season}"
+        urls_to_check.append(ev_url)
+
+    try:
+        async with httpx.AsyncClient(headers=DEFAULT_HEADERS, follow_redirects=True) as client:
+            for url_item in urls_to_check:
+                resp = await client.get(url_item, timeout=_FIS_SCHEDULE_TIMEOUT)
+                if resp.status_code != 200 or not resp.text:
+                    continue
+                parsed = _extract_fis_schedule_info(
+                    resp.text,
+                    session_type=stype_up,
+                    fallback_date=fallback_date,
+                    target_gender=target_gender,
+                )
+                for k, v in parsed.items():
+                    if v and not merged.get(k):
+                        merged[k] = v
+                need_prelim = (
+                    (stype_up in {"QUA", "QUALIFICATION"} and not merged.get("training_time"))
+                    or (stype_up == "COMPETITION" and not merged.get("trial_time"))
+                )
+                if merged.get("main_time") and not need_prelim:
+                    break
+    except Exception as exc:
+        logger.debug("FIS schedule lookup error: %s", type(exc).__name__)
+
+    _FIS_SCHEDULE_CACHE[cache_key] = merged
+    return dict(merged)
 
 
 async def _get_fis_trial_schedule_info(
     race_url: Optional[str],
     fallback_date: Optional[str] = None,
 ) -> Optional[Dict[str, str]]:
-    clean_url = str(race_url or "").strip()
-    if not clean_url or not clean_url.startswith(("https://", "http://")):
-        return None
-    cache_key = f"{clean_url}|{fallback_date or ''}"
-    if cache_key in _FIS_SCHEDULE_CACHE:
-        cached_val = _FIS_SCHEDULE_CACHE[cache_key]
-        return dict(cached_val) if cached_val else None
+    info = await _get_fis_event_schedule_info(
+        race_url,
+        session_type="COMPETITION",
+        fallback_date=fallback_date,
+    )
+    if info.get("trial_time"):
+        return {
+            "trial_date": str(info.get("trial_date") or fallback_date or "")[:10],
+            "trial_time": str(info["trial_time"]),
+        }
+    return None
 
-    result: Optional[Dict[str, str]] = None
+
+async def _enrich_summary_with_fis_schedule(
+    summary: Optional[Dict[str, Any]],
+    doc: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if not summary or not doc:
+        return summary
+    stype = str(summary.get("session_type") or "").strip().upper()
+    if stype not in _ACTIVE_SESSION_TYPES:
+        return summary
+
+    need_main_time = not str(summary.get("time") or "").strip()
+    need_training = stype in {"QUA", "QUALIFICATION"} and not summary.get("training_time")
+    need_trial = stype == "COMPETITION" and not summary.get("trial_time")
+    if not (need_main_time or need_training or need_trial):
+        return summary
+
+    d_str = str(summary.get("date") or "")[:10]
     try:
-        async with httpx.AsyncClient(headers=DEFAULT_HEADERS, follow_redirects=True) as client:
-            resp = await client.get(clean_url, timeout=_FIS_SCHEDULE_TIMEOUT)
-            if resp.status_code == 200 and resp.text:
-                result = _extract_trial_time_from_fis_html(resp.text, fallback_date=fallback_date)
-    except Exception as exc:
-        logger.debug("FIS trial schedule lookup error: %s", type(exc).__name__)
-        result = None
+        today_pl = datetime.datetime.now(WARSAW_TZ).date()
+        if d_str and (datetime.date.fromisoformat(d_str) - today_pl).days > 4:
+            return summary
+    except ValueError:
+        return summary
 
-    _FIS_SCHEDULE_CACHE[cache_key] = result or {}
-    return dict(result) if result else None
+    sched = await _get_fis_event_schedule_info(
+        doc.get("raceUrl") or summary.get("race_url"),
+        event_id=doc.get("event_id") or summary.get("event_id"),
+        season=doc.get("season") or summary.get("season"),
+        session_type=stype,
+        fallback_date=d_str or None,
+        target_gender=str(doc.get("gender") or "M"),
+    )
+    if sched.get("main_time") and not str(summary.get("time") or "").strip():
+        summary["time"] = sched["main_time"]
+    if sched.get("training_time") and not summary.get("training_time"):
+        summary["training_time"] = sched["training_time"]
+        summary["training_date"] = sched.get("training_date") or d_str or None
+    if sched.get("trial_time") and not summary.get("trial_time"):
+        summary["trial_time"] = sched["trial_time"]
+        summary["trial_date"] = sched.get("trial_date") or d_str or None
+    return summary
 
 
 async def find_active_or_next_live_session(
@@ -780,7 +965,8 @@ async def find_active_or_next_live_session(
             if stype in _ACTIVE_SESSION_TYPES:
                 win_start = start_dt - datetime.timedelta(minutes=60)
                 win_end = start_dt + datetime.timedelta(hours=3)
-                soft_start = start_dt - datetime.timedelta(hours=4)
+                soft_hours = 7 if start_dt.date() == today_pl else 4
+                soft_start = start_dt - datetime.timedelta(hours=soft_hours)
 
                 is_finished_live = bool(doc.get("live_finished_at"))
                 raw_res_status = str(doc.get("results_status") or "").strip().upper()
@@ -797,7 +983,7 @@ async def find_active_or_next_live_session(
                     docs_list = doc.get("documents") if isinstance(doc.get("documents"), list) else []
                     no_docs = 0 if docs_list else 1
                     active_hits.append((0, is_generic, no_codex, round(dist_sec / 60.0), -len(docs_list) + no_docs, doc))
-                elif not is_done and soft_start <= now_pl < win_start:
+                elif not is_done and (soft_start <= now_pl < win_start or (start_dt.date() == today_pl and not str(doc.get("time") or "").strip())):
                     has_soft_pre = True
                     if _normalize_codex(doc.get("codex")):
                         is_generic = 1 if (
@@ -805,6 +991,11 @@ async def find_active_or_next_live_session(
                             or _is_missing_event_country(doc.get("event_country"))
                         ) else 0
                         soft_pre_hits.append(((start_dt - now_pl).total_seconds(), is_generic, doc))
+                elif not is_done and stype in {"QUA", "QUALIFICATION"} and doc.get("training_date") == today_pl.isoformat():
+                    has_soft_pre = True
+                    has_today_training_or_qua = True
+                    if _normalize_codex(doc.get("training_codex") or doc.get("codex")):
+                        soft_pre_hits.append((0.0, 0, doc))
 
                 if start_dt > now_pl and not is_done:
                     future_hits.append((start_dt, doc))
@@ -1129,11 +1320,179 @@ def _build_start_order_maps(
     return bib_map, fis_map
 
 
+def _is_jumper_on_bar(current_jumper: Any) -> bool:
+    """Zwraca True wyłącznie wtedy, gdy zawodnik jest aktualnie na belce / w locie (brak jeszcze odległości i noty)."""
+    if not isinstance(current_jumper, dict):
+        return False
+    if current_jumper.get("distance") is not None or current_jumper.get("points") is not None:
+        return False
+    return current_jumper.get("bib") is not None or bool(current_jumper.get("name"))
+
+
+def _assign_competition_ranks(scored_rows: List[Dict[str, Any]], start_offset: int = 0) -> None:
+    """Przydziela miejsca wg Standard Competition Ranking (1, 1, 3) ściśle po total_points DESC."""
+    scored_rows.sort(key=lambda e: (-float(e["total_points"]), e.get("bib") or 9999))
+    prev_pts: Optional[float] = None
+    current_rank = start_offset
+    for idx, entry in enumerate(scored_rows, start=1):
+        pts_val = round(float(entry["total_points"]), 2)
+        if prev_pts is None or abs(pts_val - prev_pts) > 1e-6:
+            current_rank = start_offset + idx
+            prev_pts = pts_val
+        entry["rank"] = current_rank
+
+
+def _recompute_live_rankings(
+    entries: List[Dict[str, Any]],
+    *,
+    is_competition: bool,
+    is_team: bool,
+    discipline: Optional[str],
+    round_code: Optional[str],
+    r1_cache_entries: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """
+    Deterministycznie przelicza klasyfikację (1, 2, 2, 4) na podstawie `total_points`,
+    eliminując zamrożone pozycje z momentu oddania skoku, wylicza `r1_rank` oraz `rank_change`
+    (awans/spadek względem 1. serii), `competition_points` i `diff_points`.
+    """
+    if not entries:
+        return
+
+    rc_low = str(round_code or "").strip().lower()
+    is_r2_context = rc_low in {"r2", "2", "official", "final"}
+
+    r1_score_rows: List[Tuple[float, int, Dict[str, Any]]] = []
+    r1_cache_pts_by_fis: Dict[str, float] = {}
+    r1_cache_pts_by_bib: Dict[int, float] = {}
+    if isinstance(r1_cache_entries, list):
+        for r1_e in r1_cache_entries:
+            if not isinstance(r1_e, dict):
+                continue
+            r1_tp = _to_float(r1_e.get("total_points"))
+            if r1_tp is None:
+                continue
+            fc = str(r1_e.get("fis_code") or "").strip()
+            bb = _to_int(r1_e.get("bib"))
+            if fc:
+                r1_cache_pts_by_fis[fc] = r1_tp
+            if bb is not None:
+                r1_cache_pts_by_bib[bb] = r1_tp
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        r1_pts: Optional[float] = None
+        jumps = entry.get("jumps") if isinstance(entry.get("jumps"), list) else []
+        if jumps and isinstance(jumps[0], dict):
+            r1_pts = _to_float(jumps[0].get("points"))
+        if r1_pts is None:
+            fc = str(entry.get("fis_code") or "").strip()
+            bb = _to_int(entry.get("bib"))
+            if fc and fc in r1_cache_pts_by_fis:
+                r1_pts = r1_cache_pts_by_fis[fc]
+            elif bb is not None and bb in r1_cache_pts_by_bib:
+                r1_pts = r1_cache_pts_by_bib[bb]
+        if r1_pts is None and not is_r2_context and str(entry.get("status") or "").upper() not in _UNSCORED_FINAL_STATUSES:
+            r1_pts = _to_float(entry.get("total_points"))
+        if r1_pts is not None:
+            r1_score_rows.append((round(float(r1_pts), 2), _to_int(entry.get("bib")) or 9999, entry))
+
+    if r1_score_rows:
+        r1_score_rows.sort(key=lambda item: (-item[0], item[1]))
+        prev_r1: Optional[float] = None
+        cur_r1_rk = 0
+        for idx, (pts_v, _, entry) in enumerate(r1_score_rows, start=1):
+            if prev_r1 is None or abs(pts_v - prev_r1) > 1e-6:
+                cur_r1_rk = idx
+                prev_r1 = pts_v
+            entry["r1_rank"] = cur_r1_rk
+    else:
+        for entry in entries:
+            if isinstance(entry, dict):
+                entry["r1_rank"] = None
+
+    if (
+        is_r2_context
+        and not is_team
+        and len(entries) > 35
+        and not any(bool(e.get("eliminated")) for e in entries if isinstance(e, dict))
+        and any(isinstance(e.get("jumps"), list) and len(e["jumps"]) >= 2 for e in entries if isinstance(e, dict))
+    ):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            j_cnt = len(entry.get("jumps") or [])
+            r1_rk = entry.get("r1_rank")
+            if j_cnt < 2 and isinstance(r1_rk, int) and r1_rk > 30:
+                entry["eliminated"] = True
+
+    scored_active: List[Dict[str, Any]] = []
+    scored_elim: List[Dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        tp = _to_float(entry.get("total_points"))
+        status_up = str(entry.get("status") or "").strip().upper()
+        if tp is not None and status_up not in {"DSQ", "DNS", "DNF"}:
+            entry["total_points"] = tp
+            if entry.get("eliminated"):
+                scored_elim.append(entry)
+            else:
+                scored_active.append(entry)
+        else:
+            entry["rank"] = None
+            entry["competition_points"] = None
+            entry["rank_change"] = None
+            entry["diff_points"] = None
+
+    if scored_active:
+        _assign_competition_ranks(scored_active, start_offset=0)
+    if scored_elim:
+        _assign_competition_ranks(scored_elim, start_offset=len(scored_active))
+
+    for entry in scored_active:
+        entry["competition_points"] = _compute_competition_points(
+            entry.get("rank"), is_competition, is_team, discipline
+        )
+        jumps = entry.get("jumps") if isinstance(entry.get("jumps"), list) else []
+        if is_r2_context and len(jumps) >= 2 and entry.get("rank") is not None and entry.get("r1_rank") is not None:
+            entry["rank_change"] = int(entry["r1_rank"]) - int(entry["rank"])
+        else:
+            entry["rank_change"] = None
+
+    for entry in scored_elim:
+        entry["competition_points"] = None
+        entry["rank_change"] = None
+
+    leader_pts: Optional[float] = None
+    for entry in (scored_active or scored_elim):
+        tp = entry.get("total_points")
+        if isinstance(tp, (int, float)):
+            if leader_pts is None or float(tp) > leader_pts:
+                leader_pts = float(tp)
+
+    if leader_pts is not None:
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            tp = entry.get("total_points")
+            if isinstance(tp, (int, float)) and str(entry.get("status") or "").upper() not in {"DSQ", "DNS", "DNF"}:
+                entry["diff_points"] = round(float(tp) - leader_pts, 2)
+            else:
+                entry["diff_points"] = None
+
+
 def _sort_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     def _key(e: Dict[str, Any]) -> Tuple[int, int, float, int]:
         rank = e.get("rank")
         status_up = str(e.get("status") or "").upper()
         order_key = e.get("start_order") or e.get("bib") or 9999
+        is_elim = bool(e.get("eliminated"))
+        if is_elim:
+            if isinstance(rank, int) and rank > 0:
+                return (4, rank, -(e.get("total_points") or 0.0), order_key)
+            return (5, 9999, -(e.get("total_points") or 0.0), order_key)
         if status_up in {"DSQ", "DNS", "DNF"}:
             return (3, 9999, 0.0, order_key)
         if isinstance(rank, int) and rank > 0:
@@ -1161,6 +1520,8 @@ def _derive_state(
         return "FINISHED"
 
     has_data = bool(entries or current_jumper or messages)
+    if _is_jumper_on_bar(current_jumper):
+        return "LIVE"
     if current_jumper is not None:
         return "LIVE"
     if rc_low in _ACTIVE_ROUND_CODES and has_data:
@@ -1419,45 +1780,14 @@ def _parse_primary_json(
         })
 
     entries = _sort_entries(entries)
-
-    # Wylicz pozycje (competition ranking 1, 2, 2, 4...) dla zawodników z wynikiem, gdy JSON nie podał `rank`
-    scored_entries = [
-        e for e in entries
-        if isinstance(e.get("total_points"), (int, float))
-        and str(e.get("status") or "").upper() not in {"DSQ", "DNS", "DNF"}
-    ]
-    if scored_entries:
-        scored_entries.sort(key=lambda e: (-float(e["total_points"]), e.get("bib") or 9999))
-        prev_pts: Optional[float] = None
-        current_rank = 0
-        for idx, entry in enumerate(scored_entries, start=1):
-            pts_val = round(float(entry["total_points"]), 2)
-            if prev_pts is None or abs(pts_val - prev_pts) > 1e-6:
-                current_rank = idx
-                prev_pts = pts_val
-            if not (isinstance(entry.get("rank"), int) and entry["rank"] > 0):
-                entry["rank"] = current_rank
-            if is_competition and not entry.get("competition_points"):
-                entry["competition_points"] = _compute_competition_points(
-                    entry["rank"], is_competition, is_team, raceinfo.get("discipline")
-                )
-
+    _recompute_live_rankings(
+        entries,
+        is_competition=is_competition,
+        is_team=is_team,
+        discipline=raceinfo.get("discipline"),
+        round_code=round_code,
+    )
     entries = _sort_entries(entries)
-
-    # Uzupełnij diff_points względem lidera (jak w FIS LIVE)
-    leader_pts: Optional[float] = None
-    for entry in entries:
-        tp = entry.get("total_points")
-        if isinstance(tp, (int, float)):
-            if leader_pts is None or float(tp) > leader_pts:
-                leader_pts = float(tp)
-    if leader_pts is not None:
-        for entry in entries:
-            tp = entry.get("total_points")
-            if isinstance(tp, (int, float)):
-                entry["diff_points"] = round(float(tp) - leader_pts, 2)
-            else:
-                entry["diff_points"] = None
 
     # Sprawdź, czy w bieżącej sesji ktokolwiek oddał już skok!
     # Zapobiega wyświetlaniu starego skoku (np. z Treningu 2) przed rozpoczęciem Kwalifikacji / Konkursu.
@@ -1514,6 +1844,16 @@ def _parse_primary_json(
     )
     if not has_session_jumps and state == "LIVE":
         state = "STARTING_SOON"
+
+    if state == "FINISHED" and next_jumper is None and not _is_jumper_on_bar(current_jumper):
+        for entry in entries:
+            if (
+                not entry.get("eliminated")
+                and entry.get("total_points") is None
+                and not entry.get("jumps")
+                and not str(entry.get("status") or "").strip()
+            ):
+                entry["status"] = "DNS"
 
     event_place = _first_of(event, "place", "venue", "location", "city") or (session_doc.get("event_place") if session_doc else None)
     ev_date = _first_of(event, "date", "event_date") or (str(session_doc.get("date") or "")[:10] if session_doc and session_doc.get("date") else None)
@@ -1621,10 +1961,36 @@ def _extract_round_code_from_html(html_text: str) -> Optional[str]:
             m_tr = re.search(r"training\s*(\d)", low)
             if m_tr:
                 return f"t{m_tr.group(1)}"
-            if "final" in low or "2nd round" in low or "round 2" in low:
+            if "final" in low or "2nd round" in low or "second round" in low or "round 2" in low:
                 return "r2"
-            if "1st round" in low or "round 1" in low:
+            if "1st round" in low or "first round" in low or "round 1" in low:
                 return "r1"
+    return None
+
+
+def _extract_status_label_from_html(html_text: str) -> Optional[str]:
+    raw = str(html_text or "").strip()
+    if not raw:
+        return None
+    soup = BeautifulSoup(raw, "html.parser")
+    for sel in (".status", "#status", ".competition-status", ".race-status", "h1", "h2", "h3", "div", "span"):
+        for el in soup.select(sel):
+            txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
+            if not txt or len(txt) > 80:
+                continue
+            low = txt.lower()
+            if any(
+                tok in low
+                for tok in (
+                    "competition completed",
+                    "training completed",
+                    "qualification completed",
+                    "official results",
+                    "final results",
+                    "cancelled",
+                )
+            ):
+                return txt
     return None
 
 
@@ -1816,26 +2182,13 @@ def _parse_fallback_html_results(
                 "status": "OK" if (pts_val is not None or dist_val is not None) else "",
             })
 
-    scored_fb = [
-        e for e in entries
-        if isinstance(e.get("total_points"), (int, float))
-        and str(e.get("status") or "").upper() not in {"DSQ", "DNS", "DNF"}
-    ]
-    if scored_fb:
-        scored_fb.sort(key=lambda e: (-float(e["total_points"]), e.get("bib") or 9999))
-        prev_fb: Optional[float] = None
-        cur_rk = 0
-        for idx, entry in enumerate(scored_fb, start=1):
-            pv = round(float(entry["total_points"]), 2)
-            if prev_fb is None or abs(pv - prev_fb) > 1e-6:
-                cur_rk = idx
-                prev_fb = pv
-            if not (isinstance(entry.get("rank"), int) and entry["rank"] > 0):
-                entry["rank"] = cur_rk
-            if is_competition and not entry.get("competition_points"):
-                entry["competition_points"] = _compute_competition_points(
-                    entry["rank"], is_competition, is_team, None
-                )
+    _recompute_live_rankings(
+        entries,
+        is_competition=is_competition,
+        is_team=is_team,
+        discipline=None,
+        round_code=round_code,
+    )
 
     return _sort_entries(entries)
 
@@ -1922,6 +2275,7 @@ async def _fetch_fallback_snapshot(
         "judges": [],
     }
     round_code = status_info.get("round_code") or _extract_round_code_from_html(html_text)
+    status_label = status_info.get("status_label") or _extract_status_label_from_html(html_text)
     is_competition = _is_competition_context(session_doc, round_code, raceinfo)
 
     entries = _parse_fallback_html_results(
@@ -1946,7 +2300,7 @@ async def _fetch_fallback_snapshot(
 
     state = _derive_state(
         round_code=round_code,
-        status_label=status_info.get("status_label"),
+        status_label=status_label,
         entries=entries,
         current_jumper=None,
         messages=status_info.get("messages") or [],
@@ -1955,6 +2309,16 @@ async def _fetch_fallback_snapshot(
     )
     if not has_session_jumps and state == "LIVE":
         state = "STARTING_SOON"
+
+    if state == "FINISHED":
+        for entry in entries:
+            if (
+                not entry.get("eliminated")
+                and entry.get("total_points") is None
+                and not entry.get("jumps")
+                and not str(entry.get("status") or "").strip()
+            ):
+                entry["status"] = "DNS"
 
     next_jumper = None
     if not has_session_jumps and entries:
@@ -1976,7 +2340,7 @@ async def _fetch_fallback_snapshot(
         "date": status_info.get("date") or (str(session_doc.get("date") or "")[:10] if session_doc and session_doc.get("date") else None),
         "time": status_info.get("time") or (str(session_doc.get("time") or "") if session_doc and session_doc.get("time") else None),
         "round_code": round_code,
-        "status_label": status_info.get("status_label"),
+        "status_label": status_label,
         "available_states": [],
         "messages": status_info.get("messages") or [],
         "current_jumper": None,
@@ -2005,8 +2369,15 @@ def _attach_session_context(snapshot: Dict[str, Any], session_doc: Optional[Dict
         is_comp = _is_competition_context(session_doc, out.get("round_code"), raceinfo)
         is_team = bool(raceinfo.get("team") or str(session_doc.get("type") or "").upper() == "TEAM")
         disc = raceinfo.get("discipline")
-        for entry in out.get("entries") or []:
-            entry["competition_points"] = _compute_competition_points(entry.get("rank"), is_comp, is_team, disc)
+        _recompute_live_rankings(
+            out.get("entries") or [],
+            is_competition=is_comp,
+            is_team=is_team,
+            discipline=disc,
+            round_code=out.get("round_code"),
+            r1_cache_entries=_R1_ENTRIES_CACHE.get(out["codex"]) if out.get("codex") else None,
+        )
+        out["entries"] = _sort_entries(out.get("entries") or [])
     return out
 
 
@@ -2123,6 +2494,18 @@ def _merge_r1_and_r2_entries(
             )
         )
         snapshot["entries"] = merged_active + eliminated_rows
+        raceinfo = snapshot.get("raceinfo") or {}
+        is_comp = _is_competition_context(session_doc, snapshot.get("round_code"), raceinfo)
+        is_team = bool(raceinfo.get("team") or (session_doc and str(session_doc.get("type") or "").upper() == "TEAM"))
+        _recompute_live_rankings(
+            snapshot["entries"],
+            is_competition=is_comp,
+            is_team=is_team,
+            discipline=raceinfo.get("discipline"),
+            round_code=snapshot.get("round_code"),
+            r1_cache_entries=r1_entries,
+        )
+        snapshot["entries"] = _sort_entries(snapshot["entries"])
         snapshot["startlist_count"] = max(int(snapshot.get("startlist_count") or 0), len(snapshot["entries"]))
     return snapshot
 
@@ -2165,6 +2548,25 @@ def _confront_primary_and_fallback(
         if not merged.get("status_label") and fallback.get("status_label"):
             merged["status_label"] = fallback["status_label"]
         return merged
+
+    if fallback.get("state") == "FINISHED" and primary.get("state") != "FINISHED":
+        merged = copy.deepcopy(primary)
+        merged["state"] = "FINISHED"
+        if fallback.get("status_label"):
+            merged["status_label"] = fallback["status_label"]
+        if not _is_jumper_on_bar(merged.get("current_jumper")):
+            merged["next_jumper"] = None
+            for entry in merged.get("entries") or []:
+                if (
+                    isinstance(entry, dict)
+                    and not entry.get("eliminated")
+                    and entry.get("total_points") is None
+                    and not entry.get("jumps")
+                    and not str(entry.get("status") or "").strip()
+                ):
+                    entry["status"] = "DNS"
+        return merged
+
     return primary
 
 
@@ -2175,8 +2577,11 @@ async def _fetch_live_snapshot_uncached(db, codex: str, session_doc: Optional[Di
         if (
             primary is not None
             and (primary.get("entries") or [])
-            and primary.get("state") == "LIVE"
             and primary.get("has_session_jumps")
+            and (
+                primary.get("state") == "FINISHED"
+                or (primary.get("state") == "LIVE" and primary.get("next_jumper") is not None)
+            )
         ):
             return _merge_r1_and_r2_entries(codex, primary, session_doc)
         fallback = await _fetch_fallback_snapshot(client, codex, by_fis, by_name_country, session_doc)
@@ -2299,6 +2704,12 @@ def evaluate_live_finish_eligibility(
         or any(tok in status_label_low for tok in _COMPLETED_ONLY_TOKENS)
     )
 
+    if is_explicit_finish and not _is_jumper_on_bar(snapshot.get("current_jumper")):
+        return True, None
+
+    if _is_jumper_on_bar(snapshot.get("current_jumper")):
+        return False, "Nie można zakończyć sesji w trakcie skoku zawodnika."
+
     active_entries = [e for e in entries if isinstance(e, dict) and not e.get("eliminated")]
     if not active_entries:
         active_entries = [e for e in entries if isinstance(e, dict)]
@@ -2306,8 +2717,7 @@ def evaluate_live_finish_eligibility(
     # Dla zawodów dwuseryjnych (COMPETITION), dopóki nie są oficjalnie zakończone:
     stype = _normalize_session_type(session_doc) if session_doc else ""
     is_two_round_comp = (
-        not is_explicit_finish
-        and stype == "COMPETITION"
+        stype == "COMPETITION"
         and _is_competition_context(session_doc, round_code, snapshot.get("raceinfo") or {})
     )
     if is_two_round_comp:
@@ -2324,20 +2734,22 @@ def evaluate_live_finish_eligibility(
                 finalists = [
                     e for e in active_entries
                     if (
-                        (isinstance(e.get("rank"), int) and e["rank"] <= 30)
-                        or (isinstance(e.get("jumps"), list) and len(e["jumps"]) >= 2)
+                        (isinstance(e.get("jumps"), list) and len(e["jumps"]) >= 2)
+                        or (isinstance(e.get("rank"), int) and e["rank"] <= 30)
                     )
                 ]
-                if len(finalists) < min(30, len(active_entries)):
+                if not finalists or (len(finalists) < min(30, len(active_entries)) and snapshot.get("next_jumper") is not None):
                     return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
                 for entry in finalists:
                     status_up = str(entry.get("status") or "").strip().upper()
                     jumps = entry.get("jumps") if isinstance(entry.get("jumps"), list) else []
                     if status_up not in _UNSCORED_FINAL_STATUSES and len(jumps) < 2:
                         return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
+            if snapshot.get("next_jumper") is not None:
+                return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
             return True, None
 
-    if not is_explicit_finish and snapshot.get("next_jumper") is not None:
+    if snapshot.get("next_jumper") is not None:
         return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
 
     for entry in active_entries:
@@ -2345,6 +2757,45 @@ def evaluate_live_finish_eligibility(
             return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
 
     return True, None
+
+
+async def _maybe_auto_finalize_completed_live_session(
+    db,
+    session_doc: Optional[Dict[str, Any]],
+    snapshot: Optional[Dict[str, Any]],
+    codex_override: Optional[str] = None,
+) -> bool:
+    """
+    Automatycznie zamyka i zapisuje sesję LIVE w tle, gdy FIS jawnie oznaczył zawody jako
+    zakończone (np. `Competition completed` / `Official`), aby widok LIVE nie wisiał jako LIVE po finale.
+    """
+    if db is None or not session_doc or codex_override or not isinstance(snapshot, dict):
+        return False
+    state_up = str(snapshot.get("state") or "").strip().upper()
+    lbl_low = str(snapshot.get("status_label") or "").strip().lower()
+    explicit_done = state_up == "FINISHED" or any(tok in lbl_low for tok in _COMPLETED_ONLY_TOKENS)
+    if not explicit_done or not is_live_session_complete(snapshot):
+        return False
+
+    sid = str(session_doc.get("_id") or "").strip()
+    if not sid or sid in _AUTO_FINALIZE_IN_FLIGHT:
+        return False
+
+    _AUTO_FINALIZE_IN_FLIGHT.add(sid)
+    try:
+        res = await persist_live_session_provisional(db, session_doc, snapshot)
+        if res.get("saved") or res.get("status") in {"skipped_official", "skipped_non_live_provisional", "unchanged"}:
+            codex_val = _normalize_codex(snapshot.get("codex") or session_doc.get("codex"))
+            if codex_val:
+                _R1_ENTRIES_CACHE.pop(codex_val, None)
+            _get_live_cache().clear()
+            _LIVE_STATUS_CACHE.clear()
+            return True
+    except Exception as exc:
+        logger.warning("Auto-finalize LIVE sesji %s nie powiódł się: %s", sid, type(exc).__name__)
+    finally:
+        _AUTO_FINALIZE_IN_FLIGHT.discard(sid)
+    return False
 
 
 def _is_probe_worthy_snapshot(snapshot: Optional[Dict[str, Any]]) -> bool:
@@ -2409,41 +2860,42 @@ async def get_live_results_snapshot(
 
     if not codex and not session_id and not codex_override:
         probe_candidate = selection.get("training_probe_session") or selection.get("soft_pre_session")
-        probe_codex = _normalize_codex(probe_candidate.get("codex")) if probe_candidate else None
+        probe_codex = (
+            _normalize_codex(probe_candidate.get("training_codex") or probe_candidate.get("codex"))
+            if probe_candidate
+            else None
+        )
         if probe_candidate and probe_codex:
             probe_snap = await _get_or_fetch_cached_snapshot(db, probe_codex, probe_candidate)
             if _is_probe_worthy_snapshot(probe_snap):
                 selected_session = probe_candidate
                 codex = probe_codex
             else:
-                trial_info = await _get_fis_trial_schedule_info(
+                sched_info = await _get_fis_event_schedule_info(
                     probe_candidate.get("raceUrl"),
+                    event_id=probe_candidate.get("event_id"),
+                    season=probe_candidate.get("season"),
+                    session_type=_normalize_session_type(probe_candidate),
                     fallback_date=str(probe_candidate.get("date") or "")[:10] or None,
                 )
-                if trial_info and trial_info.get("trial_time"):
-                    trial_doc = {
+                prelim_time = sched_info.get("training_time") or sched_info.get("trial_time") or sched_info.get("main_time")
+                prelim_date = sched_info.get("training_date") or sched_info.get("trial_date") or sched_info.get("main_date") or probe_candidate.get("date")
+                if prelim_time:
+                    prelim_doc = {
                         **probe_candidate,
-                        "date": trial_info.get("trial_date") or probe_candidate.get("date"),
-                        "time": trial_info["trial_time"],
+                        "date": prelim_date,
+                        "time": prelim_time,
                     }
-                    trial_dt = parse_session_start_dt(trial_doc)
+                    prelim_dt = parse_session_start_dt(prelim_doc)
                     now_pl = datetime.datetime.now(WARSAW_TZ)
-                    if trial_dt and (trial_dt - datetime.timedelta(minutes=45)) <= now_pl <= (trial_dt + datetime.timedelta(minutes=90)):
-                        selected_session = trial_doc
-                        codex = probe_codex
+                    if prelim_dt and (prelim_dt - datetime.timedelta(minutes=45)) <= now_pl <= (prelim_dt + datetime.timedelta(minutes=90)):
+                        selected_session = prelim_doc
+                        codex = _normalize_codex(sched_info.get("training_codex")) or probe_codex
 
     available_sessions = await _fetch_event_sessions_for_live(db, selected_session)
 
     if not codex:
         ref_doc = selection.get("soft_pre_session") or selection.get("next_session") or selected_session
-        trial_info = (
-            await _get_fis_trial_schedule_info(
-                ref_doc.get("raceUrl"),
-                fallback_date=str(ref_doc.get("date") or "")[:10] or None,
-            )
-            if ref_doc
-            else None
-        )
         empty = _empty_snapshot(
             enabled=True,
             session_doc=selected_session,
@@ -2452,10 +2904,8 @@ async def get_live_results_snapshot(
             source_used="none",
         )
         empty["available_sessions"] = available_sessions
-        summary = await _resolve_session_display_summary(db, selected_session)
-        if summary and trial_info:
-            summary["trial_time"] = trial_info.get("trial_time")
-            summary["trial_date"] = trial_info.get("trial_date")
+        summary = await _resolve_session_display_summary(db, ref_doc)
+        summary = await _enrich_summary_with_fis_schedule(summary, ref_doc)
         empty["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(empty, selected_session)
         empty["can_finish"] = can_fin
@@ -2470,18 +2920,13 @@ async def get_live_results_snapshot(
         summary = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
         )
-        if summary and selected_session and selected_session.get("raceUrl"):
-            trial_info = await _get_fis_trial_schedule_info(
-                selected_session.get("raceUrl"),
-                fallback_date=summary.get("date"),
-            )
-            if trial_info:
-                summary["trial_time"] = trial_info.get("trial_time")
-                summary["trial_date"] = trial_info.get("trial_date")
+        summary = await _enrich_summary_with_fis_schedule(summary, selected_session)
         out["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
         out["can_finish"] = can_fin
         out["finish_block_reason"] = block_msg
+        if not session_id and not codex_override:
+            await _maybe_auto_finalize_completed_live_session(db, selected_session, out, codex_override=codex_override)
         return out
 
     lock = _get_codex_lock(codex)
@@ -2493,18 +2938,13 @@ async def get_live_results_snapshot(
             summary = await _resolve_session_display_summary(
                 db, selected_session, round_code=out.get("round_code")
             )
-            if summary and selected_session and selected_session.get("raceUrl"):
-                trial_info = await _get_fis_trial_schedule_info(
-                    selected_session.get("raceUrl"),
-                    fallback_date=summary.get("date"),
-                )
-                if trial_info:
-                    summary["trial_time"] = trial_info.get("trial_time")
-                    summary["trial_date"] = trial_info.get("trial_date")
+            summary = await _enrich_summary_with_fis_schedule(summary, selected_session)
             out["session_summary"] = summary
             can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
             out["can_finish"] = can_fin
             out["finish_block_reason"] = block_msg
+            if not session_id and not codex_override:
+                await _maybe_auto_finalize_completed_live_session(db, selected_session, out, codex_override=codex_override)
             return out
         snapshot = await _fetch_live_snapshot_uncached(db, codex, selected_session)
         cache[codex] = snapshot
@@ -2535,18 +2975,13 @@ async def get_live_results_snapshot(
         summary = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
         )
-        if summary and selected_session and selected_session.get("raceUrl"):
-            trial_info = await _get_fis_trial_schedule_info(
-                selected_session.get("raceUrl"),
-                fallback_date=summary.get("date"),
-            )
-            if trial_info:
-                summary["trial_time"] = trial_info.get("trial_time")
-                summary["trial_date"] = trial_info.get("trial_date")
+        summary = await _enrich_summary_with_fis_schedule(summary, selected_session)
         out["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
         out["can_finish"] = can_fin
         out["finish_block_reason"] = block_msg
+        if not session_id and not codex_override:
+            await _maybe_auto_finalize_completed_live_session(db, selected_session, out, codex_override=codex_override)
         return out
 
 
@@ -2759,22 +3194,8 @@ async def get_live_status(db) -> Dict[str, Any]:
         _resolve_session_display_summary(db, next_session),
     )
 
-    if next_session and next_summary and next_session.get("raceUrl"):
-        trial_info = await _get_fis_trial_schedule_info(
-            next_session.get("raceUrl"),
-            fallback_date=next_summary.get("date"),
-        )
-        if trial_info:
-            next_summary["trial_time"] = trial_info.get("trial_time")
-            next_summary["trial_date"] = trial_info.get("trial_date")
-    if active_session and active_summary and active_session.get("raceUrl"):
-        trial_info_act = await _get_fis_trial_schedule_info(
-            active_session.get("raceUrl"),
-            fallback_date=active_summary.get("date"),
-        )
-        if trial_info_act:
-            active_summary["trial_time"] = trial_info_act.get("trial_time")
-            active_summary["trial_date"] = trial_info_act.get("trial_date")
+    next_summary = await _enrich_summary_with_fis_schedule(next_summary, next_session)
+    active_summary = await _enrich_summary_with_fis_schedule(active_summary, active_session)
 
     if next_summary is None and active_summary is None and db is not None:
         try:
@@ -2899,15 +3320,15 @@ def is_live_session_complete(snapshot: dict) -> bool:
     if any(tok in status_label_low for tok in _CANCELLED_STATUS_TOKENS):
         return False
 
-    # Jeśli ktokolwiek nadal jest na belce / w trakcie skoku -> sesja trwa
-    if snapshot.get("current_jumper") is not None:
+    # Jeśli ktokolwiek nadal jest na belce / w trakcie skoku (brak odległości i noty) -> sesja trwa
+    if _is_jumper_on_bar(snapshot.get("current_jumper")):
         return False
 
-    completed_count = sum(1 for e in entries if _is_entry_completed(e))
+    completed_count = sum(1 for e in entries if isinstance(e, dict) and (_is_entry_completed(e) or e.get("eliminated")))
     if completed_count == 0:
         return False
 
-    startlist_count = _to_int(snapshot.get("startlist_count")) or 0
+    startlist_count = _to_int(snapshot.get("startlist_count")) or len(entries)
     min_required = int(math.ceil(startlist_count * 0.9)) if startlist_count > 0 else 5
 
     state = str(snapshot.get("state") or "").strip().upper()
@@ -2921,6 +3342,8 @@ def is_live_session_complete(snapshot: dict) -> bool:
     )
 
     if has_explicit_finish:
+        if state == "FINISHED":
+            return completed_count >= 1
         return completed_count >= min_required
 
     # Brak jawnego statusu zakończenia — odrzuć aktywne/przerwowe statusy
@@ -3136,6 +3559,7 @@ async def persist_live_session_provisional(
     candidate_doc["is_cancelled"] = False
     candidate_doc["results_status"] = "PROVISIONAL"
     candidate_doc["results_source"] = "LIVE"
+    candidate_doc["live_finished_at"] = now_utc
     candidate_doc["results_first_seen_at"] = existing_doc.get("results_first_seen_at") or now_utc
     candidate_doc["auto_refresh_exhausted"] = False
     candidate_doc["last_checked"] = now_utc

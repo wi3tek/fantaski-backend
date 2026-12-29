@@ -47,6 +47,12 @@ def parse_fis_datetime_to_warsaw(date_div, time_div):
     except Exception:
         pass
 
+    if time_div:
+        txt_time = re.sub(r"\s+", " ", time_div.get_text(" ", strip=True))
+        m_txt = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", txt_time)
+        if m_txt and not raw_time:
+            raw_time = f"{int(m_txt.group(1)):02d}:{int(m_txt.group(2)):02d}"
+
     return raw_date, raw_time
 
 
@@ -99,6 +105,8 @@ def fetch_event_details(sectorcode="JP", eventid="", seasoncode="", filter_gende
         rows = soup.find_all('div', class_='table-row')
 
         results = []
+        training_schedules = []
+        trial_schedules = []
 
         for row in rows:
             race_data = {}
@@ -108,7 +116,7 @@ def fetch_event_details(sectorcode="JP", eventid="", seasoncode="", filter_gende
             race_gender = gender_div.text.strip() if gender_div else None
 
             if filter_gender in ['M', 'W']:
-                if race_gender != filter_gender:
+                if race_gender and race_gender != filter_gender:
                     continue
             race_data['gender'] = race_gender
 
@@ -121,6 +129,44 @@ def fetch_event_details(sectorcode="JP", eventid="", seasoncode="", filter_gende
                 category_tag_mobile = row.find('div', class_='g-xs-12 justify-left')
                 if category_tag_mobile:
                     race_category = category_tag_mobile.text.strip()
+
+            title_div = row.find('div', class_='clip')
+            title = title_div.text.strip() if title_div else ""
+            title_low = title.lower()
+            cat_up = str(race_category or '').strip().upper()
+
+            date_div = row.find('div', class_='timezone-date')
+            time_div = row.find('div', class_='timezone-time')
+            pl_date, pl_time = parse_fis_datetime_to_warsaw(date_div, time_div)
+
+            if cat_up in {'TRA', 'TRN'} or ('training' in title_low and 'result' not in title_low):
+                first_link = row.find('a', href=True)
+                tr_codex = None
+                if first_link:
+                    tr_codex = first_link.get('data-ga-codex')
+                if not tr_codex:
+                    for doc_link in row.select('a[data-ga-codex]'):
+                        tr_codex = doc_link.get('data-ga-codex')
+                        if tr_codex:
+                            break
+                if pl_date or pl_time:
+                    training_schedules.append({
+                        'gender': race_gender,
+                        'date': pl_date,
+                        'time': pl_time,
+                        'codex': tr_codex,
+                    })
+                continue
+
+            if cat_up in {'TRI', 'TRL'} or ('trial' in title_low and 'result' not in title_low):
+                if pl_date or pl_time:
+                    trial_schedules.append({
+                        'gender': race_gender,
+                        'date': pl_date,
+                        'time': pl_time,
+                    })
+                continue
+
             race_data['session_type'] = 'QUA' if race_category == 'QUA' else 'COMPETITION'
             race_data['race_category'] = race_category
 
@@ -130,9 +176,6 @@ def fetch_event_details(sectorcode="JP", eventid="", seasoncode="", filter_gende
             race_data['type'] = mode
 
             # --- NAZWA WYDARZENIA I FILTROWANIE ---
-            title_div = row.find('div', class_='clip')
-            title = title_div.text.strip() if title_div else ""
-
             # 1. Globalne wykluczenia (np. Overall Standings)
             if any(title.startswith(prefix) for prefix in config.EXCLUDED_TITLES_GLOBAL):
                 continue
@@ -162,9 +205,6 @@ def fetch_event_details(sectorcode="JP", eventid="", seasoncode="", filter_gende
                 race_data['raceUrl'] = None
 
             # --- DATA I CZAS (przeliczone na czas polski Europe/Warsaw) ---
-            date_div = row.find('div', class_='timezone-date')
-            time_div = row.find('div', class_='timezone-time')
-            pl_date, pl_time = parse_fis_datetime_to_warsaw(date_div, time_div)
             race_data['date'] = pl_date
             race_data['time'] = pl_time
 
@@ -206,6 +246,28 @@ def fetch_event_details(sectorcode="JP", eventid="", seasoncode="", filter_gende
 
             if race_data.get('raceId') or race_data.get('title'):
                 results.append(race_data)
+
+        for race_data in results:
+            r_date = str(race_data.get('date') or '')[:10]
+            if race_data.get('session_type') == 'QUA' and training_schedules:
+                matched_tr = [
+                    tr for tr in training_schedules
+                    if tr.get('time') and (not tr.get('date') or not r_date or str(tr.get('date'))[:10] <= r_date)
+                ]
+                if matched_tr:
+                    matched_tr.sort(key=lambda t: (str(t.get('date') or r_date), str(t.get('time') or '')))
+                    race_data['training_date'] = matched_tr[0].get('date') or r_date
+                    race_data['training_time'] = matched_tr[0].get('time')
+                    if matched_tr[0].get('codex'):
+                        race_data['training_codex'] = matched_tr[0].get('codex')
+            elif race_data.get('session_type') == 'COMPETITION' and trial_schedules:
+                matched_tl = [
+                    tl for tl in trial_schedules
+                    if tl.get('time') and (not tl.get('date') or not r_date or str(tl.get('date'))[:10] == r_date)
+                ]
+                if matched_tl:
+                    race_data['trial_date'] = matched_tl[0].get('date') or r_date
+                    race_data['trial_time'] = matched_tl[0].get('time')
 
         return results
 
