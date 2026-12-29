@@ -95,6 +95,12 @@ class MediaStatsTests(unittest.TestCase):
         self.assertEqual(res["summary"], "Zapisane podsumowanie z bazy.")
         self.assertEqual(res["highlights"], ["Ciekawostka A", "Ciekawostka B"])
 
+    def test_model_chain_prefers_fast_model_then_fallbacks(self):
+        chain = _get_media_stats_model_chain()
+        self.assertEqual(chain[0], "gemini-2.5-flash")
+        self.assertIn("gemini-2.5-flash-lite", chain)
+        self.assertIn("gemini-2.5-pro", chain)
+
 
 if __name__ == "__main__":
     unittest.main()

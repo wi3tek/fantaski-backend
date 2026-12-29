@@ -53,6 +53,8 @@ class Settings(BaseSettings):
 
     # AI Model
     AI_MODEL: str = "gemini-2.5-pro"
+    MEDIA_STATS_AI_MODEL: str = "gemini-2.5-flash"
+    MEDIA_STATS_FALLBACK_AI_MODEL: str = "gemini-2.5-flash-lite"
 
     # CORS & Web
     CORS_ORIGINS: str = "http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173,http://127.0.0.1:4173"
