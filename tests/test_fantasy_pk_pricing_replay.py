@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from bson import ObjectId
+from fastapi import HTTPException
 from pymongo import DeleteMany, UpdateOne
 from starlette.requests import Request
 
@@ -20,17 +21,23 @@ if str(BACKEND_DIR) not in sys.path:
 os.environ.setdefault("APP_ENV", "test")
 
 from app.controller.athletes_controller import (
+    find_athlete,
     get_athlete_engine_price_history,
     get_athlete_pk_price_history,
+    get_athlete_price_history,
 )
 from app.controller.fantasy_pk_controller import ReplayPkPricesRequest, admin_replay_pk_prices
+from app.controller.stats_controller import get_athletes_with_prices
 from app.services.auth_service import Role
 from app.services.fantasy_pk.club_service import get_my_club_details, get_transfer_market, save_my_club
 from app.services.fantasy_pk.pricing_engine import (
     _compute_cross_tier_weighted_avg,
     _compute_price_from_weighted_avg,
+    _delta_from_performance_diff,
+    _expected_points_for_price,
     ensure_debutant_pk_prices,
     replay_season_prices,
+    replay_seasons_prices,
     seed_pk_prices,
     update_engine_tier_prices_for_session,
     update_pk_prices_for_session,
@@ -591,21 +598,87 @@ class TestCrossTierPricingAndReplay2027(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(starter_1001["recent_price_history"]), 3)
 
         # 3. Odblokowane endpointy dla zwykłego zalogowanego użytkownika (Role.USER)
+        #    + próg X=3 startów na cykl/sezon w profilu skoczka + pełne odcięcie ESM dla niepodpiętych kont
         regular_user = {"_id": str(user_id), "role": Role.USER}
+        pro_no_esm = {"_id": str(user_id), "role": Role.USER_PRO}
+        esm_linked_user = {
+            "_id": str(user_id),
+            "role": Role.USER,
+            "esm_integration": {"connected": True, "team_id": "t_123"},
+        }
         req = _make_request(db)
 
         pk_hist_1001 = await get_athlete_pk_price_history(1001, req, season=None, user=regular_user)
         self.assertTrue(pk_hist_1001["has_pk_history"])
         self.assertEqual(len(pk_hist_1001["points"]), 3)
 
+        # Przed osiągnięciem progu 3 startów w danym cyklu i sezonie profil nie pokazuje ceny tego cyklu
+        engine_1001_below = await get_athlete_engine_price_history(1001, req, season=None, user=regular_user)
+        self.assertFalse(engine_1001_below["has_history"])
+        self.assertEqual(engine_1001_below["available_tiers"], [])
+        self.assertIsNone(engine_1001_below["default_tier"])
+
+        # Dobieramy starty w sezonie 2027, tak aby:
+        # - 1001 miał 3 starty WC (wcześniej 1 + 2 = 3), ale tylko 2 starty COC (< 3!) -> domyślnie WC, bez COC
+        # - 1002 miał 3 starty WC oraz 3 starty COC -> oba cykle, default_tier="WC"
+        # - 1003 miał 4 starty COC oraz 3 starty FC -> ["COC", "FC"], default_tier="COC"
+        await db["sessions"].insert_many([
+            _make_session(
+                "2027_WC_2", "WC", "2027", "2026-11-29", "Ruka",
+                [
+                    {"fis_code": 1001, "rank": 3, "status": "CLASSIFIED"},
+                    {"fis_code": 1002, "rank": 12, "status": "CLASSIFIED"},
+                ],
+            ),
+            _make_session(
+                "2027_WC_3", "WC", "2027", "2026-12-05", "Wisla",
+                [
+                    {"fis_code": 1001, "rank": 1, "status": "CLASSIFIED"},
+                    {"fis_code": 1002, "rank": 10, "status": "CLASSIFIED"},
+                ],
+            ),
+            _make_session(
+                "2027_COC_3", "COC", "2027", "2026-12-20", "Engelberg",
+                [
+                    {"fis_code": 1002, "rank": 4, "status": "CLASSIFIED"},
+                    {"fis_code": 1003, "rank": 6, "status": "CLASSIFIED"},
+                ],
+            ),
+            _make_session(
+                "2027_COC_4", "COC", "2027", "2026-12-27", "Engelberg",
+                [
+                    {"fis_code": 1002, "rank": 2, "status": "CLASSIFIED"},
+                    {"fis_code": 1003, "rank": 5, "status": "CLASSIFIED"},
+                ],
+            ),
+            _make_session(
+                "2027_FC_2", "FC", "2027", "2026-12-21", "Notodden",
+                [{"fis_code": 1003, "rank": 2, "status": "CLASSIFIED"}],
+            ),
+            _make_session(
+                "2027_FC_3", "FC", "2027", "2026-12-28", "Szczyrk",
+                [{"fis_code": 1003, "rank": 1, "status": "CLASSIFIED"}],
+            ),
+        ])
+
+        multi_res = await replay_seasons_prices(db, seasons=["2026", "2027"], tiers=("COC", "WC", "FC"))
+        self.assertEqual(multi_res["seasons"], ["2026", "2027"])
+
         engine_1001 = await get_athlete_engine_price_history(1001, req, season=None, user=regular_user)
         self.assertTrue(engine_1001["has_history"])
-        self.assertEqual(engine_1001["available_tiers"], ["WC", "COC"])
+        self.assertEqual(engine_1001["available_tiers"], ["WC"])
+        self.assertEqual(engine_1001["default_tier"], "WC")
+        self.assertNotIn("COC", engine_1001["series"])
         self.assertNotIn("FC", engine_1001["series"])
-        self.assertEqual(len(engine_1001["series"]["WC"]["points"]), 2)
+        self.assertEqual(len(engine_1001["series"]["WC"]["points"]), 4)  # 1x seed + 3x konkurs WC
+
+        engine_1002 = await get_athlete_engine_price_history(1002, req, season=None, user=regular_user)
+        self.assertEqual(engine_1002["available_tiers"], ["WC", "COC"])
+        self.assertEqual(engine_1002["default_tier"], "WC")
 
         engine_1003 = await get_athlete_engine_price_history(1003, req, season=None, user=regular_user)
         self.assertEqual(engine_1003["available_tiers"], ["COC", "FC"])
+        self.assertEqual(engine_1003["default_tier"], "COC")
         self.assertNotIn("WC", engine_1003["series"])
 
         # Nieaktywny oraz bez historii -> puste serie i has_history=False
@@ -618,14 +691,70 @@ class TestCrossTierPricingAndReplay2027(unittest.IsolatedAsyncioTestCase):
         engine_no_hist = await get_athlete_engine_price_history(2003, req, season=None, user=regular_user)
         self.assertFalse(engine_no_hist["has_history"])
 
-        # 4. Endpoint admina replay-prices
+        # ESM gating: nawet USER_PRO bez podpiętego team_id przez admina nie widzi danych ESM
+        await db["esm_price_snapshots"].insert_one({
+            "run_id": "run_2",
+            "fis_code": 1001,
+            "season": "2027",
+            "price": 1.9,
+            "captured_at": datetime.datetime(2026, 12, 1, 12, 0, tzinfo=datetime.timezone.utc),
+        })
+        await db["athletes"].update_one(
+            {"fis_code": 1001},
+            {"$set": {"price": 1.9, "previous_price": 1.8, "price_delta": 0.1}},
+        )
+
+        with self.assertRaises(HTTPException) as ctx_esm_hist:
+            await get_athlete_price_history(1001, req, season=None, user=pro_no_esm)
+        self.assertEqual(ctx_esm_hist.exception.status_code, 403)
+
+        with self.assertRaises(HTTPException) as ctx_esm_list:
+            await get_athletes_with_prices(req, user=pro_no_esm)
+        self.assertEqual(ctx_esm_list.exception.status_code, 403)
+
+        fake_repo = SimpleNamespace(
+            find_by_fis_code=AsyncMock(
+                side_effect=lambda *_args, **_kwargs: {
+                    "fis_code": 1001,
+                    "full_name": "WC Regular",
+                    "country_code": "AUT",
+                    "price": 1.9,
+                    "previous_price": 1.8,
+                    "price_delta": 0.1,
+                    "price_updated_at": "2026-12-01T12:00:00Z",
+                }
+            )
+        )
+        fake_dicts = SimpleNamespace(get_flag_url=lambda cc: f"/flags/{cc}.png")
+        athlete_no_esm = await find_athlete(req, 1001, repo=fake_repo, dictionaries=fake_dicts, current_user=pro_no_esm)
+        self.assertNotIn("price", athlete_no_esm)
+        self.assertNotIn("price_delta", athlete_no_esm)
+
+        athlete_with_esm = await find_athlete(req, 1001, repo=fake_repo, dictionaries=fake_dicts, current_user=esm_linked_user)
+        self.assertEqual(athlete_with_esm["price"], 1.9)
+
+        esm_hist_ok = await get_athlete_price_history(1001, req, season=None, user=esm_linked_user)
+        self.assertEqual(len(esm_hist_ok["points"]), 1)
+        self.assertEqual(esm_hist_ok["points"][0]["price"], 1.9)
+
+        with (
+            patch("app.controller.stats_controller.get_cached_value", return_value=None),
+            patch("app.controller.stats_controller.set_cached_value"),
+            patch("app.controller.stats_controller.fetch_winter_cards_map", new=AsyncMock(return_value={})),
+            patch("app.services.recent_form.get_current_fis_season_code", return_value="2027"),
+        ):
+            esm_list_ok = await get_athletes_with_prices(req, user=esm_linked_user)
+        self.assertEqual([item["fis_code"] for item in esm_list_ok], [1001])
+
+        # 4. Endpoint admina replay-prices (wielosezonowo)
         admin_res = await admin_replay_pk_prices(
             req,
-            ReplayPkPricesRequest(season="2027", tiers=["COC", "WC", "FC"]),
+            ReplayPkPricesRequest(seasons=["2026", "2027"], tiers=["COC", "WC", "FC"]),
             _admin={"_id": "admin_1", "role": Role.ADMIN},
         )
         self.assertEqual(admin_res["status"], "replayed")
-        self.assertEqual(admin_res["season"], "2027")
+        self.assertEqual(admin_res["seasons"], ["2026", "2027"])
+        self.assertEqual(len(admin_res["seasons_results"]), 2)
 
     async def test_debutant_without_history_gets_default_price_on_startlist_or_training(self):
         db = await self._build_fixture_db()
@@ -755,6 +884,22 @@ class TestCrossTierPricingAndReplay2027(unittest.IsolatedAsyncioTestCase):
         saved_by_fc = {p["fis_code"]: p for p in saved["club"]["starters_details"]}
         self.assertEqual(saved_by_fc[2003]["price"], 0.1)
         self.assertEqual(saved_by_fc[2004]["price"], 0.1)
+
+    def test_tuned_dynamics_fix_dead_zone_and_soften_top_drops(self):
+        # 0.2 mln: oczekiwane punkty są małe (~2-4 pkt), więc występ 0 pkt daje spadek,
+        # a występ 12 pkt daje wyraźny wzrost (brak martwej strefy na dole skali)
+        exp_low = _expected_points_for_price(0.2)
+        self.assertLess(exp_low, 5.0)
+        self.assertEqual(_delta_from_performance_diff(0.0 - exp_low, expected_pts=exp_low), -0.1)
+        self.assertGreater(_delta_from_performance_diff(12.0 - exp_low, expected_pts=exp_low), 0.0)
+
+        # Czołówka (1.5 oraz 2.0 mln): oczekiwania są przeskalowane pod realne średnie (max 75 pkt),
+        # dzięki czemu solidne punkty w TOP6/podium (45 pkt dla 1.5, 80 pkt dla 2.0) nie powodują spadków
+        exp_15 = _expected_points_for_price(1.5)
+        exp_20 = _expected_points_for_price(2.0)
+        self.assertLessEqual(exp_20, 75.0)
+        self.assertGreaterEqual(_delta_from_performance_diff(45.0 - exp_15, expected_pts=exp_15), 0.0)
+        self.assertGreaterEqual(_delta_from_performance_diff(80.0 - exp_20, expected_pts=exp_20), 0.0)
 
 
 if __name__ == "__main__":

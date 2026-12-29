@@ -6,7 +6,7 @@ from datetime import datetime, date as dt_date, timezone
 import asyncio
 import re
 
-from app.auth import get_current_user, require_role
+from app.auth import get_current_user, get_current_user_optional, require_role
 from app.services.auth_service import Role
 from app.services.season_utils import get_current_fis_season_code
 from app.infrastructure.cache import get_cached_value, set_cached_value
@@ -19,6 +19,21 @@ router = APIRouter(
     prefix="/athletes",
     tags=["Athletes"],
 )
+
+
+def _is_esm_connected(user: Optional[dict]) -> bool:
+    """Zwraca True wyłącznie wtedy, gdy administrator przypisał użytkownikowi aktywne konto ESM."""
+    if not isinstance(user, dict):
+        return False
+    esm = user.get("esm_integration") or {}
+    return bool(esm.get("connected") and esm.get("team_id"))
+
+
+def _strip_esm_price_fields(doc: dict) -> dict:
+    """Usuwa pola wycen ESM z odpowiedzi katalogu skoczków dla użytkowników bez podpiętego ESM."""
+    for fld in ("price", "previous_price", "price_delta", "price_updated_at", "price_history"):
+        doc.pop(fld, None)
+    return doc
 
 
 # --- FUNKCJA POMOCNICZA ---
@@ -54,7 +69,8 @@ class AthleteSearchFilter(BaseModel):
 async def get_athletes_list(
         request: Request,
         filters: AthleteSearchFilter,
-        dictionaries: DictionaryService = Depends(get_dictionary_service)
+        dictionaries: DictionaryService = Depends(get_dictionary_service),
+        current_user: Optional[dict] = Depends(get_current_user_optional),
 ):
     """Pobiera przefiltrowaną, posortowaną i paginowaną listę skoczków bezpośrednio z MongoDB."""
     db = request.app.database
@@ -106,7 +122,10 @@ async def get_athletes_list(
             query["birthdate"] = birthdate_query
 
     # Szukamy, sortujemy (zależnie od tego, co kliknie użytkownik) i paginujemy
+    esm_allowed = _is_esm_connected(current_user)
     sort_field = filters.sort_by if filters.sort_by in ALLOWED_ATHLETE_SORT_FIELDS else "full_name"
+    if sort_field == "price" and not esm_allowed:
+        sort_field = "full_name"
     sort_dir = filters.sort_order if filters.sort_order in [1, -1] else 1
 
     cursor = (
@@ -136,9 +155,12 @@ async def get_athletes_list(
         if "_id" in athlete:
             athlete["_id"] = str(athlete["_id"])
         athlete["flagUrl"] = dictionaries.get_flag_url(athlete.get("country_code"))
-        athlete.setdefault("previous_price", None)
-        athlete.setdefault("price_delta", None)
-        athlete.setdefault("price_updated_at", None)
+        if esm_allowed:
+            athlete.setdefault("previous_price", None)
+            athlete.setdefault("price_delta", None)
+            athlete.setdefault("price_updated_at", None)
+        else:
+            _strip_esm_price_fields(athlete)
         code_key = str(athlete.get("fis_code") or "").strip()
         form_info = recent_form_map.get(code_key)
         athlete["recent_ranks"] = form_info["recent_ranks"] if form_info else []
@@ -198,6 +220,7 @@ async def find_athlete(
         fis_code: int,
         repo: AthleteRepository = Depends(get_athlete_repository),
         dictionaries: DictionaryService = Depends(get_dictionary_service),
+        current_user: Optional[dict] = Depends(get_current_user_optional),
 ):
     athlete = await repo.find_by_fis_code(fis_code)
 
@@ -208,6 +231,8 @@ async def find_athlete(
         )
 
     athlete["flag"] = dictionaries.get_flag_url(athlete.get("country_code"))
+    if not _is_esm_connected(current_user):
+        _strip_esm_price_fields(athlete)
     return athlete
 
 
@@ -218,10 +243,14 @@ async def get_all_athletes(
         limit: int = Query(default=200, ge=1, le=500),
         repo: AthleteRepository = Depends(get_athlete_repository),
         dictionaries: DictionaryService = Depends(get_dictionary_service),
+        current_user: Optional[dict] = Depends(get_current_user_optional),
 ):
     athletes = await repo.find_all(limit=limit)  # type: ignore
+    esm_allowed = _is_esm_connected(current_user)
     for athlete in athletes:
         athlete["flagUrl"] = dictionaries.get_flag_url(athlete.get("country_code"))
+        if not esm_allowed:
+            _strip_esm_price_fields(athlete)
     return athletes
 
 
@@ -284,13 +313,18 @@ async def get_athlete_price_history(
     fis_code: int,
     request: Request,
     season: Optional[str] = Query(default=None, max_length=20),
-    user: dict = Depends(require_role(Role.USER_PRO, Role.ADMIN)),
+    user: dict = Depends(get_current_user),
 ):
     """
-    Zwraca połączoną i zdeduplikowaną historię cen skoczka z dwóch źródeł:
+    Zwraca połączoną i zdeduplikowaną historię cen ESM skoczka (wyłącznie dla kont podpiętych do ESM przez admina):
     1) `esm_price_snapshots` (source="snapshot", priorytet przy tej samej dacie/sesji)
     2) `athletes.price_history` (source="legacy", uzupełnia starsze wpisy sprzed E5)
     """
+    if not _is_esm_connected(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Brak dostępu do danych ESM.",
+        )
     db = request.app.database
     season_filter = season.strip() if season and season.strip() else None
 
@@ -573,11 +607,67 @@ async def _is_active_athlete(db, fis_code: int) -> bool:
     return athlete.get("status") == "Active" and athlete.get("isDisabled") is not True
 
 
+PROFILE_MIN_STARTS_PER_TIER = 3
+
+
+async def _count_tier_season_starts(db, fis_code: int) -> dict[tuple[str, str], int]:
+    """Zlicza oficjalne starty indywidualne COMPETITION zawodnika w podziale na (cykl, sezon)."""
+    docs = await db["sessions"].find(
+        {
+            "session_type": "COMPETITION",
+            "category_code": {"$in": list(WC_TIER_CATEGORIES) + ["COC", "FC"]},
+            "type": {"$ne": "TEAM"},
+            "gender": {"$ne": "W"},
+            "is_cancelled": {"$ne": True},
+            "results_status": {"$ne": "PROVISIONAL"},
+            "results_data.results.fis_code": {"$in": [fis_code, str(fis_code)]},
+        },
+        {
+            "_id": 1,
+            "season": 1,
+            "category_code": 1,
+            "type": 1,
+            "gender": 1,
+            "title": 1,
+            "is_cancelled": 1,
+            "results_data.is_cancelled": 1,
+        },
+    ).to_list(length=2000)
+
+    counts: dict[tuple[str, str], int] = {}
+    for doc in docs:
+        if doc.get("is_cancelled") is True or (doc.get("results_data") or {}).get("is_cancelled") is True:
+            continue
+        if str(doc.get("type") or "").strip().upper() == "TEAM":
+            continue
+        if str(doc.get("gender") or "").strip().upper() == "W":
+            continue
+        title_low = str(doc.get("title") or "").strip().lower()
+        if "team" in title_low or "super team" in title_low or "duet" in title_low:
+            continue
+        cat = str(doc.get("category_code") or "").strip().upper()
+        if cat in WC_TIER_CATEGORIES:
+            tier = "WC"
+        elif cat == "COC":
+            tier = "COC"
+        elif cat == "FC":
+            tier = "FC"
+        else:
+            continue
+        season_str = str(doc.get("season") or "").strip()
+        if not season_str:
+            continue
+        key = (tier, season_str)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 async def _finalize_engine_points(
     db,
     merged: list[dict],
     season_filter: Optional[str],
     has_participation: bool,
+    eligible_seasons: Optional[set[str]] = None,
 ) -> dict:
     """Wspólny formatter i deduplikator punktów historii cen dla cykli WC/COC/FC."""
     if not merged or not has_participation:
@@ -625,6 +715,10 @@ async def _finalize_engine_points(
             except ValueError:
                 d_obj = item["_dt"].date()
             resolved_season = get_current_fis_season_code(d_obj)
+
+        if eligible_seasons is not None and resolved_season not in eligible_seasons:
+            continue
+
         seasons_set.add(resolved_season)
 
         price = item["price"]
@@ -649,6 +743,14 @@ async def _finalize_engine_points(
             "actual_pts": item.get("actual_pts"),
             "expected_pts": item.get("expected_pts"),
         })
+
+    if not all_points:
+        return {
+            "has_history": False,
+            "seasons": [],
+            "summary": None,
+            "points": [],
+        }
 
     available_seasons = sorted(seasons_set, reverse=True)
     points = (
@@ -746,9 +848,18 @@ async def _load_tier_price_series(
     fis_code: int,
     tier: str,
     season_filter: Optional[str],
+    eligible_seasons: Optional[set[str]] = None,
 ) -> dict:
     """Ładuje historię cen dla wybranego cyklu (`COC`, `WC`, `FC`) i weryfikuje starty w tym cyklu."""
     clean_tier = tier.upper()
+    if eligible_seasons is not None and not eligible_seasons:
+        return {
+            "has_history": False,
+            "seasons": [],
+            "summary": None,
+            "points": [],
+        }
+
     if clean_tier == "COC":
         cats: Any = "COC"
         price_doc, ph_docs, participation = await asyncio.gather(
@@ -799,7 +910,13 @@ async def _load_tier_price_series(
         has_participation = bool(participation)
 
     merged = _collect_merged_tier_entries(ph_docs, price_doc)
-    return await _finalize_engine_points(db, merged, season_filter, has_participation)
+    return await _finalize_engine_points(
+        db,
+        merged,
+        season_filter,
+        has_participation,
+        eligible_seasons=eligible_seasons,
+    )
 
 
 @router.get("/{fis_code}/pk-price-history")
@@ -849,7 +966,7 @@ async def get_athlete_engine_price_history(
 ):
     """
     Zwraca niezależne serie cenowe silnika FantaSKI (`WC`, `COC`, `FC`) dla zalogowanych użytkowników,
-    wyłącznie dla aktywnych zawodników i wyłącznie dla cykli, w których skoczek startował.
+    wyłącznie dla aktywnych zawodników i wyłącznie dla sezonów/cykli z co najmniej 3 startami (`X = 3`).
     """
     db = request.app.database
     season_filter = season.strip() if season and season.strip() else None
@@ -858,16 +975,27 @@ async def get_athlete_engine_price_history(
         return {
             "fis_code": fis_code,
             "has_history": False,
+            "default_tier": None,
             "available_tiers": [],
             "season": season_filter,
             "seasons": [],
             "series": {},
         }
 
+    starts_counts = await _count_tier_season_starts(db, fis_code)
+    eligible_seasons_by_tier = {
+        tier_code: {
+            s
+            for (t, s), cnt in starts_counts.items()
+            if t == tier_code and cnt >= PROFILE_MIN_STARTS_PER_TIER
+        }
+        for tier_code in ("WC", "COC", "FC")
+    }
+
     wc_res, coc_res, fc_res = await asyncio.gather(
-        _load_tier_price_series(db, fis_code, "WC", season_filter),
-        _load_tier_price_series(db, fis_code, "COC", season_filter),
-        _load_tier_price_series(db, fis_code, "FC", season_filter),
+        _load_tier_price_series(db, fis_code, "WC", season_filter, eligible_seasons=eligible_seasons_by_tier["WC"]),
+        _load_tier_price_series(db, fis_code, "COC", season_filter, eligible_seasons=eligible_seasons_by_tier["COC"]),
+        _load_tier_price_series(db, fis_code, "FC", season_filter, eligible_seasons=eligible_seasons_by_tier["FC"]),
     )
 
     tier_map = {"WC": wc_res, "COC": coc_res, "FC": fc_res}
@@ -886,10 +1014,23 @@ async def get_athlete_engine_price_history(
             }
             all_seasons_set.update(tier_data["seasons"])
 
+    default_tier: Optional[str] = None
+    if available_tiers:
+        latest_season = max(all_seasons_set, default=None)
+        if latest_season:
+            for cand in ("WC", "COC", "FC"):
+                if cand in available_tiers and latest_season in series[cand]["seasons"]:
+                    default_tier = cand
+                    break
+        if default_tier is None:
+            default_tier = available_tiers[0]
+
     return {
         "fis_code": fis_code,
         "has_history": len(available_tiers) > 0,
+        "default_tier": default_tier,
         "available_tiers": available_tiers,
+        "min_starts_threshold": PROFILE_MIN_STARTS_PER_TIER,
         "season": season_filter,
         "seasons": sorted(all_seasons_set, reverse=True),
         "series": series,

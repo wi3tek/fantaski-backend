@@ -36,6 +36,7 @@ from app.services.fantasy_pk.league_service import (
 )
 from app.services.fantasy_pk.pricing_engine import (
     replay_season_prices,
+    replay_seasons_prices,
     seed_pk_prices,
     update_pk_prices_for_session,
 )
@@ -80,6 +81,7 @@ class RecalculatePkPricesRequest(BaseModel):
 
 class ReplayPkPricesRequest(BaseModel):
     season: Optional[str] = Field(default=None, max_length=12)
+    seasons: Optional[List[str]] = None
     tiers: List[str] = Field(default_factory=lambda: ["COC", "WC", "FC"])
 
 
@@ -313,14 +315,26 @@ async def admin_replay_pk_prices(
 ):
     """
     Endpoint ADMIN do pełnego chronologicznego odtworzenia (replay/backfill) cen
-    dla wybranego sezonu (domyślnie bieżącego) i cykli WC/COC/FC bez naruszania `pk_clubs`,
-    `pk_gameweeks`, `pk_score_ledger` ani `esm_price_snapshots`.
+    dla wskazanych sezonów (domyślnie poprzedni i bieżący, np. 2026 i 2027) i cykli WC/COC/FC
+    bez naruszania `pk_clubs`, `pk_gameweeks`, `pk_score_ledger` ani `esm_price_snapshots`.
     """
     req = payload or ReplayPkPricesRequest()
     try:
-        return await replay_season_prices(
+        if req.seasons:
+            return await replay_seasons_prices(
+                request.app.database,
+                seasons=req.seasons,
+                tiers=req.tiers,
+            )
+        if req.season:
+            return await replay_season_prices(
+                request.app.database,
+                season=req.season,
+                tiers=req.tiers,
+            )
+        return await replay_seasons_prices(
             request.app.database,
-            season=req.season,
+            seasons=None,
             tiers=req.tiers,
         )
     except ValueError as exc:

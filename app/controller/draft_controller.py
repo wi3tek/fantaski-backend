@@ -277,6 +277,8 @@ async def get_active_athletes_pool(
     ).to_list(length=2000)
 
     wc_season, wc_points_map = await get_current_wc_season_points_map(db)
+    esm_info = current_user.get("esm_integration") or {}
+    esm_allowed = bool(esm_info.get("connected") and esm_info.get("team_id"))
 
     needle = q.strip().lower()
     out = []
@@ -301,16 +303,18 @@ async def get_active_athletes_pool(
             "fis_code": fis,
             "full_name": name,
             "country_code": cc,
-            "price": a.get("price"),
-            "previous_price": a.get("previous_price"),
-            "price_delta": a.get("price_delta"),
-            "price_updated_at": a.get("price_updated_at"),
+            "price": a.get("price") if esm_allowed else None,
+            "previous_price": a.get("previous_price") if esm_allowed else None,
+            "price_delta": a.get("price_delta") if esm_allowed else None,
+            "price_updated_at": a.get("price_updated_at") if esm_allowed else None,
             "wc_points": wc_clean,
             "wc_season": wc_season,
             "competitor_id_from_url": a.get("competitor_id_from_url"),
         })
 
     sort_mode = sort_by.strip().lower()
+    if sort_mode == "price" and not esm_allowed:
+        sort_mode = "wc_points"
     if sort_mode == "name":
         out.sort(key=lambda x: (str(x.get("full_name") or "").lower(), str(x.get("fis_code") or "")))
     elif sort_mode == "price":

@@ -1667,9 +1667,15 @@ async def get_stats_form_data(request: Request):
 @limiter.limit("60/minute")
 async def get_athletes_with_prices(
     request: Request,
-    user: dict = Depends(require_role(Role.USER_PRO, Role.ADMIN))
+    user: dict = Depends(get_current_user)
 ):
-    """Pobiera listę skoczków z określoną ceną do porównywarki i narzędzi Fantasy (wymaga FantaSKI PRO, cache 1 min)."""
+    """Pobiera listę skoczków z ceną ESM wyłącznie dla użytkowników z podpiętym kontem ESM przez admina."""
+    esm = user.get("esm_integration") or {}
+    if not (esm.get("connected") and esm.get("team_id")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Brak dostępu do danych ESM.",
+        )
     cached = get_cached_value("short", "athletes_with_prices_v3")
     if cached is not None:
         return cached
@@ -2345,7 +2351,7 @@ async def get_tcs_ko_pairings(
     date: Optional[str] = Query(default=None, max_length=20),
     season: Optional[str] = Query(default=None, max_length=20),
     event_id: Optional[str] = Query(default=None, max_length=40),
-    _user: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     Zwraca oficjalne 25 par KO na 1. serię konkursu Turnieju Czterech Skoczni (TCS):
@@ -2421,7 +2427,9 @@ async def get_tcs_ko_pairings(
         pairs = _pair_tcs_ko_from_qua(classified)
         source = "qua_calculated"
 
-    # Wypełnij ceny ESM i aktualną formę WC
+    # Wypełnij ceny ESM (wyłącznie dla kont z podpiętym ESM) i aktualną formę WC
+    esm_info = (current_user.get("esm_integration") or {}) if isinstance(current_user, dict) else {}
+    esm_allowed = bool(esm_info.get("connected") and esm_info.get("team_id"))
     fcs = list({
         j["fis_code"]
         for p in pairs
@@ -2431,14 +2439,14 @@ async def get_tcs_ko_pairings(
     ath_docs = await db["athletes"].find(
         {"fis_code": {"$in": fcs}},
         {"_id": 0, "fis_code": 1, "price": 1},
-    ).to_list(length=len(fcs) + 5) if fcs else []
+    ).to_list(length=len(fcs) + 5) if (fcs and esm_allowed) else []
     price_map = {int(d["fis_code"]): d.get("price") for d in ath_docs if d.get("fis_code") is not None}
     form_map = await fetch_recent_form_map(db, fis_codes=fcs, categories=["WC"]) if fcs else {}
 
     for p in pairs:
         for j in (p["challenger"], p["favorite"]):
             fc = j.get("fis_code")
-            j["price"] = price_map.get(fc) if fc is not None else None
+            j["price"] = price_map.get(fc) if (esm_allowed and fc is not None) else None
             j["recent_ranks"] = (form_map.get(str(fc)) or {}).get("recent_ranks", [])[:5] if fc is not None else []
 
     return {
