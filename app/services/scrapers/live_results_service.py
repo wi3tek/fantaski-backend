@@ -1087,6 +1087,32 @@ def _derive_state(
     return "IDLE"
 
 
+def _normalize_start_light(data: Dict[str, Any], raw_status: Any) -> Optional[str]:
+    candidates: List[Any] = [
+        data.get("startlight"),
+        data.get("start_light"),
+        data.get("light"),
+    ]
+    if isinstance(raw_status, dict):
+        candidates.extend([
+            raw_status.get("light"),
+            raw_status.get("startlight"),
+            raw_status.get("start_light"),
+        ])
+    for cand in candidates:
+        if isinstance(cand, dict):
+            cand = _first_of(cand, "color", "state", "status", "value")
+        if isinstance(cand, str):
+            low = cand.strip().lower()
+            if "green" in low or low == "g":
+                return "green"
+            if "yellow" in low or "amber" in low or low == "y":
+                return "yellow"
+            if "red" in low or low == "r":
+                return "red"
+    return None
+
+
 def _empty_snapshot(
     *,
     enabled: bool,
@@ -1109,6 +1135,7 @@ def _empty_snapshot(
         "messages": [],
         "current_jumper": None,
         "next_jumper": None,
+        "start_light": None,
         "startlist_count": 0,
         "raceinfo": {
             "discipline": None,
@@ -1404,6 +1431,8 @@ def _parse_primary_json(
     ev_date = _first_of(event, "date", "event_date") or (str(session_doc.get("date") or "")[:10] if session_doc and session_doc.get("date") else None)
     ev_time = _first_of(event, "time", "start_time") or (str(session_doc.get("time") or "") if session_doc and session_doc.get("time") else None)
 
+    start_light = _normalize_start_light(data, raw_status)
+
     return {
         "enabled": True,
         "state": state,
@@ -1418,6 +1447,7 @@ def _parse_primary_json(
         "messages": messages,
         "current_jumper": current_jumper,
         "next_jumper": next_jumper,
+        "start_light": start_light,
         "has_session_jumps": has_session_jumps,
         "to_beat": to_beat,
         "startlist_count": len(startlist_jumpers),
@@ -1534,30 +1564,37 @@ def _parse_fallback_html_results(
                 country = ath["country"]
 
         dist_el = li.select_one("div.col_dist, div.col_distance")
+        dpts_el = li.select_one("div.col_dpts, div.col_dist_pts")
         pts_el = li.select_one("div.col_total, div.col_points, div.col_pts")
         speed_el = li.select_one("div.col_speed")
         wind_el = li.select_one("div.col_wind")
+        wcomp_el = li.select_one("div.col_wcomp, div.col_wind_comp")
         gate_el = li.select_one("div.col_gate")
+        gcomp_el = li.select_one("div.col_gcomp, div.col_gate_comp")
         status_el = li.select_one("div.col_status")
 
         dist_val = _to_float(dist_el.get_text(" ", strip=True) if dist_el else None)
+        dpts_val = _to_float(dpts_el.get_text(" ", strip=True) if dpts_el else None)
         pts_val = _to_float(pts_el.get_text(" ", strip=True) if pts_el else None)
         speed_val = _to_float(speed_el.get_text(" ", strip=True) if speed_el else None)
         wind_val = _to_float(wind_el.get_text(" ", strip=True) if wind_el else None)
+        wcomp_val = _to_float(wcomp_el.get_text(" ", strip=True) if wcomp_el else None)
         gate_val = _extract_gate(gate_el.get_text(" ", strip=True) if gate_el else None)
+        gcomp_val = _to_float(gcomp_el.get_text(" ", strip=True) if gcomp_el else None)
 
         jumps: List[Dict[str, Any]] = []
-        if any(v is not None for v in (dist_val, pts_val, speed_val, wind_val, gate_val)):
+        if any(v is not None for v in (dist_val, dpts_val, pts_val, speed_val, wind_val, wcomp_val, gate_val, gcomp_val)):
             jumps.append({
                 "round": default_round,
                 "distance": dist_val,
+                "distance_points": dpts_val,
                 "points": pts_val,
                 "rank": rank,
                 "speed": speed_val,
                 "wind": wind_val,
-                "wind_comp": None,
+                "wind_comp": wcomp_val,
                 "gate": gate_val,
-                "gate_comp": None,
+                "gate_comp": gcomp_val,
             })
 
         status_val = _normalize_entry_status(
