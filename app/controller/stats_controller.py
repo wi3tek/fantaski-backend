@@ -433,6 +433,7 @@ async def refresh_single_session(
         session["scrape_status"] = "OK"
         if has_results:
             session["auto_refresh_exhausted"] = True
+            session["live_finished_at"] = session.get("live_finished_at") or session["last_checked"]
 
         await db["sessions"].replace_one({"_id": session_id}, session, upsert=True)
         if has_results:
@@ -1654,7 +1655,10 @@ async def finish_live_results_endpoint(
 ):
     """Ręcznie kończy sesję LIVE, zapisuje wyniki jeśli ich jeszcze nie ma i przełącza LIVE na oczekiwanie na kolejną sesję."""
     db = request.app.database
-    return await finish_live_session_manually(db, session_id=session_id, codex_override=codex_override)
+    try:
+        return await finish_live_session_manually(db, session_id=session_id, codex_override=codex_override)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 # Dodaj na górze pliku, jeśli brakuje

@@ -1005,6 +1005,7 @@ async def run_auto_refresh_cycle(
                         if is_valid:
                             candidate_doc["results_status"] = "PROVISIONAL"
                             candidate_doc["results_first_seen_at"] = now_utc
+                            candidate_doc["live_finished_at"] = session.get("live_finished_at") or now_utc
                             candidate_doc["auto_refresh_exhausted"] = False
                             candidate_doc.pop("review_reason", None)
                             candidate_doc.pop("anomaly_flags", None)
@@ -1076,6 +1077,7 @@ async def run_auto_refresh_cycle(
                         candidate_doc["results_status"] = "OFFICIAL"
                         candidate_doc["results_source"] = "FIS_VERIFIED"
                         candidate_doc["results_verified_at"] = now_utc
+                        candidate_doc["live_finished_at"] = session.get("live_finished_at") or now_utc
                         candidate_doc["auto_refresh_exhausted"] = True
                         new_checksum = generate_full_checksum(candidate_doc)
                         candidate_doc["checksum"] = new_checksum

@@ -43,6 +43,7 @@ _CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
 def _clear_live_status_cache_hook(cache_tier: Optional[str] = None) -> None:
     if cache_tier is None or cache_tier in {"short", "medium"}:
         _LIVE_STATUS_CACHE.clear()
+        _get_live_cache().clear()
 
 
 register_cache_clear_hook(_clear_live_status_cache_hook)
@@ -720,7 +721,10 @@ async def find_active_or_next_live_session(
                 win_start = start_dt - datetime.timedelta(hours=3)
                 win_end = start_dt + datetime.timedelta(hours=3)
                 is_finished_live = bool(doc.get("live_finished_at"))
-                if not is_finished_live and win_start <= now_pl <= win_end and _normalize_codex(doc.get("codex")):
+                raw_res_status = str(doc.get("results_status") or "").strip().upper()
+                has_saved_results = bool((doc.get("results_data") or {}).get("results"))
+                is_training_done = is_finished_live or raw_res_status == "OFFICIAL" or has_saved_results
+                if not is_training_done and win_start <= now_pl <= win_end and _normalize_codex(doc.get("codex")):
                     training_in_window.append((abs((start_dt - now_pl).total_seconds()), doc))
 
         if active_hits:
@@ -953,17 +957,92 @@ def _normalize_entry_status(raw_status: Any, has_score: bool) -> str:
     return text[:16]
 
 
+def _is_tcs_ko_jump_context(session_doc: Optional[Dict[str, Any]], round_code: Optional[str]) -> bool:
+    """
+    Zwraca True, gdy bieżąca runda podlega kolejności skoków systemu KO (TCS: #26 vs #25 -> #50 vs #1),
+    czyli indywidualny konkurs główny 1. serii lub seria próbna w trakcie Turnieju Czterech Skoczni.
+    """
+    if not session_doc:
+        return False
+    cat = str(session_doc.get("category_code") or "WC").strip().upper()
+    if cat not in {"", "WC"}:
+        return False
+    comp_type = str(session_doc.get("type") or "").strip().upper()
+    if comp_type in {"TEAM", "MIXED", "MIXED_TEAM", "SUPER_TEAM"}:
+        return False
+    title_low = str(session_doc.get("title") or "").strip().lower()
+    if any(tok in title_low for tok in ("team", "mixed", "duet", "drużyn")):
+        return False
+    stype = _normalize_session_type(session_doc)
+    if stype in {"QUA", "QUALIFICATION"}:
+        return False
+    rc_low = str(round_code or "").strip().lower()
+    if rc_low in {"q", "q1", "qua", "qualification", "r2", "2", "r3", "3", "r4", "4"}:
+        return False
+    t_tag, _ = detect_tournament_info(
+        session_doc.get("event_place"),
+        session_doc.get("date"),
+        cat or "WC",
+        session_doc.get("season"),
+    )
+    if t_tag != "TCS":
+        return False
+    return stype in {"COMPETITION", "TRIAL", ""} or rc_low in {"r1", "1", "tr", "trial"}
+
+
+def _canonical_tcs_ko_slot(bib: int) -> int:
+    """Zwraca oficjalny numer startowy w kolejności skoków KO dla numeru Bib (1..50)."""
+    if bib >= 26:
+        return 2 * (bib - 25) - 1
+    return 2 * (26 - bib)
+
+
+def _build_start_order_maps(
+    startlist_jumpers: List[Dict[str, Any]],
+    session_doc: Optional[Dict[str, Any]],
+    round_code: Optional[str],
+) -> Tuple[Dict[int, int], Dict[str, int]]:
+    bibs: List[int] = []
+    for j in startlist_jumpers:
+        b = _to_int(_first_of(j, "bib", "bibno", "bib_no", "startno", "start_no"))
+        if b is not None:
+            bibs.append(b)
+
+    use_canonical_ko = False
+    if (
+        len(bibs) >= 26
+        and max(bibs) <= 50
+        and min(bibs) >= 1
+        and all(bibs[i] < bibs[i + 1] for i in range(len(bibs) - 1))
+        and _is_tcs_ko_jump_context(session_doc, round_code)
+    ):
+        use_canonical_ko = True
+
+    bib_map: Dict[int, int] = {}
+    fis_map: Dict[str, int] = {}
+    for idx, j in enumerate(startlist_jumpers, start=1):
+        b = _to_int(_first_of(j, "bib", "bibno", "bib_no", "startno", "start_no"))
+        fc = _extract_fis_code(j)
+        slot = _canonical_tcs_ko_slot(b) if (use_canonical_ko and b is not None) else idx
+        if b is not None and b not in bib_map:
+            bib_map[b] = slot
+        if fc and fc not in fis_map:
+            fis_map[fc] = slot
+    return bib_map, fis_map
+
+
 def _sort_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     def _key(e: Dict[str, Any]) -> Tuple[int, int, float, int]:
         rank = e.get("rank")
         status_up = str(e.get("status") or "").upper()
+        order_key = e.get("start_order") or e.get("bib") or 9999
         if status_up in {"DSQ", "DNS", "DNF"}:
-            return (3, 9999, 0.0, e.get("bib") or 9999)
+            return (3, 9999, 0.0, order_key)
         if isinstance(rank, int) and rank > 0:
-            return (0, rank, -(e.get("total_points") or 0.0), e.get("bib") or 9999)
+            return (0, rank, -(e.get("total_points") or 0.0), order_key)
         if e.get("total_points") is not None:
-            return (1, 9999, -(e.get("total_points") or 0.0), e.get("bib") or 9999)
-        return (2, 9999, 0.0, e.get("bib") or 9999)
+            return (1, 9999, -(e.get("total_points") or 0.0), order_key)
+        return (2, 9999, 0.0, order_key)
 
     return sorted(entries, key=_key)
 
@@ -1110,9 +1189,10 @@ def _parse_primary_json(
 
     is_competition = _is_competition_context(session_doc, round_code, raceinfo)
     default_round = _to_int(runno) or round_code or 1
+    bib_start_order, fis_start_order = _build_start_order_maps(startlist_jumpers, session_doc, round_code)
 
     entries: List[Dict[str, Any]] = []
-    for row in result_rows:
+    for row_idx, row in enumerate(result_rows, start=1):
         bib = _to_int(_first_of(row, "bib", "bibno", "bib_no", "startno", "start_no"))
         fis_code = _extract_fis_code(row)
         sl_ref = (
@@ -1150,10 +1230,16 @@ def _parse_primary_json(
             has_score=(total_points is not None or bool(jumps)),
         )
         comp_pts = _compute_competition_points(rank, is_competition, is_team, raceinfo.get("discipline"))
+        start_order = (
+            (fis_start_order.get(str(fis_code)) if fis_code else None)
+            or (bib_start_order.get(bib) if bib is not None else None)
+            or row_idx
+        )
 
         entries.append({
             "rank": rank,
             "bib": bib,
+            "start_order": start_order,
             "fis_code": fis_code,
             "name": name,
             "country": country,
@@ -1167,7 +1253,7 @@ def _parse_primary_json(
     # Dołącz brakujących zawodników z listy startowej (Ci którzy jeszcze nie skoczyli -> na dole bez pozycji)
     seen_entry_fis = {str(e["fis_code"]) for e in entries if e.get("fis_code")}
     seen_entry_bib = {e["bib"] for e in entries if isinstance(e.get("bib"), int)}
-    for sj in startlist_jumpers:
+    for sl_idx, sj in enumerate(startlist_jumpers, start=1):
         s_bib = _to_int(_first_of(sj, "bib", "bibno", "bib_no", "startno", "start_no"))
         s_fis = _extract_fis_code(sj)
         if (s_fis and str(s_fis) in seen_entry_fis) or (s_bib is not None and s_bib in seen_entry_bib):
@@ -1188,9 +1274,15 @@ def _parse_primary_json(
             seen_entry_fis.add(str(s_fis))
         if s_bib is not None:
             seen_entry_bib.add(s_bib)
+        s_order = (
+            (fis_start_order.get(str(s_fis)) if s_fis else None)
+            or (bib_start_order.get(s_bib) if s_bib is not None else None)
+            or sl_idx
+        )
         entries.append({
             "rank": None,
             "bib": s_bib,
+            "start_order": s_order,
             "fis_code": s_fis,
             "name": s_name,
             "country": s_country,
@@ -1260,6 +1352,21 @@ def _parse_primary_json(
         )
         if has_stale_jump:
             current_jumper = None
+
+    if not has_session_jumps and entries:
+        first_scheduled = entries[0]
+        if next_jumper is None or (
+            _is_tcs_ko_jump_context(session_doc, round_code)
+            and next_jumper.get("bib") == 1
+            and first_scheduled.get("bib") not in {None, 1}
+        ):
+            next_jumper = _sanitize_for_output({
+                "bib": first_scheduled.get("bib"),
+                "fis_code": first_scheduled.get("fis_code"),
+                "name": first_scheduled.get("name"),
+                "country": first_scheduled.get("country"),
+                "price": first_scheduled.get("price"),
+            })
 
     raw_to_beat = _first_of(data, "to_beat", "tobeat", "toBeat")
     to_beat = _to_float(raw_to_beat.get("distance") if isinstance(raw_to_beat, dict) else raw_to_beat)
@@ -1692,6 +1799,97 @@ async def _fetch_event_sessions_for_live(
     return out
 
 
+def evaluate_live_finish_eligibility(
+    snapshot: Optional[Dict[str, Any]],
+    session_doc: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Rygorystyczna walidacja przed zakończeniem sesji LIVE:
+    - musi istnieć lista startowa zawodników (`entries`),
+    - sesja musi się już rozpocząć (nie przed godziną startu i musi mieć oddane skoki),
+    - wszyscy zawodnicy z listy aktywnej w bieżącej fazie muszą mieć ukończone skoki.
+    """
+    if not isinstance(snapshot, dict) or snapshot.get("enabled") is False:
+        return False, "Moduł LIVE jest wyłączony lub brak aktywnego podglądu."
+
+    entries = snapshot.get("entries")
+    if not isinstance(entries, list) or len(entries) == 0:
+        return False, "Nie można zakończyć sesji, która nie ma listy zawodników."
+
+    has_jumps = bool(snapshot.get("has_session_jumps")) or any(
+        (isinstance(e, dict) and (
+            e.get("total_points") is not None
+            or any(
+                isinstance(j, dict) and (j.get("distance") is not None or j.get("points") is not None)
+                for j in (e.get("jumps") or [])
+            )
+        ))
+        for e in entries
+    )
+
+    if not has_jumps:
+        start_dt = parse_session_start_dt(session_doc) if session_doc else None
+        now_pl = datetime.datetime.now(WARSAW_TZ)
+        if start_dt and now_pl < start_dt:
+            return False, "Nie można zakończyć sesji przed jej rozpoczęciem."
+        return False, "Nie można zakończyć sesji przed rozpoczęciem skoków."
+
+    state = str(snapshot.get("state") or "").strip().upper()
+    round_code = str(snapshot.get("round_code") or "").strip().lower()
+    status_label_low = str(snapshot.get("status_label") or "").strip().lower()
+
+    is_explicit_finish = (
+        state == "FINISHED"
+        or round_code in {"official", "final"}
+        or any(tok in status_label_low for tok in _COMPLETED_ONLY_TOKENS)
+    )
+
+    # Dla zawodów dwuseryjnych (COMPETITION), dopóki nie są oficjalnie zakończone:
+    stype = _normalize_session_type(session_doc) if session_doc else ""
+    is_two_round_comp = (
+        not is_explicit_finish
+        and stype == "COMPETITION"
+        and _is_competition_context(session_doc, round_code, snapshot.get("raceinfo") or {})
+    )
+    if is_two_round_comp:
+        if round_code in {"r1", "1"}:
+            return False, "Nie można zakończyć konkursu przed zakończeniem 2. serii."
+        if round_code in {"r2", "2"}:
+            if len(entries) <= 35:
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    status_up = str(entry.get("status") or "").strip().upper()
+                    jumps = entry.get("jumps") if isinstance(entry.get("jumps"), list) else []
+                    if status_up not in _UNSCORED_FINAL_STATUSES and len(jumps) < 2:
+                        return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
+            else:
+                finalists = [
+                    e for e in entries
+                    if isinstance(e, dict) and (
+                        (isinstance(e.get("rank"), int) and e["rank"] <= 30)
+                        or (isinstance(e.get("jumps"), list) and len(e["jumps"]) >= 2)
+                    )
+                ]
+                if len(finalists) < min(30, len(entries)):
+                    return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
+                for entry in finalists:
+                    status_up = str(entry.get("status") or "").strip().upper()
+                    jumps = entry.get("jumps") if isinstance(entry.get("jumps"), list) else []
+                    if status_up not in _UNSCORED_FINAL_STATUSES and len(jumps) < 2:
+                        return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
+            return True, None
+
+    if not is_explicit_finish and snapshot.get("next_jumper") is not None:
+        return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
+
+    for entry in entries:
+        if not isinstance(entry, dict) or not _is_entry_completed(entry):
+            return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
+
+    return True, None
+
+
 async def get_live_results_snapshot(
     db,
     session_id: Optional[str] = None,
@@ -1702,7 +1900,10 @@ async def get_live_results_snapshot(
     Nigdy nie zwraca źródłowych URL-i. Chroni źródło przez TTLCache + single-flight asyncio.Lock per codex.
     """
     if not settings.LIVE_ENABLED:
-        return _empty_snapshot(enabled=False, state="IDLE", source_used="none")
+        empty_disabled = _empty_snapshot(enabled=False, state="IDLE", source_used="none")
+        empty_disabled["can_finish"] = False
+        empty_disabled["finish_block_reason"] = "Moduł LIVE jest wyłączony."
+        return empty_disabled
 
     selection = await find_active_or_next_live_session(
         db=db,
@@ -1723,6 +1924,9 @@ async def get_live_results_snapshot(
         )
         empty["available_sessions"] = available_sessions
         empty["session_summary"] = await _resolve_session_display_summary(db, selected_session)
+        can_fin, block_msg = evaluate_live_finish_eligibility(empty, selected_session)
+        empty["can_finish"] = can_fin
+        empty["finish_block_reason"] = block_msg
         return empty
 
     cache = _get_live_cache()
@@ -1733,6 +1937,9 @@ async def get_live_results_snapshot(
         out["session_summary"] = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
         )
+        can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
+        out["can_finish"] = can_fin
+        out["finish_block_reason"] = block_msg
         return out
 
     lock = _get_codex_lock(codex)
@@ -1744,6 +1951,9 @@ async def get_live_results_snapshot(
             out["session_summary"] = await _resolve_session_display_summary(
                 db, selected_session, round_code=out.get("round_code")
             )
+            can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
+            out["can_finish"] = can_fin
+            out["finish_block_reason"] = block_msg
             return out
         snapshot = await _fetch_live_snapshot_uncached(db, codex, selected_session)
         cache[codex] = snapshot
@@ -1752,6 +1962,9 @@ async def get_live_results_snapshot(
         out["session_summary"] = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
         )
+        can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
+        out["can_finish"] = can_fin
+        out["finish_block_reason"] = block_msg
         return out
 
 
@@ -2371,6 +2584,10 @@ async def finish_live_session_manually(
         session_id=str(target_id),
         codex_override=codex_override,
     )
+    eligible, block_reason = evaluate_live_finish_eligibility(snapshot, existing_doc)
+    if not eligible:
+        raise ValueError(block_reason or "Nie można teraz zakończyć tej sesji LIVE.")
+
     converted_results = _convert_live_entries_to_session_results(
         snapshot.get("entries") or [],
         existing_doc,

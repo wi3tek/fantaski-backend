@@ -1,7 +1,11 @@
 import asyncio
 import unittest
 
-from app.services.scrapers.live_results_service import _resolve_session_display_summary
+from app.services.scrapers.live_results_service import (
+    _parse_primary_json,
+    _resolve_session_display_summary,
+    evaluate_live_finish_eligibility,
+)
 
 
 class _FakeCursor:
@@ -159,6 +163,112 @@ class LiveResolverTests(unittest.TestCase):
             summary["documents"],
             [{"type": "Start List", "url": "https://medias1.fis-ski.com/pdf/startlist.pdf"}],
         )
+
+    def test_tcs_ko_startlist_orders_bib26_first_and_bib1_last(self):
+        session_doc = {
+            "_id": "7830_22",
+            "event_place": "Oberstdorf",
+            "event_country": "GER",
+            "category_code": "WC",
+            "session_type": "COMPETITION",
+            "type": "IND",
+            "season": "2027",
+            "date": "2026-12-29",
+            "time": "16:30",
+        }
+        payload = {
+            "data": {
+                "status": {"round": "tr", "label": "Trial Round"},
+                "startlist": {
+                    "runno": 1,
+                    "jumpers": [
+                        {"bib": b, "fis_code": 1000 + b, "name": f"JUMPER {b}", "nsa": "NOR"}
+                        for b in range(1, 51)
+                    ],
+                },
+                "next": {"bib": 1, "fis_code": 1001, "name": "LINDVIK Marius", "nsa": "NOR"},
+                "results": [],
+            }
+        }
+        parsed = _parse_primary_json(payload, "328", {}, {}, session_doc)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["entries"][0]["bib"], 26)
+        self.assertEqual(parsed["entries"][1]["bib"], 25)
+        self.assertEqual(parsed["entries"][-1]["bib"], 1)
+        self.assertEqual(parsed["next_jumper"]["bib"], 26)
+
+    def test_finish_eligibility_blocks_empty_before_start_and_partial(self):
+        sess = {
+            "_id": "7830_22",
+            "session_type": "TRIAL",
+            "date": "2099-12-29",
+            "time": "16:30",
+        }
+        # 1. Brak listy zawodników
+        ok, _ = evaluate_live_finish_eligibility({"enabled": True, "entries": []}, sess)
+        self.assertFalse(ok)
+
+        # 2. Lista jest, ale nikt jeszcze nie skoczył / przed startem
+        ok, _ = evaluate_live_finish_eligibility(
+            {
+                "enabled": True,
+                "state": "STARTING_SOON",
+                "has_session_jumps": False,
+                "entries": [{"bib": 26, "name": "A", "jumps": [], "total_points": None}],
+            },
+            sess,
+        )
+        self.assertFalse(ok)
+
+        # 3. Nie wszyscy ukończyli skoki
+        ok, _ = evaluate_live_finish_eligibility(
+            {
+                "enabled": True,
+                "state": "LIVE",
+                "has_session_jumps": True,
+                "next_jumper": {"bib": 25},
+                "entries": [
+                    {"bib": 26, "name": "A", "jumps": [{"distance": 130.0, "points": 120.0}], "total_points": 120.0},
+                    {"bib": 25, "name": "B", "jumps": [], "total_points": None},
+                ],
+            },
+            sess,
+        )
+        self.assertFalse(ok)
+
+        # 4. Konkurs 2-seryjny po samej 1. serii
+        comp_sess = {"_id": "comp1", "session_type": "COMPETITION", "type": "IND", "date": "2026-12-29"}
+        ok, _ = evaluate_live_finish_eligibility(
+            {
+                "enabled": True,
+                "state": "LIVE",
+                "round_code": "r1",
+                "has_session_jumps": True,
+                "entries": [
+                    {"bib": 26, "rank": 1, "name": "A", "jumps": [{"distance": 135.0, "points": 140.0}], "total_points": 140.0},
+                ],
+            },
+            comp_sess,
+        )
+        self.assertFalse(ok)
+
+        # 5. Wszyscy na liście oddali skoki (seria próbna / trening)
+        ok, msg = evaluate_live_finish_eligibility(
+            {
+                "enabled": True,
+                "state": "LIVE",
+                "round_code": "tr",
+                "has_session_jumps": True,
+                "next_jumper": None,
+                "entries": [
+                    {"bib": 26, "rank": 1, "name": "A", "jumps": [{"distance": 130.0, "points": 120.0}], "total_points": 120.0},
+                    {"bib": 25, "rank": None, "status": "DNS", "name": "B", "jumps": [], "total_points": None},
+                ],
+            },
+            sess,
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(msg)
 
 
 if __name__ == "__main__":

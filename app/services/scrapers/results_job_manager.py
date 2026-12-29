@@ -471,6 +471,8 @@ async def save_scraped_events_to_db(
             current_hash = generate_full_checksum(session)
             session["checksum"] = current_hash
             session["last_checked"] = now_utc
+            if has_athletes:
+                session["live_finished_at"] = session.get("live_finished_at") or now_utc
 
             existing_session = await sessions_col.find_one({"_id": session_composite_id})
             if not existing_session and race_id:
@@ -731,6 +733,11 @@ async def save_scraped_events_to_db(
             for fc, doc in athlete_ops_dict.items()
         ]
         await ath_col.bulk_write(ath_ops, ordered=False)
+
+    if (stats["inserted"] + stats["saved_direct"] + stats["recovered_missing"]) > 0:
+        from app.infrastructure.cache import clear_cache
+        clear_cache("short")
+        clear_cache("medium")
 
     return stats
 
@@ -1154,12 +1161,15 @@ class ResultsScraperJobManager:
                 # Sukces lub formalne odwołanie przez jury FIS
                 results_data = completed.get("results_data")
                 is_canc = bool(completed.get("is_cancelled"))
+                has_res_rows = bool((results_data or {}).get("results"))
                 update_fields: Dict[str, Any] = {
                     "results_data": results_data,
                     "is_cancelled": is_canc,
                     "scrape_status": "OK",
                     "last_checked": now_utc,
                 }
+                if has_res_rows:
+                    update_fields["live_finished_at"] = doc.get("live_finished_at") or now_utc
                 if completed.get("hillSize"):
                     update_fields["hillSize"] = completed["hillSize"]
                     update_fields["hill_size_unit"] = completed.get("hill_size_unit") or "HS"
@@ -1243,6 +1253,11 @@ class ResultsScraperJobManager:
                     for fc, d in athlete_ops_dict.items()
                 ]
                 await db["athletes"].bulk_write(ath_ops, ordered=False)
+
+            if self.recovered_missing > 0:
+                from app.infrastructure.cache import clear_cache
+                clear_cache("short")
+                clear_cache("medium")
 
             with self._lock:
                 self.finished_at = datetime.datetime.now()
