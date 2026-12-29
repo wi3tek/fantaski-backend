@@ -3,6 +3,9 @@ import unittest
 
 from app.services.scrapers.live_results_service import (
     _confront_primary_and_fallback,
+    _extract_trial_time_from_fis_html,
+    _is_competition_context,
+    _is_probe_worthy_snapshot,
     _merge_r1_and_r2_entries,
     _parse_fallback_html_results,
     _parse_primary_json,
@@ -364,6 +367,76 @@ class LiveResolverTests(unittest.TestCase):
         self.assertEqual(target["_id"], "7830_22_TRIAL")
         self.assertEqual(target["session_type"], "TRIAL")
         self.assertEqual(target["event_id"], "1234")
+
+    def test_trial_round_on_competition_codex_uses_note_points_and_comp_awards_wc_live(self):
+        comp_sess = {
+            "_id": "7830_22",
+            "session_type": "COMPETITION",
+            "type": "IND",
+            "date": "2026-12-29",
+            "time": "16:30",
+        }
+        self.assertFalse(_is_competition_context(comp_sess, "tr", {}))
+        self.assertTrue(_is_competition_context(comp_sess, "r1", {}))
+
+        trial_snap = {
+            "source_used": "fallback",
+            "state": "LIVE",
+            "round_code": "tr",
+            "has_session_jumps": True,
+            "entries": [{"bib": 26, "name": "TOMASIAK Kacper", "total_points": 82.4}],
+        }
+        self.assertTrue(_is_probe_worthy_snapshot(trial_snap))
+
+        mid_comp = _parse_primary_json(
+            {
+                "data": {
+                    "status": {"round": "r1", "label": "1st Round"},
+                    "results": [
+                        {"bib": 26, "name": "TOMASIAK Kacper", "nsa": "POL", "total": 144.2},
+                        {"bib": 20, "name": "PREVC Domen", "nsa": "SLO", "total": 141.0},
+                    ],
+                }
+            },
+            "22",
+            {},
+            {},
+            comp_sess,
+        )
+        self.assertEqual(mid_comp["entries"][0]["competition_points"], 100)
+        self.assertEqual(mid_comp["entries"][1]["competition_points"], 80)
+
+    def test_extract_trial_time_and_fallback_table_confrontation(self):
+        fis_html = """
+        <div class="table-row">
+          <div>Trial Round</div>
+          <div class="timezone-date" data-date="2026-12-29"></div>
+          <div class="timezone-time" data-time="15:15" data-timezone="Europe/Berlin">15:15</div>
+        </div>
+        """
+        trial = _extract_trial_time_from_fis_html(fis_html, fallback_date="2026-12-29")
+        self.assertEqual(trial, {"trial_date": "2026-12-29", "trial_time": "15:15"})
+
+        pda_html = """
+        <h1>OBERSTDORF (GER) - Trial Round</h1>
+        <table>
+          <tr><th>Rk</th><th>Bib</th><th>Name</th><th>NSA</th><th>Dist</th><th>Total Pts</th><th>Diff</th></tr>
+          <tr><td>1</td><td>26</td><td>TOMASIAK Kacper</td><td>POL</td><td>135.5</td><td>86.4</td><td>0.0</td></tr>
+          <tr><td>2</td><td>20</td><td>PREVC Domen</td><td>SLO</td><td>133.0</td><td>82.1</td><td>-4.3</td></tr>
+        </table>
+        """
+        fb_entries = _parse_fallback_html_results(pda_html, {}, {}, False, False, "tr")
+        self.assertEqual(len(fb_entries), 2)
+        self.assertEqual(fb_entries[0]["jumps"][0]["distance"], 135.5)
+        self.assertEqual(fb_entries[0]["total_points"], 86.4)
+
+        chosen = _confront_primary_and_fallback(
+            {"state": "STARTING_SOON", "has_session_jumps": False, "entries": [{"bib": 26}], "messages": ["Gate 12"]},
+            {"state": "LIVE", "has_session_jumps": True, "entries": fb_entries, "round_code": "tr"},
+        )
+        self.assertEqual(chosen["state"], "LIVE")
+        self.assertEqual(chosen["round_code"], "tr")
+        self.assertEqual(chosen["messages"], ["Gate 12"])
 
 
 if __name__ == "__main__":

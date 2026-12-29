@@ -28,6 +28,7 @@ from app.services.competition_metadata import (
     resolve_hill_from_db,
 )
 from app.services.hill_service import normalize_hill_type, normalize_place_name
+from app.services.scrapers.event_scraper import parse_fis_datetime_to_warsaw
 from app.services.scrapers.schedule_window import WARSAW_TZ, parse_session_start_dt, parse_utc_datetime
 
 logger = logging.getLogger(__name__)
@@ -38,12 +39,14 @@ _LIVE_CACHE_TTL_CONFIGURED: int = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 
 _LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=4, ttl=15)
 _R1_ENTRIES_CACHE: TTLCache = TTLCache(maxsize=64, ttl=6 * 3600)
 _ATHLETE_BY_FIS_CACHE: TTLCache = TTLCache(maxsize=2, ttl=6 * 3600)
+_FIS_SCHEDULE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=600)
 _CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
 
 
 def _clear_live_status_cache_hook(cache_tier: Optional[str] = None) -> None:
     if cache_tier is None or cache_tier in {"short", "medium"}:
         _LIVE_STATUS_CACHE.clear()
+        _FIS_SCHEDULE_CACHE.clear()
         _get_live_cache().clear()
 
 
@@ -51,6 +54,7 @@ register_cache_clear_hook(_clear_live_status_cache_hook)
 
 _PRIMARY_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
 _FALLBACK_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
+_FIS_SCHEDULE_TIMEOUT = httpx.Timeout(connect=2.5, read=4.5, write=2.5, pool=2.5)
 
 _ACTIVE_SESSION_TYPES = {"QUA", "QUALIFICATION", "COMPETITION"}
 _TRAINING_SESSION_TYPES = {"TRAINING", "TRIAL"}
@@ -273,18 +277,18 @@ def _normalize_session_type(doc: Dict[str, Any]) -> str:
 
 
 def _is_competition_context(session_doc: Optional[Dict[str, Any]], round_code: Optional[str], raceinfo: Dict[str, Any]) -> bool:
-    if session_doc:
-        stype = _normalize_session_type(session_doc)
-        if stype == "COMPETITION":
-            return True
-        if stype in {"QUA", "QUALIFICATION", "TRAINING", "TRIAL"}:
-            return False
     rc = str(round_code or "").strip().lower()
     if rc in {"t1", "t2", "t3", "t4", "tr", "trial", "q", "q1", "qua", "qualification"}:
         return False
     disc = str(raceinfo.get("discipline") or "").strip().lower()
     if "qualif" in disc or "training" in disc or "trial" in disc:
         return False
+    if session_doc:
+        stype = _normalize_session_type(session_doc)
+        if stype == "COMPETITION":
+            return True
+        if stype in {"QUA", "QUALIFICATION", "TRAINING", "TRIAL"}:
+            return False
     if rc in {"r1", "r2", "r3", "r4", "1", "2", "3", "4", "final", "official"}:
         return True
     return False
@@ -654,6 +658,77 @@ async def _resolve_session_display_summary(
     return summary
 
 
+def _extract_trial_time_from_fis_html(
+    html_text: str,
+    fallback_date: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    """Wyciąga planowaną godzinę Serii Próbnej (Trial Round) ze strony harmonogramu FIS (czas Europe/Warsaw)."""
+    raw = str(html_text or "").strip()
+    if not raw:
+        return None
+    soup = BeautifulSoup(raw, "html.parser")
+    candidates = soup.select("div.table-row, tr, li, div.g-row, div.program-row")
+    if not candidates:
+        candidates = soup.find_all(["div", "p"])
+
+    for row in candidates:
+        row_text = re.sub(r"\s+", " ", row.get_text(" ", strip=True))
+        if not row_text or len(row_text) > 260:
+            continue
+        low = row_text.lower()
+        if "trial" not in low:
+            continue
+        if any(skip in low for skip in ("start list", "pdf", ".pdf", "media stats")) and "round" not in low:
+            continue
+
+        date_div = row.find(attrs={"data-date": True}) or row.select_one("div.timezone-date")
+        time_div = row.find(attrs={"data-time": True}) or row.select_one("div.timezone-time")
+        if time_div or date_div:
+            pl_date, pl_time = parse_fis_datetime_to_warsaw(date_div, time_div)
+            if pl_time and re.match(r"^\d{1,2}:\d{2}$", str(pl_time).strip()):
+                hh_i, mm_i = map(int, str(pl_time).strip().split(":"))
+                return {
+                    "trial_date": str(pl_date or fallback_date or "")[:10],
+                    "trial_time": f"{hh_i:02d}:{mm_i:02d}",
+                }
+
+        m_time = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", row_text)
+        if m_time:
+            hh_i, mm_i = int(m_time.group(1)), int(m_time.group(2))
+            return {
+                "trial_date": str(fallback_date or "")[:10],
+                "trial_time": f"{hh_i:02d}:{mm_i:02d}",
+            }
+
+    return None
+
+
+async def _get_fis_trial_schedule_info(
+    race_url: Optional[str],
+    fallback_date: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    clean_url = str(race_url or "").strip()
+    if not clean_url or not clean_url.startswith(("https://", "http://")):
+        return None
+    cache_key = f"{clean_url}|{fallback_date or ''}"
+    if cache_key in _FIS_SCHEDULE_CACHE:
+        cached_val = _FIS_SCHEDULE_CACHE[cache_key]
+        return dict(cached_val) if cached_val else None
+
+    result: Optional[Dict[str, str]] = None
+    try:
+        async with httpx.AsyncClient(headers=DEFAULT_HEADERS, follow_redirects=True) as client:
+            resp = await client.get(clean_url, timeout=_FIS_SCHEDULE_TIMEOUT)
+            if resp.status_code == 200 and resp.text:
+                result = _extract_trial_time_from_fis_html(resp.text, fallback_date=fallback_date)
+    except Exception as exc:
+        logger.debug("FIS trial schedule lookup error: %s", type(exc).__name__)
+        result = None
+
+    _FIS_SCHEDULE_CACHE[cache_key] = result or {}
+    return dict(result) if result else None
+
+
 async def find_active_or_next_live_session(
     db,
     session_id: Optional[str] = None,
@@ -662,8 +737,8 @@ async def find_active_or_next_live_session(
     """
     Dynamicznie wybiera aktywną lub najbliższą sesję LIVE z bazy:
     - okno aktywne [start-60min, start+3h] w strefie Europe/Warsaw dla QUA / COMPETITION
-    - okno miękkie: 60–180 min przed startem ([start-3h, start-60min)) lub dzień z TRAINING/TRIAL/QUA
-    - next_session: najbliższa przyszła sesja QUA / COMPETITION na dziś lub jutro
+    - okno miękkie [start-4h, start-60min) (soft_pre_session) lub dzień z TRAINING/TRIAL/QUA
+    - next_session: najbliższa przyszła sesja QUA / COMPETITION na dziś lub najbliższe dni
     """
     now_pl = datetime.datetime.now(WARSAW_TZ)
     today_pl = now_pl.date()
@@ -674,6 +749,7 @@ async def find_active_or_next_live_session(
     next_session: Optional[Dict[str, Any]] = None
     selected_session: Optional[Dict[str, Any]] = None
     training_probe_session: Optional[Dict[str, Any]] = None
+    soft_pre_session: Optional[Dict[str, Any]] = None
     window_state = "none"
 
     if db is not None:
@@ -686,6 +762,7 @@ async def find_active_or_next_live_session(
         active_hits: List[Tuple[int, int, int, float, int, Dict[str, Any]]] = []
         future_hits: List[Tuple[datetime.datetime, Dict[str, Any]]] = []
         training_in_window: List[Tuple[float, Dict[str, Any]]] = []
+        soft_pre_hits: List[Tuple[float, int, Dict[str, Any]]] = []
         has_soft_pre = False
         has_today_training_or_qua = False
 
@@ -703,7 +780,7 @@ async def find_active_or_next_live_session(
             if stype in _ACTIVE_SESSION_TYPES:
                 win_start = start_dt - datetime.timedelta(minutes=60)
                 win_end = start_dt + datetime.timedelta(hours=3)
-                soft_start = start_dt - datetime.timedelta(hours=3)
+                soft_start = start_dt - datetime.timedelta(hours=4)
 
                 is_finished_live = bool(doc.get("live_finished_at"))
                 raw_res_status = str(doc.get("results_status") or "").strip().upper()
@@ -722,11 +799,17 @@ async def find_active_or_next_live_session(
                     active_hits.append((0, is_generic, no_codex, round(dist_sec / 60.0), -len(docs_list) + no_docs, doc))
                 elif not is_done and soft_start <= now_pl < win_start:
                     has_soft_pre = True
+                    if _normalize_codex(doc.get("codex")):
+                        is_generic = 1 if (
+                            _is_generic_tour_place(doc.get("event_place") or "")
+                            or _is_missing_event_country(doc.get("event_country"))
+                        ) else 0
+                        soft_pre_hits.append(((start_dt - now_pl).total_seconds(), is_generic, doc))
 
                 if start_dt > now_pl and not is_done:
                     future_hits.append((start_dt, doc))
             elif stype in _TRAINING_SESSION_TYPES:
-                win_start = start_dt - datetime.timedelta(hours=3)
+                win_start = start_dt - datetime.timedelta(hours=4)
                 win_end = start_dt + datetime.timedelta(hours=3)
                 is_finished_live = bool(doc.get("live_finished_at"))
                 raw_res_status = str(doc.get("results_status") or "").strip().upper()
@@ -747,6 +830,10 @@ async def find_active_or_next_live_session(
         if training_in_window:
             training_in_window.sort(key=lambda item: item[0])
             training_probe_session = training_in_window[0][1]
+
+        if soft_pre_hits:
+            soft_pre_hits.sort(key=lambda item: (item[0], item[1]))
+            soft_pre_session = soft_pre_hits[0][2]
 
         if future_hits:
             future_hits.sort(
@@ -792,6 +879,7 @@ async def find_active_or_next_live_session(
         "next_session": next_session,
         "selected_session": selected_session,
         "training_probe_session": training_probe_session,
+        "soft_pre_session": soft_pre_session,
         "codex": final_codex,
         "window_state": window_state,
     }
@@ -1515,6 +1603,31 @@ def _parse_fallback_status_xml(xml_text: str) -> Dict[str, Any]:
     return out
 
 
+def _extract_round_code_from_html(html_text: str) -> Optional[str]:
+    raw = str(html_text or "").strip()
+    if not raw:
+        return None
+    soup = BeautifulSoup(raw, "html.parser")
+    for sel in ("h1", "h2", "h3", ".event-title", ".race-title", ".round", ".status", "title"):
+        for el in soup.select(sel):
+            txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
+            if not txt:
+                continue
+            low = txt.lower()
+            if "trial" in low:
+                return "tr"
+            if "qualif" in low:
+                return "q"
+            m_tr = re.search(r"training\s*(\d)", low)
+            if m_tr:
+                return f"t{m_tr.group(1)}"
+            if "final" in low or "2nd round" in low or "round 2" in low:
+                return "r2"
+            if "1st round" in low or "round 1" in low:
+                return "r1"
+    return None
+
+
 def _parse_fallback_html_results(
     html_text: str,
     by_fis: Dict[str, Dict[str, Any]],
@@ -1618,27 +1731,77 @@ def _parse_fallback_html_results(
         })
 
     if not entries:
-        # Obsługa tabeli HTML (np. results-pda.htm z kolumnami Rk | Bib | Name | NSA | Total Pts | Diff)
+        # Obsługa tabeli HTML (np. results-pda.htm z dynamicznym mapowaniem nagłówków lub kolumnami Rk|Bib|Name|NSA|Pts)
+        header_map: Dict[str, int] = {}
         for tr_idx, tr in enumerate(soup.select("table tr"), start=1):
+            ths = tr.find_all("th")
+            if ths and not tr.find_all("td"):
+                for h_idx, th in enumerate(ths):
+                    h_low = re.sub(r"\s+", " ", th.get_text(" ", strip=True)).lower()
+                    if not h_low:
+                        continue
+                    if h_low in {"rk", "rank", "pos", "rk."}:
+                        header_map["rank"] = h_idx
+                    elif "bib" in h_low:
+                        header_map["bib"] = h_idx
+                    elif "name" in h_low or "athlete" in h_low:
+                        header_map["name"] = h_idx
+                    elif "nsa" in h_low or "nat" in h_low or "country" in h_low:
+                        header_map["nsa"] = h_idx
+                    elif "speed" in h_low or "km/h" in h_low:
+                        header_map["speed"] = h_idx
+                    elif "dist" in h_low and "pts" not in h_low:
+                        header_map["dist"] = h_idx
+                    elif "total" in h_low or h_low in {"pts", "points"}:
+                        header_map["pts"] = h_idx
+                continue
+
             tds = tr.find_all("td")
             if len(tds) < 3:
                 continue
             texts = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)) for td in tds]
-            rk_val = _to_int(texts[0])
-            bib_val = _to_int(texts[1])
-            name_val = texts[2]
+            rk_idx = header_map.get("rank", 0)
+            bib_idx = header_map.get("bib", 1)
+            name_idx = header_map.get("name", 2)
+            nsa_idx = header_map.get("nsa", 3)
+            pts_idx = header_map.get("pts", len(texts) - 2 if len(texts) >= 6 else 4)
+            dist_idx = header_map.get("dist")
+            speed_idx = header_map.get("speed")
+
+            rk_val = _to_int(texts[rk_idx]) if rk_idx < len(texts) else None
+            bib_val = _to_int(texts[bib_idx]) if bib_idx < len(texts) else None
+            name_val = texts[name_idx] if name_idx < len(texts) else ""
             if not name_val or name_val.lower() in {"name", "athlete", "competitor", "bib"}:
                 continue
-            nsa_text = texts[3].upper() if len(texts) > 3 else ""
+            nsa_text = texts[nsa_idx].upper() if nsa_idx < len(texts) else ""
             m_nsa = re.search(r"\b([A-Z]{3})\b", nsa_text)
             country_val = m_nsa.group(1) if m_nsa else nsa_text[:3]
-            pts_val = _to_float(texts[4]) if len(texts) > 4 else None
+            pts_val = _to_float(texts[pts_idx]) if pts_idx < len(texts) else None
+            dist_val = _to_float(texts[dist_idx]) if (dist_idx is not None and dist_idx < len(texts)) else None
+            speed_val = _to_float(texts[speed_idx]) if (speed_idx is not None and speed_idx < len(texts)) else None
+
             ath = _match_athlete(None, name_val, country_val, by_fis, by_name_country)
             fis_code = ath.get("fis_code") if ath else None
             if ath and ath.get("name"):
                 name_val = ath["name"]
             if ath and not country_val and ath.get("country"):
                 country_val = ath["country"]
+
+            default_rnd = _to_int(round_code) or round_code or 1
+            jumps_list: List[Dict[str, Any]] = []
+            if any(v is not None for v in (dist_val, pts_val, speed_val)):
+                jumps_list.append({
+                    "round": default_rnd,
+                    "distance": dist_val,
+                    "points": pts_val,
+                    "rank": rk_val,
+                    "speed": speed_val,
+                    "wind": None,
+                    "wind_comp": None,
+                    "gate": None,
+                    "gate_comp": None,
+                })
+
             entries.append({
                 "rank": rk_val,
                 "bib": bib_val,
@@ -1647,11 +1810,32 @@ def _parse_fallback_html_results(
                 "name": name_val,
                 "country": country_val,
                 "price": ath.get("price") if ath else None,
-                "jumps": [],
+                "jumps": jumps_list,
                 "total_points": pts_val,
                 "competition_points": _compute_competition_points(rk_val, is_competition, is_team, None),
-                "status": "OK" if pts_val is not None else "",
+                "status": "OK" if (pts_val is not None or dist_val is not None) else "",
             })
+
+    scored_fb = [
+        e for e in entries
+        if isinstance(e.get("total_points"), (int, float))
+        and str(e.get("status") or "").upper() not in {"DSQ", "DNS", "DNF"}
+    ]
+    if scored_fb:
+        scored_fb.sort(key=lambda e: (-float(e["total_points"]), e.get("bib") or 9999))
+        prev_fb: Optional[float] = None
+        cur_rk = 0
+        for idx, entry in enumerate(scored_fb, start=1):
+            pv = round(float(entry["total_points"]), 2)
+            if prev_fb is None or abs(pv - prev_fb) > 1e-6:
+                cur_rk = idx
+                prev_fb = pv
+            if not (isinstance(entry.get("rank"), int) and entry["rank"] > 0):
+                entry["rank"] = cur_rk
+            if is_competition and not entry.get("competition_points"):
+                entry["competition_points"] = _compute_competition_points(
+                    entry["rank"], is_competition, is_team, None
+                )
 
     return _sort_entries(entries)
 
@@ -1737,7 +1921,7 @@ async def _fetch_fallback_snapshot(
         "team": is_team,
         "judges": [],
     }
-    round_code = status_info.get("round_code")
+    round_code = status_info.get("round_code") or _extract_round_code_from_html(html_text)
     is_competition = _is_competition_context(session_doc, round_code, raceinfo)
 
     entries = _parse_fallback_html_results(
@@ -1953,6 +2137,21 @@ def _confront_primary_and_fallback(
         return primary
     p_entries = primary.get("entries") or []
     f_entries = fallback.get("entries") or []
+    p_has_jumps = bool(primary.get("has_session_jumps"))
+    f_has_jumps = bool(fallback.get("has_session_jumps"))
+
+    if (f_has_jumps and not p_has_jumps) or (
+        fallback.get("state") == "LIVE" and primary.get("state") != "LIVE" and f_entries
+    ):
+        chosen = copy.deepcopy(fallback)
+        if not chosen.get("messages") and primary.get("messages"):
+            chosen["messages"] = copy.deepcopy(primary["messages"])
+        if not chosen.get("next_jumper") and primary.get("next_jumper"):
+            chosen["next_jumper"] = copy.deepcopy(primary["next_jumper"])
+        if not chosen.get("round_code") and primary.get("round_code"):
+            chosen["round_code"] = primary["round_code"]
+        return chosen
+
     if not p_entries and f_entries:
         merged = copy.deepcopy(primary)
         merged["entries"] = copy.deepcopy(f_entries)
@@ -1973,7 +2172,12 @@ async def _fetch_live_snapshot_uncached(db, codex: str, session_doc: Optional[Di
     by_fis, by_name_country = await _get_athletes_lookup(db)
     async with httpx.AsyncClient(headers=DEFAULT_HEADERS, follow_redirects=True) as client:
         primary = await _fetch_primary_snapshot(client, codex, by_fis, by_name_country, session_doc)
-        if primary is not None and (primary.get("entries") or []):
+        if (
+            primary is not None
+            and (primary.get("entries") or [])
+            and primary.get("state") == "LIVE"
+            and primary.get("has_session_jumps")
+        ):
             return _merge_r1_and_r2_entries(codex, primary, session_doc)
         fallback = await _fetch_fallback_snapshot(client, codex, by_fis, by_name_country, session_doc)
         chosen = _confront_primary_and_fallback(primary, fallback)
@@ -2143,6 +2347,43 @@ def evaluate_live_finish_eligibility(
     return True, None
 
 
+def _is_probe_worthy_snapshot(snapshot: Optional[Dict[str, Any]]) -> bool:
+    """Sprawdza, czy snapshot z miękkiego okna (np. Seria próbna / Trening przed konkursem) ma już aktywne dane LIVE."""
+    if not isinstance(snapshot, dict):
+        return False
+    if snapshot.get("source_used") == "none":
+        return False
+    if _is_source_finished(snapshot):
+        return False
+    if str(snapshot.get("state") or "").strip().upper() == "LIVE":
+        return True
+    if snapshot.get("has_session_jumps"):
+        return True
+    if snapshot.get("entries"):
+        return True
+    rc = str(snapshot.get("round_code") or "").strip().lower()
+    return rc in _ACTIVE_ROUND_CODES and bool(snapshot.get("current_jumper") or snapshot.get("messages"))
+
+
+async def _get_or_fetch_cached_snapshot(
+    db,
+    codex: str,
+    session_doc: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    cache = _get_live_cache()
+    cached = cache.get(codex)
+    if cached is not None:
+        return cached
+    lock = _get_codex_lock(codex)
+    async with lock:
+        cached = cache.get(codex)
+        if cached is not None:
+            return cached
+        snap = await _fetch_live_snapshot_uncached(db, codex, session_doc)
+        cache[codex] = snap
+        return snap
+
+
 async def get_live_results_snapshot(
     db,
     session_id: Optional[str] = None,
@@ -2165,9 +2406,44 @@ async def get_live_results_snapshot(
     )
     selected_session = selection.get("selected_session")
     codex = selection.get("codex")
+
+    if not codex and not session_id and not codex_override:
+        probe_candidate = selection.get("training_probe_session") or selection.get("soft_pre_session")
+        probe_codex = _normalize_codex(probe_candidate.get("codex")) if probe_candidate else None
+        if probe_candidate and probe_codex:
+            probe_snap = await _get_or_fetch_cached_snapshot(db, probe_codex, probe_candidate)
+            if _is_probe_worthy_snapshot(probe_snap):
+                selected_session = probe_candidate
+                codex = probe_codex
+            else:
+                trial_info = await _get_fis_trial_schedule_info(
+                    probe_candidate.get("raceUrl"),
+                    fallback_date=str(probe_candidate.get("date") or "")[:10] or None,
+                )
+                if trial_info and trial_info.get("trial_time"):
+                    trial_doc = {
+                        **probe_candidate,
+                        "date": trial_info.get("trial_date") or probe_candidate.get("date"),
+                        "time": trial_info["trial_time"],
+                    }
+                    trial_dt = parse_session_start_dt(trial_doc)
+                    now_pl = datetime.datetime.now(WARSAW_TZ)
+                    if trial_dt and (trial_dt - datetime.timedelta(minutes=45)) <= now_pl <= (trial_dt + datetime.timedelta(minutes=90)):
+                        selected_session = trial_doc
+                        codex = probe_codex
+
     available_sessions = await _fetch_event_sessions_for_live(db, selected_session)
 
     if not codex:
+        ref_doc = selection.get("soft_pre_session") or selection.get("next_session") or selected_session
+        trial_info = (
+            await _get_fis_trial_schedule_info(
+                ref_doc.get("raceUrl"),
+                fallback_date=str(ref_doc.get("date") or "")[:10] or None,
+            )
+            if ref_doc
+            else None
+        )
         empty = _empty_snapshot(
             enabled=True,
             session_doc=selected_session,
@@ -2176,7 +2452,11 @@ async def get_live_results_snapshot(
             source_used="none",
         )
         empty["available_sessions"] = available_sessions
-        empty["session_summary"] = await _resolve_session_display_summary(db, selected_session)
+        summary = await _resolve_session_display_summary(db, selected_session)
+        if summary and trial_info:
+            summary["trial_time"] = trial_info.get("trial_time")
+            summary["trial_date"] = trial_info.get("trial_date")
+        empty["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(empty, selected_session)
         empty["can_finish"] = can_fin
         empty["finish_block_reason"] = block_msg
@@ -2187,9 +2467,18 @@ async def get_live_results_snapshot(
     if cached is not None:
         out = _attach_session_context(cached, selected_session, codex)
         out["available_sessions"] = available_sessions
-        out["session_summary"] = await _resolve_session_display_summary(
+        summary = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
         )
+        if summary and selected_session and selected_session.get("raceUrl"):
+            trial_info = await _get_fis_trial_schedule_info(
+                selected_session.get("raceUrl"),
+                fallback_date=summary.get("date"),
+            )
+            if trial_info:
+                summary["trial_time"] = trial_info.get("trial_time")
+                summary["trial_date"] = trial_info.get("trial_date")
+        out["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
         out["can_finish"] = can_fin
         out["finish_block_reason"] = block_msg
@@ -2201,9 +2490,18 @@ async def get_live_results_snapshot(
         if cached is not None:
             out = _attach_session_context(cached, selected_session, codex)
             out["available_sessions"] = available_sessions
-            out["session_summary"] = await _resolve_session_display_summary(
+            summary = await _resolve_session_display_summary(
                 db, selected_session, round_code=out.get("round_code")
             )
+            if summary and selected_session and selected_session.get("raceUrl"):
+                trial_info = await _get_fis_trial_schedule_info(
+                    selected_session.get("raceUrl"),
+                    fallback_date=summary.get("date"),
+                )
+                if trial_info:
+                    summary["trial_time"] = trial_info.get("trial_time")
+                    summary["trial_date"] = trial_info.get("trial_date")
+            out["session_summary"] = summary
             can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
             out["can_finish"] = can_fin
             out["finish_block_reason"] = block_msg
@@ -2234,9 +2532,18 @@ async def get_live_results_snapshot(
         out = copy.deepcopy(snapshot)
         out = _attach_session_context(out, selected_session, codex)
         out["available_sessions"] = available_sessions
-        out["session_summary"] = await _resolve_session_display_summary(
+        summary = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
         )
+        if summary and selected_session and selected_session.get("raceUrl"):
+            trial_info = await _get_fis_trial_schedule_info(
+                selected_session.get("raceUrl"),
+                fallback_date=summary.get("date"),
+            )
+            if trial_info:
+                summary["trial_time"] = trial_info.get("trial_time")
+                summary["trial_date"] = trial_info.get("trial_date")
+        out["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
         out["can_finish"] = can_fin
         out["finish_block_reason"] = block_msg
@@ -2386,6 +2693,7 @@ async def get_live_status(db) -> Dict[str, Any]:
     active_session = selection.get("active_session")
     next_session = selection.get("next_session")
     training_probe_session = selection.get("training_probe_session")
+    soft_pre_session = selection.get("soft_pre_session")
     window_state = selection.get("window_state") or "none"
     latest_results_meta = await _get_latest_results_meta(db)
     data_version = await _compute_data_version(db, latest_results_meta)
@@ -2406,7 +2714,7 @@ async def get_live_status(db) -> Dict[str, Any]:
     round_code: Optional[str] = None
     confirmed_active = False
     probe_snapshot: Optional[Dict[str, Any]] = None
-    probe_session = active_session or training_probe_session
+    probe_session = active_session or training_probe_session or soft_pre_session
 
     if probe_session and _normalize_codex(probe_session.get("codex")):
         probe_codex = _normalize_codex(probe_session.get("codex"))
@@ -2424,8 +2732,8 @@ async def get_live_status(db) -> Dict[str, Any]:
     if confirmed_active:
         pulse_level = "strong"
         state = "LIVE"
-        if active_session is None and training_probe_session is not None:
-            active_session = training_probe_session
+        if active_session is None and probe_session is not None:
+            active_session = probe_session
     elif window_state == "active":
         # W oknie [start-60min, start+3h] dla QUA/COMP
         active_is_official = str((active_session or {}).get("results_status") or "").strip().upper() == "OFFICIAL"
@@ -2450,6 +2758,23 @@ async def get_live_status(db) -> Dict[str, Any]:
         _resolve_session_display_summary(db, active_session, round_code=round_code),
         _resolve_session_display_summary(db, next_session),
     )
+
+    if next_session and next_summary and next_session.get("raceUrl"):
+        trial_info = await _get_fis_trial_schedule_info(
+            next_session.get("raceUrl"),
+            fallback_date=next_summary.get("date"),
+        )
+        if trial_info:
+            next_summary["trial_time"] = trial_info.get("trial_time")
+            next_summary["trial_date"] = trial_info.get("trial_date")
+    if active_session and active_summary and active_session.get("raceUrl"):
+        trial_info_act = await _get_fis_trial_schedule_info(
+            active_session.get("raceUrl"),
+            fallback_date=active_summary.get("date"),
+        )
+        if trial_info_act:
+            active_summary["trial_time"] = trial_info_act.get("trial_time")
+            active_summary["trial_date"] = trial_info_act.get("trial_date")
 
     if next_summary is None and active_summary is None and db is not None:
         try:
