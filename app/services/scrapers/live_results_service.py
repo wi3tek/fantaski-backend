@@ -98,6 +98,8 @@ _SESSION_PROJECTION = {
     "is_cancelled": 1,
     "live_finished_at": 1,
     "results_status": 1,
+    "documents": 1,
+    "raceUrl": 1,
     "results_data.is_cancelled": 1,
     "results_data.results": {"$slice": 1},
 }
@@ -417,6 +419,40 @@ def _match_athlete(
 # ==========================================
 # DYNAMICZNY WYBÓR SESJI Z BAZY
 # ==========================================
+def _extract_summary_documents(doc: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
+    if not doc:
+        return []
+    raw_docs = doc.get("documents")
+    if not isinstance(raw_docs, list):
+        return []
+    out: List[Dict[str, str]] = []
+    for item in raw_docs[:8]:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url or not url.startswith(("https://", "http://")):
+            continue
+        doc_type = str(item.get("type") or item.get("name") or "PDF").strip()
+        out.append({"type": doc_type, "url": url})
+    return out
+
+
+def _compute_summary_is_tcs_ko(summary: Dict[str, Any], tournament_tag: Optional[str]) -> bool:
+    if tournament_tag != "TCS":
+        return False
+    if str(summary.get("session_type") or "").strip().upper() != "COMPETITION":
+        return False
+    if str(summary.get("category_code") or "").strip().upper() != "WC":
+        return False
+    comp_type = str(summary.get("type") or "").strip().upper()
+    if comp_type in {"TEAM", "MIXED", "MIXED_TEAM", "SUPER_TEAM"}:
+        return False
+    title_low = str(summary.get("title") or "").strip().lower()
+    if any(tok in title_low for tok in ("team", "mixed", "duet", "drużyn")):
+        return False
+    return True
+
+
 def _serialize_session_summary(
     doc: Optional[Dict[str, Any]],
     round_code: Optional[str] = None,
@@ -441,6 +477,10 @@ def _serialize_session_summary(
     comp_mode = str(doc.get("type") or "").strip().upper()
     if not comp_mode and raw_title:
         comp_mode = "TEAM" if "team" in raw_title.lower() else "IND"
+    has_results = bool((doc.get("results_data") or {}).get("results"))
+    raw_res_status = str(doc.get("results_status") or "").strip().upper()
+    if not raw_res_status:
+        raw_res_status = "OFFICIAL" if has_results else "PENDING"
 
     return {
         "id": str(doc.get("_id") or ""),
@@ -458,6 +498,11 @@ def _serialize_session_summary(
         "time": str(doc.get("time") or ""),
         "codex": _normalize_codex(doc.get("codex")),
         "round_code": round_code,
+        "has_results": has_results,
+        "results_status": raw_res_status,
+        "documents": _extract_summary_documents(doc),
+        "race_url": str(doc.get("raceUrl") or "").strip() or None,
+        "is_tcs_ko": False,
         "tournament_tag": None,
         "tournament_season": None,
     }
@@ -480,6 +525,7 @@ async def _resolve_session_display_summary(
         )
         summary["tournament_tag"] = t_tag
         summary["tournament_season"] = t_season
+        summary["is_tcs_ko"] = _compute_summary_is_tcs_ko(summary, t_tag)
         return summary
 
     need_place = _is_generic_tour_place(summary.get("event_place") or "")
@@ -601,6 +647,7 @@ async def _resolve_session_display_summary(
     )
     summary["tournament_tag"] = t_tag
     summary["tournament_season"] = t_season
+    summary["is_tcs_ko"] = _compute_summary_is_tcs_ko(summary, t_tag)
 
     return summary
 
@@ -1675,6 +1722,7 @@ async def get_live_results_snapshot(
             source_used="none",
         )
         empty["available_sessions"] = available_sessions
+        empty["session_summary"] = await _resolve_session_display_summary(db, selected_session)
         return empty
 
     cache = _get_live_cache()
@@ -1682,6 +1730,9 @@ async def get_live_results_snapshot(
     if cached is not None:
         out = _attach_session_context(cached, selected_session, codex)
         out["available_sessions"] = available_sessions
+        out["session_summary"] = await _resolve_session_display_summary(
+            db, selected_session, round_code=out.get("round_code")
+        )
         return out
 
     lock = _get_codex_lock(codex)
@@ -1690,11 +1741,17 @@ async def get_live_results_snapshot(
         if cached is not None:
             out = _attach_session_context(cached, selected_session, codex)
             out["available_sessions"] = available_sessions
+            out["session_summary"] = await _resolve_session_display_summary(
+                db, selected_session, round_code=out.get("round_code")
+            )
             return out
         snapshot = await _fetch_live_snapshot_uncached(db, codex, selected_session)
         cache[codex] = snapshot
         out = copy.deepcopy(snapshot)
         out["available_sessions"] = available_sessions
+        out["session_summary"] = await _resolve_session_display_summary(
+            db, selected_session, round_code=out.get("round_code")
+        )
         return out
 
 

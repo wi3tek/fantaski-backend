@@ -131,6 +131,35 @@ class LiveResolverTests(unittest.TestCase):
         self.assertEqual(summary["event_place"], "Oberstdorf")
         self.assertEqual(summary["time"], "16:30")
 
+    def test_resolves_tcs_ko_documents_and_pending_status(self):
+        db = _FakeDb({"sessions": _FakeCollection([]), "hills": _FakeCollection([])})
+        doc = {
+            "_id": "7913_62",
+            "event_id": "7913",
+            "event_place": "Oberstdorf",
+            "event_country": "GER",
+            "category_code": "WC",
+            "title": "Men's Individual Large Hill",
+            "session_type": "COMPETITION",
+            "type": "IND",
+            "season": "2027",
+            "date": "2026-12-29",
+            "time": "16:30",
+            "documents": [
+                {"type": "Start List", "url": "https://medias1.fis-ski.com/pdf/startlist.pdf"},
+                {"type": "Bad", "url": "javascript:alert(1)"},
+            ],
+            "results_data": {"results": []},
+        }
+        summary = asyncio.run(_resolve_session_display_summary(db, doc))
+        self.assertTrue(summary["is_tcs_ko"])
+        self.assertFalse(summary["has_results"])
+        self.assertEqual(summary["results_status"], "PENDING")
+        self.assertEqual(
+            summary["documents"],
+            [{"type": "Start List", "url": "https://medias1.fis-ski.com/pdf/startlist.pdf"}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

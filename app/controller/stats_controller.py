@@ -23,6 +23,7 @@ from app.services.prediction.retrain_state import mark_model_needs_retrain
 from app.services.scrapers.event_scraper import fetch_event_details, is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race
 from app.services.scrapers.live_results_service import (
+    _resolve_session_display_summary,
     finish_live_session_manually,
     get_live_results_snapshot,
     get_live_status,
@@ -334,6 +335,26 @@ async def get_session_details(request: Request, session_id: str):
     session["_id"] = str(session["_id"])
     has_results = bool((session.get("results_data") or {}).get("results"))
     _apply_effective_cancellation(session, has_results)
+    resolved_summary = await _resolve_session_display_summary(db, session)
+    if resolved_summary:
+        if resolved_summary.get("event_place"):
+            session["event_place"] = resolved_summary["event_place"]
+        session["event_country"] = resolved_summary.get("event_country") or ""
+        if not str(session.get("time") or "").strip() and resolved_summary.get("time"):
+            session["time"] = resolved_summary["time"]
+        had_hs = bool(session.get("hillSize"))
+        if not had_hs and resolved_summary.get("hill_size"):
+            session["hillSize"] = resolved_summary["hill_size"]
+        if (not session.get("hillType") or not had_hs) and resolved_summary.get("hill_type"):
+            session["hillType"] = resolved_summary["hill_type"]
+        if not session.get("category_code") and resolved_summary.get("category_code"):
+            session["category_code"] = resolved_summary["category_code"]
+        session["tournament_tag"] = resolved_summary.get("tournament_tag")
+        session["tournament_season"] = resolved_summary.get("tournament_season")
+    session["has_results"] = has_results
+    session["is_tcs_ko"] = bool(
+        (resolved_summary or {}).get("is_tcs_ko") or _is_tcs_ko_session(session)
+    )
     set_cached_value("medium", cache_key, session)
     return session
 

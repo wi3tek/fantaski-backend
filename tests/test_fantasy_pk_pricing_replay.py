@@ -26,20 +26,28 @@ from app.controller.athletes_controller import (
     get_athlete_pk_price_history,
     get_athlete_price_history,
 )
-from app.controller.fantasy_pk_controller import ReplayPkPricesRequest, admin_replay_pk_prices
+from app.controller.fantasy_pk_controller import (
+    ReplayPkPricesRequest,
+    admin_replay_pk_prices,
+    admin_replay_pk_prices_status,
+)
 from app.controller.stats_controller import get_athletes_with_prices
 from app.services.auth_service import Role
 from app.services.fantasy_pk.club_service import get_my_club_details, get_transfer_market, save_my_club
 from app.services.fantasy_pk.pricing_engine import (
+    PricingReplayBusyError,
     _advance_ema_on_participation,
     _compute_cross_tier_weighted_avg,
     _compute_price_from_weighted_avg,
     _decay_ema_on_absence,
     _delta_from_performance_diff,
     _expected_points_for_price,
+    acquire_pricing_replay_lock,
     ensure_debutant_pk_prices,
     ensure_engine_prices_bootstrapped,
+    get_pricing_replay_status,
     get_tier_prices_map,
+    release_pricing_replay_lock,
     replay_season_prices,
     replay_seasons_prices,
     seed_pk_prices,
@@ -976,6 +984,64 @@ class TestCrossTierPricingAndReplay2027(unittest.IsolatedAsyncioTestCase):
         with patch("app.services.fantasy_pk.pricing_engine.get_current_fis_season_code", return_value="2027"):
             second_boot = await ensure_engine_prices_bootstrapped(db)
         self.assertEqual(second_boot["status"], "already_ready")
+
+    async def test_replay_db_lock_status_and_busy_conflict(self):
+        db = await self._build_fixture_db()
+        req = _make_request(db)
+        admin_user = {"_id": "admin_1", "email": "admin@test", "role": Role.ADMIN}
+
+        # Stan początkowy przed uruchomieniem
+        initial_status = await admin_replay_pk_prices_status(req, _admin=admin_user)
+        self.assertFalse(initial_status["is_running"])
+        self.assertEqual(initial_status["status"], "idle")
+
+        # Zajmujemy lock na bazie i sprawdzamy blokadę drugiego uruchomienia
+        acquired = await acquire_pricing_replay_lock(
+            db,
+            owner="admin@test",
+            seasons=["2027"],
+            tiers=["WC"],
+        )
+        self.assertTrue(acquired)
+
+        second_acquire = await acquire_pricing_replay_lock(
+            db,
+            owner="other@test",
+            seasons=["2027"],
+            tiers=["WC"],
+        )
+        self.assertFalse(second_acquire)
+
+        running_status = await admin_replay_pk_prices_status(req, _admin=admin_user)
+        self.assertTrue(running_status["is_running"])
+        self.assertEqual(running_status["status"], "running")
+        self.assertEqual(running_status["owner"], "admin@test")
+
+        # Bezpośredni replay rzuca PricingReplayBusyError, a kontroler zwraca 409 Conflict
+        with self.assertRaises(PricingReplayBusyError):
+            await replay_seasons_prices(db, seasons=["2027"], tiers=["WC"], owner="other@test")
+
+        with self.assertRaises(HTTPException) as ctx:
+            await admin_replay_pk_prices(
+                req,
+                ReplayPkPricesRequest(seasons=["2027"], tiers=["WC"]),
+                _admin=admin_user,
+            )
+        self.assertEqual(ctx.exception.status_code, 409)
+
+        # Zwolnienie locka odblokowuje pełny replay i zapisuje status completed (100%)
+        await release_pricing_replay_lock(db, status="completed", message="Done")
+        res = await admin_replay_pk_prices(
+            req,
+            ReplayPkPricesRequest(seasons=["2027"], tiers=["WC"]),
+            _admin=admin_user,
+        )
+        self.assertEqual(res["status"], "replayed")
+
+        final_status = await get_pricing_replay_status(db)
+        self.assertFalse(final_status["is_running"])
+        self.assertEqual(final_status["status"], "completed")
+        self.assertEqual(final_status["percent"], 100)
 
 
 if __name__ == "__main__":

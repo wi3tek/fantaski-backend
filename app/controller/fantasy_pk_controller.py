@@ -1,3 +1,4 @@
+import asyncio
 from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -35,6 +36,11 @@ from app.services.fantasy_pk.league_service import (
     remove_pk_league_member,
 )
 from app.services.fantasy_pk.pricing_engine import (
+    PricingReplayBusyError,
+    acquire_pricing_replay_lock,
+    get_pricing_replay_status,
+    normalize_replay_seasons_and_tiers,
+    release_pricing_replay_lock,
     replay_season_prices,
     replay_seasons_prices,
     seed_pk_prices,
@@ -83,6 +89,7 @@ class ReplayPkPricesRequest(BaseModel):
     season: Optional[str] = Field(default=None, max_length=12)
     seasons: Optional[List[str]] = None
     tiers: List[str] = Field(default_factory=lambda: ["COC", "WC", "FC"])
+    background: bool = False
 
 
 class UpdatePkSettingsRequest(BaseModel):
@@ -306,6 +313,16 @@ async def admin_recalculate_pk_prices(
     )
 
 
+@router.get("/admin/replay-prices/status")
+@limiter.limit("60/minute")
+async def admin_replay_pk_prices_status(
+    request: Request,
+    _admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """Zwraca bieżący stan blokady DB oraz postęp odtwarzania cen FantaSKI."""
+    return await get_pricing_replay_status(request.app.database)
+
+
 @router.post("/admin/replay-prices")
 @limiter.limit("5/minute")
 async def admin_replay_pk_prices(
@@ -316,27 +333,66 @@ async def admin_replay_pk_prices(
     """
     Endpoint ADMIN do pełnego chronologicznego odtworzenia (replay/backfill) cen
     dla wskazanych sezonów (domyślnie poprzedni i bieżący, np. 2026 i 2027) i cykli WC/COC/FC
-    bez naruszania `pk_clubs`, `pk_gameweeks`, `pk_score_ledger` ani `esm_price_snapshots`.
+    pod atomowym lockiem w MongoDB (`system_events`), bez naruszania klubów PK ani ESM.
     """
+    db = request.app.database
     req = payload or ReplayPkPricesRequest()
     try:
+        seasons_arg = req.seasons or ([req.season] if req.season else None)
+        if req.background:
+            target_seasons, normalized_tiers = normalize_replay_seasons_and_tiers(seasons_arg, req.tiers)
+            owner = str(_admin.get("email") or _admin.get("_id") or "admin")
+            acquired = await acquire_pricing_replay_lock(
+                db,
+                owner=owner,
+                seasons=target_seasons,
+                tiers=normalized_tiers,
+            )
+            if not acquired:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Przeliczanie cen jest już w toku w bazie danych.",
+                )
+
+            async def _run_bg():
+                try:
+                    await replay_seasons_prices(
+                        db,
+                        seasons=target_seasons,
+                        tiers=normalized_tiers,
+                        owner=owner,
+                        _already_locked=True,
+                    )
+                except Exception as exc:
+                    await release_pricing_replay_lock(
+                        db,
+                        status="failed",
+                        message=str(exc)[:300],
+                        error=str(exc)[:300],
+                    )
+
+            asyncio.create_task(_run_bg())
+            return await get_pricing_replay_status(db)
+
         if req.seasons:
             return await replay_seasons_prices(
-                request.app.database,
+                db,
                 seasons=req.seasons,
                 tiers=req.tiers,
             )
         if req.season:
             return await replay_season_prices(
-                request.app.database,
+                db,
                 season=req.season,
                 tiers=req.tiers,
             )
         return await replay_seasons_prices(
-            request.app.database,
+            db,
             seasons=None,
             tiers=req.tiers,
         )
+    except PricingReplayBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

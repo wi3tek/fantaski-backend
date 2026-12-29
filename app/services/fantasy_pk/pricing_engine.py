@@ -1271,7 +1271,40 @@ async def replay_season_prices(
     # Pobieramy po 15 ostatnich konkursów przedsezonowych per cykl do dynamicznego wyliczania debiutantów w trakcie sezonu
     tier_results: Dict[str, Any] = {}
 
-    for tier in normalized_tiers:
+    return await _replay_season_prices_core(
+        db,
+        clean_season=clean_season,
+        normalized_tiers=normalized_tiers,
+        default_seed_date=default_seed_date,
+        season_date_min=season_date_min,
+        season_date_max=season_date_max,
+        season_variants=season_variants,
+        active_by_fc=active_by_fc,
+        eligible_codes=eligible_codes,
+    )
+
+
+async def _replay_season_prices_core(
+    db,
+    *,
+    clean_season: str,
+    normalized_tiers: List[str],
+    default_seed_date: str,
+    season_date_min: str,
+    season_date_max: str,
+    season_variants: List[Any],
+    active_by_fc: Dict[int, Dict[str, Any]],
+    eligible_codes: Set[int],
+    season_idx: int = 0,
+    total_seasons: int = 1,
+    progress_cb: Optional[Any] = None,
+) -> Dict[str, Any]:
+    tier_results: Dict[str, Any] = {}
+    total_tiers = max(1, len(normalized_tiers))
+    total_stages = max(1, total_seasons * total_tiers)
+
+    for tier_idx, tier in enumerate(normalized_tiers):
+        stage_index = season_idx * total_tiers + tier_idx + 1
         cats = _tier_categories_for(tier)
         raw_season_comps = (
             await db["sessions"]
@@ -1311,6 +1344,17 @@ async def replay_season_prices(
         )
         season_comps = [s for s in raw_season_comps if _is_individual_session_doc(s)]
         season_comp_ids = {str(s.get("_id") or "") for s in season_comps if s.get("_id")}
+        total_comps = len(season_comps)
+
+        if progress_cb is not None:
+            await progress_cb(
+                current_season=clean_season,
+                current_tier=tier,
+                stage_index=stage_index,
+                total_stages=total_stages,
+                current_comp=0,
+                total_comps=total_comps,
+            )
 
         if season_comps:
             first_comp_date = str(season_comps[0].get("date") or "")[:10]
@@ -1454,7 +1498,16 @@ async def replay_season_prices(
         wc_season_starters: Set[int] = set(pre_history_info["tier_history_codes"]["WC"])
         season_participants: Set[int] = set()
 
-        for comp in season_comps:
+        for comp_idx, comp in enumerate(season_comps, start=1):
+            if progress_cb is not None and (comp_idx == 1 or comp_idx == total_comps or comp_idx % 4 == 0):
+                await progress_cb(
+                    current_season=clean_season,
+                    current_tier=tier,
+                    stage_index=stage_index,
+                    total_stages=total_stages,
+                    current_comp=comp_idx,
+                    total_comps=total_comps,
+                )
             sid = str(comp.get("_id") or "").strip()
             comp_date = str(comp.get("date") or "")[:10]
             place_label = str(comp.get("event_place") or "").strip()
@@ -1771,14 +1824,35 @@ async def replay_season_prices(
     }
 
 
-async def replay_seasons_prices(
-    db,
+_REPLAY_LOCK_EVENT_ID = "engine_pricing_replay_state"
+_REPLAY_LOCK_LEASE_SECONDS = 900
+
+
+class PricingReplayBusyError(RuntimeError):
+    """Wyjątek podnoszony, gdy w bazie danych trwa już przeliczanie cen."""
+
+
+def _coerce_utc_dt(raw: Any) -> Optional[datetime.datetime]:
+    if isinstance(raw, datetime.datetime):
+        return raw.replace(tzinfo=datetime.timezone.utc) if raw.tzinfo is None else raw.astimezone(datetime.timezone.utc)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return dt.replace(tzinfo=datetime.timezone.utc) if dt.tzinfo is None else dt.astimezone(datetime.timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _iso_or_none(raw: Any) -> Optional[str]:
+    dt = _coerce_utc_dt(raw)
+    return dt.isoformat() if dt is not None else None
+
+
+def normalize_replay_seasons_and_tiers(
     seasons: Optional[Iterable[str]] = None,
     tiers: Iterable[str] = ENGINE_TIERS,
-) -> Dict[str, Any]:
-    """
-    Odtwarza chronologicznie ceny dla listy sezonów (domyślnie poprzedni i bieżący sezon, np. ["2026", "2027"]).
-    """
+) -> Tuple[List[str], List[str]]:
     if seasons is None:
         cur = get_current_fis_season_code()
         target_seasons = [str(int(cur) - 1), cur] if cur.isdigit() else [cur]
@@ -1792,19 +1866,287 @@ async def replay_seasons_prices(
             raise ValueError("Musisz wskazać co najmniej jeden sezon do replayu.")
 
     target_seasons.sort(key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
-    seasons_results: Dict[str, Any] = {}
-    for s in target_seasons:
-        res = await replay_season_prices(db, season=s, tiers=tiers)
-        seasons_results[s] = res.get("tiers") or {}
 
-    last_season = target_seasons[-1]
-    return {
-        "status": "replayed",
-        "season": last_season,
-        "seasons": target_seasons,
-        "tiers": seasons_results.get(last_season, {}),
-        "seasons_results": seasons_results,
+    normalized_tiers: List[str] = []
+    for raw_t in tiers:
+        t_up = str(raw_t or "").strip().upper()
+        if t_up not in ENGINE_TIERS:
+            raise ValueError(f"Nieobsługiwany cykl do replayu: {raw_t}")
+        if t_up not in normalized_tiers:
+            normalized_tiers.append(t_up)
+    if not normalized_tiers:
+        raise ValueError("Musisz wskazać co najmniej jeden cykl (COC, WC, FC).")
+
+    return target_seasons, normalized_tiers
+
+
+async def acquire_pricing_replay_lock(
+    db,
+    *,
+    owner: str,
+    seasons: List[str],
+    tiers: List[str],
+) -> bool:
+    """Atomowy lock w kolekcji `system_events` zapobiegający równoległemu przeliczaniu cen."""
+    if db is None:
+        return True
+    col = db["system_events"]
+    now = utc_now()
+    lease_exp = now + datetime.timedelta(seconds=_REPLAY_LOCK_LEASE_SECONDS)
+    total_stages = max(1, len(seasons) * len(tiers))
+
+    existing = await col.find_one({"_id": _REPLAY_LOCK_EVENT_ID}, {"_id": 1})
+    if existing is None:
+        try:
+            await col.insert_one({"_id": _REPLAY_LOCK_EVENT_ID, "is_running": False, "status": "idle"})
+        except DuplicateKeyError:
+            pass
+
+    res = await col.update_one(
+        {
+            "_id": _REPLAY_LOCK_EVENT_ID,
+            "$or": [
+                {"is_running": {"$ne": True}},
+                {"lease_expires_at": {"$lte": now}},
+            ],
+        },
+        {
+            "$set": {
+                "is_running": True,
+                "status": "running",
+                "owner": str(owner or "admin"),
+                "seasons": list(seasons),
+                "tiers": list(tiers),
+                "stage_index": 0,
+                "total_stages": total_stages,
+                "current_season": seasons[0] if seasons else None,
+                "current_tier": tiers[0] if tiers else None,
+                "current_comp": 0,
+                "total_comps": 0,
+                "percent": 0,
+                "message": "Inicjalizacja...",
+                "error": None,
+                "result": None,
+                "started_at": now,
+                "updated_at": now,
+                "finished_at": None,
+                "lease_expires_at": lease_exp,
+            }
+        },
+    )
+    return bool(getattr(res, "modified_count", 0) == 1)
+
+
+async def update_pricing_replay_progress(db, **fields: Any) -> None:
+    if db is None:
+        return
+    now = utc_now()
+    payload = dict(fields)
+    payload["updated_at"] = now
+    payload["lease_expires_at"] = now + datetime.timedelta(seconds=_REPLAY_LOCK_LEASE_SECONDS)
+    await db["system_events"].update_one(
+        {"_id": _REPLAY_LOCK_EVENT_ID, "is_running": True},
+        {"$set": payload},
+    )
+
+
+async def release_pricing_replay_lock(
+    db,
+    *,
+    status: str,
+    message: str = "",
+    result: Optional[Dict[str, Any]] = None,
+    error: Optional[str] = None,
+) -> None:
+    if db is None:
+        return
+    now = utc_now()
+    update_fields: Dict[str, Any] = {
+        "is_running": False,
+        "status": status,
+        "message": message,
+        "error": error,
+        "updated_at": now,
+        "finished_at": now,
+        "lease_expires_at": None,
     }
+    if status == "completed":
+        update_fields["percent"] = 100
+    if result is not None:
+        update_fields["result"] = result
+    await db["system_events"].update_one(
+        {"_id": _REPLAY_LOCK_EVENT_ID},
+        {"$set": update_fields},
+        upsert=True,
+    )
+
+
+async def get_pricing_replay_status(db) -> Dict[str, Any]:
+    """Zwraca bieżący stan blokady DB oraz postępu przeliczania cen."""
+    default_payload: Dict[str, Any] = {
+        "is_running": False,
+        "status": "idle",
+        "owner": None,
+        "seasons": [],
+        "tiers": [],
+        "stage_index": 0,
+        "total_stages": 0,
+        "current_season": None,
+        "current_tier": None,
+        "current_comp": 0,
+        "total_comps": 0,
+        "percent": 0,
+        "message": "",
+        "started_at": None,
+        "updated_at": None,
+        "finished_at": None,
+        "result": None,
+        "error": None,
+    }
+    if db is None:
+        return default_payload
+
+    doc = await db["system_events"].find_one({"_id": _REPLAY_LOCK_EVENT_ID})
+    if not doc:
+        return default_payload
+
+    is_running = bool(doc.get("is_running", False))
+    lease_dt = _coerce_utc_dt(doc.get("lease_expires_at"))
+    now = utc_now()
+    if is_running and lease_dt is not None and lease_dt <= now:
+        await release_pricing_replay_lock(
+            db,
+            status="idle",
+            message="Poprzednia blokada wygasła.",
+        )
+        is_running = False
+        status_val = "idle"
+    else:
+        status_val = str(doc.get("status") or ("running" if is_running else "idle"))
+
+    return {
+        "is_running": is_running,
+        "status": status_val,
+        "owner": doc.get("owner"),
+        "seasons": list(doc.get("seasons") or []),
+        "tiers": list(doc.get("tiers") or []),
+        "stage_index": int(doc.get("stage_index") or 0),
+        "total_stages": int(doc.get("total_stages") or 0),
+        "current_season": doc.get("current_season"),
+        "current_tier": doc.get("current_tier"),
+        "current_comp": int(doc.get("current_comp") or 0),
+        "total_comps": int(doc.get("total_comps") or 0),
+        "percent": int(doc.get("percent") or 0),
+        "message": str(doc.get("message") or ""),
+        "started_at": _iso_or_none(doc.get("started_at")),
+        "updated_at": _iso_or_none(doc.get("updated_at")),
+        "finished_at": _iso_or_none(doc.get("finished_at")),
+        "result": doc.get("result"),
+        "error": doc.get("error"),
+    }
+
+
+async def replay_seasons_prices(
+    db,
+    seasons: Optional[Iterable[str]] = None,
+    tiers: Iterable[str] = ENGINE_TIERS,
+    *,
+    owner: str = "admin",
+    _already_locked: bool = False,
+) -> Dict[str, Any]:
+    """
+    Odtwarza chronologicznie ceny dla listy sezonów (domyślnie poprzedni i bieżący sezon, np. ["2026", "2027"])
+    pod atomowym lockiem w bazie (`system_events`) i z aktualizacją postępu.
+    """
+    target_seasons, normalized_tiers = normalize_replay_seasons_and_tiers(seasons, tiers)
+
+    if not _already_locked:
+        acquired = await acquire_pricing_replay_lock(
+            db,
+            owner=owner,
+            seasons=target_seasons,
+            tiers=normalized_tiers,
+        )
+        if not acquired:
+            raise PricingReplayBusyError("Przeliczanie cen jest już w toku.")
+
+    async def _on_progress(
+        *,
+        current_season: str,
+        current_tier: str,
+        stage_index: int,
+        total_stages: int,
+        current_comp: int,
+        total_comps: int,
+    ) -> None:
+        base_pct = (max(0, stage_index - 1) / max(1, total_stages)) * 100.0
+        comp_frac = (current_comp / total_comps) if total_comps > 0 else 0.5
+        pct = int(min(99, max(1, round(base_pct + (comp_frac / max(1, total_stages)) * 100.0))))
+        msg = (
+            f"{current_season} · {current_tier} ({current_comp}/{total_comps})"
+            if total_comps > 0
+            else f"{current_season} · {current_tier}"
+        )
+        await update_pricing_replay_progress(
+            db,
+            current_season=current_season,
+            current_tier=current_tier,
+            stage_index=stage_index,
+            total_stages=total_stages,
+            current_comp=current_comp,
+            total_comps=total_comps,
+            percent=pct,
+            message=msg,
+        )
+
+    try:
+        all_history_info = await _fetch_active_athletes_with_history(db)
+        active_by_fc: Dict[int, Dict[str, Any]] = all_history_info["active_by_fc"]
+        eligible_codes: Set[int] = all_history_info["any_history_codes"]
+
+        seasons_results: Dict[str, Any] = {}
+        total_seasons = len(target_seasons)
+        for s_idx, s in enumerate(target_seasons):
+            default_seed_date, season_date_min, season_date_max = _season_window_bounds(s)
+            res = await _replay_season_prices_core(
+                db,
+                clean_season=s,
+                normalized_tiers=normalized_tiers,
+                default_seed_date=default_seed_date,
+                season_date_min=season_date_min,
+                season_date_max=season_date_max,
+                season_variants=_season_variants(s),
+                active_by_fc=active_by_fc,
+                eligible_codes=eligible_codes,
+                season_idx=s_idx,
+                total_seasons=total_seasons,
+                progress_cb=_on_progress,
+            )
+            seasons_results[s] = res.get("tiers") or {}
+
+        last_season = target_seasons[-1]
+        final_res = {
+            "status": "replayed",
+            "season": last_season,
+            "seasons": target_seasons,
+            "tiers": seasons_results.get(last_season, {}),
+            "seasons_results": seasons_results,
+        }
+        await release_pricing_replay_lock(
+            db,
+            status="completed",
+            message="Zakończono pomyślnie",
+            result=final_res,
+        )
+        return final_res
+    except Exception as exc:
+        await release_pricing_replay_lock(
+            db,
+            status="failed",
+            message=str(exc)[:300],
+            error=str(exc)[:300],
+        )
+        raise
 
 
 async def ensure_debutant_pk_prices(
@@ -2026,10 +2368,18 @@ async def ensure_engine_prices_bootstrapped(db) -> Dict[str, Any]:
         if not missing_tiers:
             return {"status": "already_ready", "replayed_tiers": []}
 
-        res = await replay_seasons_prices(db, seasons=None, tiers=missing_tiers)
-        return {
-            "status": "bootstrapped",
-            "replayed_tiers": missing_tiers,
-            "seasons": res.get("seasons", []),
-        }
+        try:
+            res = await replay_seasons_prices(
+                db,
+                seasons=None,
+                tiers=missing_tiers,
+                owner="auto_bootstrap",
+            )
+            return {
+                "status": "bootstrapped",
+                "replayed_tiers": missing_tiers,
+                "seasons": res.get("seasons", []),
+            }
+        except PricingReplayBusyError:
+            return {"status": "already_running", "replayed_tiers": []}
 
