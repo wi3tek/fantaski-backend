@@ -34,6 +34,14 @@ PK_TRANSFER_POLICIES: Dict[str, Dict[str, Any]] = {
 
 DEFAULT_PK_TRANSFER_POLICY = "2_no_bank"
 
+PK_DEADLINE_BASIS_COMPETITION = "COMPETITION"
+PK_DEADLINE_BASIS_QUA = "QUA"
+PK_DEADLINE_BASES = (PK_DEADLINE_BASIS_COMPETITION, PK_DEADLINE_BASIS_QUA)
+DEFAULT_PK_DEADLINE_BASIS = PK_DEADLINE_BASIS_COMPETITION
+
+PK_DEADLINE_OFFSETS = (0, 15, 30, 60)
+DEFAULT_PK_DEADLINE_OFFSET_MINUTES = 0
+
 
 def _normalize_bonus_limits(raw: Optional[Dict[str, Any]]) -> Dict[str, int]:
     out: Dict[str, int] = dict(PK_BONUS_LIMITS)
@@ -55,6 +63,25 @@ def _normalize_policy_key(raw: Optional[str]) -> str:
     if key in PK_TRANSFER_POLICIES:
         return key
     return DEFAULT_PK_TRANSFER_POLICY
+
+
+def _normalize_deadline_basis(raw: Optional[str]) -> str:
+    val = str(raw or "").strip().upper()
+    if val in PK_DEADLINE_BASES:
+        return val
+    return DEFAULT_PK_DEADLINE_BASIS
+
+
+def _normalize_deadline_offset(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return DEFAULT_PK_DEADLINE_OFFSET_MINUTES
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_PK_DEADLINE_OFFSET_MINUTES
+    if val in PK_DEADLINE_OFFSETS:
+        return val
+    return DEFAULT_PK_DEADLINE_OFFSET_MINUTES
 
 
 def compute_next_gw_free_transfers(
@@ -84,6 +111,8 @@ async def get_effective_pk_settings(db) -> Dict[str, Any]:
     policy_key = _normalize_policy_key(doc.get("transfer_policy") if doc else None)
     policy = PK_TRANSFER_POLICIES[policy_key]
     bonus_limits = _normalize_bonus_limits(doc.get("bonus_limits") if doc else None)
+    deadline_basis = _normalize_deadline_basis(doc.get("deadline_basis") if doc else None)
+    deadline_offset_minutes = _normalize_deadline_offset(doc.get("deadline_offset_minutes") if doc else None)
 
     return {
         "transfer_policy": policy_key,
@@ -91,7 +120,11 @@ async def get_effective_pk_settings(db) -> Dict[str, Any]:
         "max_banked_transfers": int(policy["max_banked_transfers"]),
         "bank_enabled": bool(policy["bank_enabled"]),
         "bonus_limits": bonus_limits,
+        "deadline_basis": deadline_basis,
+        "deadline_offset_minutes": deadline_offset_minutes,
         "available_policies": list(PK_TRANSFER_POLICIES.keys()),
+        "available_deadline_bases": list(PK_DEADLINE_BASES),
+        "available_deadline_offsets": list(PK_DEADLINE_OFFSETS),
         "updated_at": doc.get("updated_at").isoformat() if doc and hasattr(doc.get("updated_at"), "isoformat") else None,
         "updated_by": doc.get("updated_by") if doc else None,
     }
@@ -102,17 +135,50 @@ async def update_pk_settings(
     *,
     transfer_policy: str,
     bonus_limits: Dict[str, int],
+    deadline_basis: Optional[str] = None,
+    deadline_offset_minutes: Optional[int] = None,
     updated_by: str = "",
 ) -> Dict[str, Any]:
     """
-    Zapisuje nowe ustawienia Fantasy PK, czyści cache i natychmiast przelicza
-    dostępne darmowe transfery w `pk_clubs` zgodnie z nową polityką.
+    Zapisuje nowe ustawienia Fantasy PK, natychmiast synchronizuje `pk_gameweeks`,
+    czyści cache i przelicza dostępne darmowe transfery w `pk_clubs` zgodnie z nową polityką.
     """
     policy_key = _normalize_policy_key(transfer_policy)
     if str(transfer_policy or "").strip() not in PK_TRANSFER_POLICIES:
         raise ValueError(
             f"Nieznana polityka transferów '{transfer_policy}'. Dozwolone: {', '.join(PK_TRANSFER_POLICIES.keys())}."
         )
+
+    current_settings = await get_effective_pk_settings(db)
+    if deadline_basis is not None:
+        cand_basis = str(deadline_basis).strip().upper()
+        if cand_basis not in PK_DEADLINE_BASES:
+            raise ValueError(
+                f"Nieznana baza deadline'u '{deadline_basis}'. Dozwolone: {', '.join(PK_DEADLINE_BASES)}."
+            )
+        norm_deadline_basis = cand_basis
+    else:
+        norm_deadline_basis = current_settings["deadline_basis"]
+
+    if deadline_offset_minutes is not None:
+        if isinstance(deadline_offset_minutes, bool):
+            raise ValueError(
+                f"Nieprawidłowe wyprzedzenie deadline'u '{deadline_offset_minutes}'. Dozwolone: {', '.join(map(str, PK_DEADLINE_OFFSETS))}."
+            )
+        try:
+            cand_offset = int(deadline_offset_minutes)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Nieprawidłowe wyprzedzenie deadline'u '{deadline_offset_minutes}'. Dozwolone: {', '.join(map(str, PK_DEADLINE_OFFSETS))}."
+            )
+        if cand_offset not in PK_DEADLINE_OFFSETS:
+            raise ValueError(
+                f"Nieprawidłowe wyprzedzenie deadline'u '{deadline_offset_minutes}'. Dozwolone: {', '.join(map(str, PK_DEADLINE_OFFSETS))}."
+            )
+        norm_deadline_offset = cand_offset
+    else:
+        norm_deadline_offset = int(current_settings["deadline_offset_minutes"])
+
     norm_limits = _normalize_bonus_limits(bonus_limits)
     now = utc_now()
 
@@ -122,6 +188,8 @@ async def update_pk_settings(
             "$set": {
                 "transfer_policy": policy_key,
                 "bonus_limits": norm_limits,
+                "deadline_basis": norm_deadline_basis,
+                "deadline_offset_minutes": norm_deadline_offset,
                 "updated_at": now,
                 "updated_by": str(updated_by or "").strip(),
             }
@@ -134,9 +202,14 @@ async def update_pk_settings(
     max_bank = int(effective["max_banked_transfers"])
     bank_enabled = bool(effective["bank_enabled"])
 
-    # Natychmiast zastosuj nową politykę transferów do istniejących klubów (na niezablokowane okno)
-    from app.services.fantasy_pk.gameweek_service import get_editing_window_state
+    # Natychmiast odśwież pk_gameweeks zgodnie z nowym deadline_basis / offsetem
+    # oraz zastosuj nową politykę transferów do istniejących klubów
+    from app.services.fantasy_pk.gameweek_service import (
+        get_editing_window_state,
+        sync_pk_gameweeks_from_sessions,
+    )
 
+    synced_gws = await sync_pk_gameweeks_from_sessions(db)
     window = await get_editing_window_state(db)
     next_gw = window.get("next_upcoming_gw")
     next_gw_id = str(next_gw["_id"]) if next_gw else None
@@ -197,4 +270,5 @@ async def update_pk_settings(
     clear_cache("short")
     clear_cache("medium")
     effective["updated_clubs_count"] = updated_clubs
+    effective["synced_gameweeks_count"] = len(synced_gws)
     return effective

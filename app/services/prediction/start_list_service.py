@@ -351,3 +351,158 @@ async def _fetch_pdf_async(url: str) -> bytes:
         return await run_in_scraper_executor(_get)
     except Exception:
         return b""
+
+
+_KO_PDF_SKIP_LINE_MARKERS = (
+    "HILL RECORD",
+    "JURY",
+    "TECHNICAL DELEGATE",
+    "RACE DIRECTOR",
+    "EQUIPMENT CONTROL",
+    "STARTLIST",
+    "START LIST",
+    "WEATHER",
+)
+
+
+def _build_name_variants(name: str) -> List[str]:
+    ascii_name = _norm_ascii(name)
+    if len(ascii_name) < 4:
+        return []
+    variants = [ascii_name]
+    parts = ascii_name.split()
+    if len(parts) >= 2:
+        variants.append(f"{' '.join(parts[1:])} {parts[0]}")
+        variants.append(f"{parts[-1]} {' '.join(parts[:-1])}")
+    seen: set = set()
+    out: List[str] = []
+    for v in variants:
+        if v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
+
+
+def extract_ko_startlist_order_from_pdf(
+    pdf_bytes: bytes,
+    qualified_athletes: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Parsuje oficjalny PDF Start List 1. serii konkursu KO (SLR1) i zwraca listę
+    dokładnie 50 zawodników w kolejności startowej 1. serii: [c1, f1, ..., c25, f25].
+    W razie niejednoznaczności lub niepoprawnej struktury par KO zwraca [].
+    """
+    if not pdf_bytes or len(qualified_athletes) < 50:
+        return []
+
+    pdf_doc = pymupdf.open(stream=io.BytesIO(pdf_bytes), filetype="pdf")
+    lines: List[str] = []
+    try:
+        for page in pdf_doc:
+            words = page.get_text("words")
+            if words:
+                words_sorted = sorted(words, key=lambda w: (round(w[1] / 5) * 5, w[0]))
+                curr_y = None
+                curr_words: List[str] = []
+                for w in words_sorted:
+                    y = round(w[1] / 5) * 5
+                    if curr_y is None:
+                        curr_y = y
+                    if y != curr_y:
+                        lines.append(" ".join(curr_words))
+                        curr_words = [w[4]]
+                        curr_y = y
+                    else:
+                        curr_words.append(w[4])
+                if curr_words:
+                    lines.append(" ".join(curr_words))
+            else:
+                lines.extend(page.get_text("text").splitlines())
+    finally:
+        try:
+            pdf_doc.close()
+        except Exception:
+            pass
+        gc.collect()
+
+    if not lines:
+        return []
+
+    prepared = []
+    for ath in qualified_athletes:
+        name = str(ath.get("name") or "").strip()
+        country = str(ath.get("country") or "").strip().upper()
+        fc = ath.get("fis_code")
+        try:
+            fc_int = int(fc) if fc is not None else None
+        except (TypeError, ValueError):
+            fc_int = None
+        variants = _build_name_variants(name)
+        name_tokens = [tok for tok in _norm_ascii(name).split() if len(tok) >= 3]
+        if not variants and fc_int is None:
+            continue
+        prepared.append({
+            "ath": ath,
+            "fc_int": fc_int,
+            "country": country,
+            "variants": variants,
+            "tokens": name_tokens,
+        })
+
+    matched_entries: List[Tuple[int, int, Dict[str, Any]]] = []
+    seen_ids: set = set()
+
+    for line_idx, raw_line in enumerate(lines):
+        line_ascii = _norm_ascii(raw_line)
+        if not line_ascii:
+            continue
+        if any(marker in line_ascii for marker in _KO_PDF_SKIP_LINE_MARKERS):
+            continue
+
+        for entry in prepared:
+            ath_id = id(entry["ath"])
+            if ath_id in seen_ids:
+                continue
+
+            country = entry["country"]
+            has_country = bool(country and re.search(rf"\b{re.escape(country)}\b", line_ascii))
+
+            match_pos: int | None = None
+            for variant in entry["variants"]:
+                m_var = re.search(rf"(?<![A-Z]){re.escape(variant)}(?![A-Z])", line_ascii)
+                if m_var and (not country or has_country):
+                    match_pos = m_var.start()
+                    break
+
+            if match_pos is None and entry["fc_int"] is not None and entry["fc_int"] >= 1000:
+                m_fc = re.search(rf"(?<!\d){entry['fc_int']}(?!\d)", line_ascii)
+                if m_fc:
+                    has_tok = any(re.search(rf"\b{re.escape(tok)}\b", line_ascii) for tok in entry["tokens"])
+                    if has_country or has_tok:
+                        match_pos = m_fc.start()
+
+            if match_pos is not None:
+                seen_ids.add(ath_id)
+                matched_entries.append((line_idx, match_pos, entry["ath"]))
+
+    if len(matched_entries) != 50:
+        return []
+
+    matched_entries.sort(key=lambda item: (item[0], item[1]))
+    ordered = [item[2] for item in matched_entries]
+
+    # Walidacja struktury KO (w parach [challenger, favorite] faworyt ma zazwyczaj >= pkt niż rywal)
+    valid_direction = 0
+    comparable_pairs = 0
+    for idx in range(0, 50, 2):
+        pts_c = ordered[idx].get("qua_points")
+        pts_f = ordered[idx + 1].get("qua_points")
+        if pts_c is not None and pts_f is not None:
+            comparable_pairs += 1
+            if float(pts_f) + 1e-6 >= float(pts_c):
+                valid_direction += 1
+
+    if comparable_pairs >= 20 and valid_direction < 18:
+        return []
+
+    return ordered

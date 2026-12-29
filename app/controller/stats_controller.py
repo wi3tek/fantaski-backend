@@ -51,6 +51,9 @@ from app.services.draft_service import (
 )
 from app.services.season_utils import get_current_fis_season_code
 from app.services.recent_form import fetch_recent_form_map, fetch_winter_cards_map
+from app.services.prediction.start_list_service import extract_ko_startlist_order_from_pdf
+from app.services.scrapers.http_client import safe_get
+from app.services.scrapers.schedule_window import normalize_pdf_url
 
 router = APIRouter(
     prefix="/stats",
@@ -1947,6 +1950,318 @@ async def build_dashboard_payload(db, dictionaries: DictionaryService) -> dict:
 _KO_DISQUALIFIED_STATUSES = {"DNS", "DSQ", "DQ", "DNF", "NPS", "SCR", "DISQ", "DISQUALIFIED"}
 
 
+def _build_tcs_ko_classified(rows: list) -> list[dict]:
+    """
+    Buduje posortowaną listę zakwalifikowanych zawodników do drabinki KO TCS.
+    Reguła FIS przy remisach (ex aequo) w punktach kwalifikacji:
+    niższy numer startowy (bib ASC) otrzymuje wyższe rozstawienie (niższy slot KO #1..#50).
+    """
+    classified: list[dict] = []
+    seen_athletes: set[str] = set()
+    for idx, r in enumerate(rows or []):
+        if not isinstance(r, dict):
+            continue
+        st_up = str(r.get("status") or "").strip().upper()
+        if st_up in _KO_DISQUALIFIED_STATUSES:
+            continue
+
+        rk: Optional[int] = None
+        rk_raw = r.get("rank")
+        if rk_raw is not None:
+            m_rk = re.match(r"^\s*(\d+)", str(rk_raw))
+            if m_rk:
+                rk_val = int(m_rk.group(1))
+                if rk_val >= 1:
+                    rk = rk_val
+
+        bib_val = _safe_int(r.get("bib"))
+        bib_int = bib_val if (bib_val is not None and bib_val > 0) else None
+
+        dist = r.get("distance")
+        if dist is None and isinstance(r.get("jumps"), list) and r["jumps"]:
+            j0 = r["jumps"][0]
+            if isinstance(j0, dict):
+                dist = j0.get("distance")
+        pts = r.get("total_points")
+        if pts is None and isinstance(r.get("jumps"), list) and r["jumps"]:
+            j0 = r["jumps"][0]
+            if isinstance(j0, dict):
+                pts = j0.get("points")
+
+        try:
+            pts_f = round(float(pts), 1) if pts is not None else None
+        except (TypeError, ValueError):
+            pts_f = None
+        try:
+            dist_f = round(float(dist), 1) if dist is not None else None
+        except (TypeError, ValueError):
+            dist_f = None
+
+        if rk is None and pts_f is None:
+            continue
+
+        fc_str = str(r.get("fis_code") or "").strip()
+        try:
+            fc_int = int(fc_str) if fc_str else None
+        except ValueError:
+            fc_int = None
+
+        ath_name = str(r.get("name") or "").strip()
+        ath_country = str(r.get("country") or "").strip().upper()
+        ath_key = f"fc:{fc_int}" if fc_int is not None else f"nm:{ath_name.lower()}|{ath_country}"
+        if not ath_name and fc_int is None:
+            continue
+        if ath_key in seen_athletes:
+            continue
+        seen_athletes.add(ath_key)
+
+        classified.append({
+            "_raw_rk": rk,
+            "_idx": idx,
+            "bib_int": bib_int,
+            "fis_code": fc_int,
+            "name": ath_name,
+            "country": ath_country,
+            "qua_points": pts_f,
+            "qua_distance": dist_f,
+        })
+
+    # Sortowanie drabinki KO FIS:
+    # 1) nota QUA malejąco
+    # 2) przy remisie ex aequo: niższy numer startowy (bib_int ASC) zajmuje lepszy slot KO
+    # 3) miejsce z QUA rosnąco oraz indeks z tabeli jako bezpieczny fallback
+    classified.sort(
+        key=lambda item: (
+            0 if item["qua_points"] is not None else 1,
+            -(item["qua_points"] if item["qua_points"] is not None else 0.0),
+            item["bib_int"] if (item["qua_points"] is not None and item["bib_int"] is not None) else 999999,
+            item["_raw_rk"] if item["_raw_rk"] is not None else 999999,
+            item["_idx"],
+        )
+    )
+    return classified
+
+
+def _assign_qua_ranks(classified: list[dict]) -> None:
+    prev_pts: Optional[float] = None
+    prev_display_rk: Optional[int] = None
+    for slot_num, item in enumerate(classified, start=1):
+        raw_rk = item.get("_raw_rk")
+        pts_val = item.get("qua_points")
+        if raw_rk is not None:
+            display_rk = raw_rk
+        elif prev_pts is not None and pts_val is not None and pts_val == prev_pts and prev_display_rk is not None:
+            display_rk = prev_display_rk
+        else:
+            display_rk = slot_num
+        item["qua_rank"] = display_rk
+        prev_pts = pts_val
+        prev_display_rk = display_rk
+
+
+def _serialize_ko_jumper(item: dict, ko_seed: int) -> dict:
+    return {
+        "qua_rank": item.get("qua_rank") or ko_seed,
+        "ko_seed": ko_seed,
+        "bib": item.get("bib_int"),
+        "fis_code": item.get("fis_code"),
+        "name": item.get("name") or "",
+        "country": item.get("country") or "",
+        "qua_points": item.get("qua_points"),
+        "qua_distance": item.get("qua_distance"),
+        "price": None,
+        "recent_ranks": [],
+    }
+
+
+def _build_ko_pair_entry(pair_num: int, challenger: dict, favorite: dict) -> dict:
+    pts_a = challenger.get("qua_points")
+    pts_b = favorite.get("qua_points")
+    pts_gap = round((pts_b or 0.0) - (pts_a or 0.0), 1) if (pts_a is not None and pts_b is not None) else None
+    is_close = pts_gap is not None and abs(pts_gap) <= 4.0
+    ll_candidate = is_close or (pts_a is not None and pts_b is not None and min(pts_a, pts_b) >= 120.0)
+    return {
+        "pair_no": pair_num,
+        "seed_no": 26 - pair_num,
+        "challenger": challenger,
+        "favorite": favorite,
+        "qua_pts_gap": pts_gap,
+        "is_close_duel": is_close,
+        "lucky_loser_watch": ll_candidate,
+    }
+
+
+def _pair_tcs_ko_from_qua(classified: list[dict]) -> list[dict]:
+    """Tworzy 25 par KO na podstawie klasyfikacji QUA (Para 1: #26 vs #25 ... Para 25: #50 vs #1)."""
+    _assign_qua_ranks(classified)
+    top50 = classified[:50]
+    qualified_by_slot: dict[int, dict] = {
+        slot_num: _serialize_ko_jumper(item, slot_num)
+        for slot_num, item in enumerate(top50, start=1)
+    }
+    return [
+        _build_ko_pair_entry(pair_num, qualified_by_slot[25 + pair_num], qualified_by_slot[26 - pair_num])
+        for pair_num in range(1, 26)
+    ]
+
+
+def _pair_tcs_ko_from_startlist_sequence(sequence_50: list[dict], classified: list[dict]) -> list[dict]:
+    """Tworzy 25 par KO bezpośrednio z kolejności 50 skoczków w oficjalnym PDF Start List 1. serii."""
+    _assign_qua_ranks(classified)
+    pairs: list[dict] = []
+    for pair_num in range(1, 26):
+        c_raw = sequence_50[2 * (pair_num - 1)]
+        f_raw = sequence_50[2 * (pair_num - 1) + 1]
+        challenger = _serialize_ko_jumper(c_raw, 25 + pair_num)
+        favorite = _serialize_ko_jumper(f_raw, 26 - pair_num)
+        pairs.append(_build_ko_pair_entry(pair_num, challenger, favorite))
+    return pairs
+
+
+def _select_tcs_ko_startlist_doc(comp_docs: list[dict]) -> Optional[tuple[dict, str, dict]]:
+    """Wybiera najlepszy dokument PDF Start List 1. serii spośród sesji COMPETITION."""
+    best: Optional[tuple[int, dict, str, dict]] = None
+    for comp_sess in comp_docs or []:
+        if not isinstance(comp_sess, dict):
+            continue
+        for doc in comp_sess.get("documents") or []:
+            if not isinstance(doc, dict):
+                continue
+            url = normalize_pdf_url(doc.get("url"))
+            if not url:
+                continue
+            doc_type = str(doc.get("type") or "")
+            doc_name = str(doc.get("filename_and_size") or "")
+            combined = f"{doc_type} {doc_name} {url}".lower()
+            if "start list" not in combined and "slr1" not in combined:
+                continue
+            if any(bad in combined for bad in ("qualification", "training", "trial", "2nd round", "second round", "final round", "slq", "slr2", "slrf")):
+                continue
+            score = 1
+            if "1st round" in combined or "first round" in combined or "slr1" in combined:
+                score += 10
+            if "competition" in combined:
+                score += 5
+            if best is None or score > best[0]:
+                best = (score, doc, url, comp_sess)
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
+async def _try_resolve_pairs_from_official_startlist(
+    db,
+    qua_doc: dict,
+    classified: list[dict],
+) -> tuple[Optional[list[dict]], Optional[str]]:
+    """
+    Jeśli dla powiązanej sesji COMPETITION istnieje oficjalny PDF Start List 1. serii (SLR1),
+    parsuje z niego dokładną kolejność par KO (z cache na dokumencie sesji jeśli już był sparsowany).
+    """
+    comp_queries: list[dict] = []
+    ev_id = str(qua_doc.get("event_id") or "").strip()
+    if ev_id:
+        comp_queries.append({
+            "event_id": ev_id,
+            "session_type": "COMPETITION",
+            "is_cancelled": {"$ne": True},
+            "documents.0": {"$exists": True},
+        })
+    q_place = str(qua_doc.get("event_place") or "").strip()
+    q_date = _parse_iso_date_safe(qua_doc.get("date"))
+    if q_place and q_date:
+        comp_queries.append({
+            "event_place": {"$regex": f"^{re.escape(q_place)}$", "$options": "i"},
+            "category_code": "WC",
+            "session_type": "COMPETITION",
+            "is_cancelled": {"$ne": True},
+            "date": {
+                "$gte": q_date.isoformat(),
+                "$lte": (q_date + datetime.timedelta(days=2)).isoformat(),
+            },
+            "documents.0": {"$exists": True},
+        })
+
+    comp_docs: list[dict] = []
+    seen_comp_ids: set[str] = set()
+    proj = {
+        "_id": 1,
+        "documents": 1,
+        "date": 1,
+        "time": 1,
+        "ko_startlist_fis_codes": 1,
+        "start_list_source_url": 1,
+    }
+    for cq in comp_queries:
+        found = await db["sessions"].find(cq, proj).sort([("date", 1), ("time", 1)]).to_list(length=5)
+        for doc in found or []:
+            sid = str(doc.get("_id"))
+            if sid not in seen_comp_ids:
+                seen_comp_ids.add(sid)
+                comp_docs.append(doc)
+
+    selected = _select_tcs_ko_startlist_doc(comp_docs)
+    if not selected:
+        return None, None
+
+    _pdf_doc, pdf_url, comp_sess = selected
+
+    # 1. Cache w bazie (0 ms)
+    cached_codes = comp_sess.get("ko_startlist_fis_codes")
+    cached_url = normalize_pdf_url(comp_sess.get("start_list_source_url"))
+    if isinstance(cached_codes, list) and len(cached_codes) == 50 and cached_url == pdf_url:
+        by_fc = {
+            item["fis_code"]: item
+            for item in classified
+            if item.get("fis_code") is not None
+        }
+        seq = [by_fc.get(int(fc)) for fc in cached_codes if fc is not None and int(fc) in by_fc]
+        if len(seq) == 50:
+            return _pair_tcs_ko_from_startlist_sequence(seq, classified), pdf_url
+
+    # 2. Pobranie i parsowanie oficjalnego PDF Start List
+    def _download_pdf() -> bytes:
+        resp = safe_get(pdf_url, timeout=12.0)
+        return resp.content if resp and resp.status_code == 200 else b""
+
+    try:
+        pdf_bytes = await run_in_scraper_executor(_download_pdf)
+    except Exception:
+        return None, None
+
+    if not pdf_bytes:
+        return None, None
+
+    try:
+        sequence_50 = await run_in_scraper_executor(
+            extract_ko_startlist_order_from_pdf,
+            pdf_bytes,
+            classified,
+        )
+    except Exception:
+        return None, None
+
+    if len(sequence_50) != 50:
+        return None, None
+
+    fis_codes_50 = [item.get("fis_code") for item in sequence_50]
+    if all(fc is not None for fc in fis_codes_50):
+        try:
+            await db["sessions"].update_one(
+                {"_id": comp_sess["_id"]},
+                {
+                    "$set": {
+                        "ko_startlist_fis_codes": fis_codes_50,
+                        "start_list_source_url": pdf_url,
+                    }
+                },
+            )
+        except Exception:
+            pass
+
+    return _pair_tcs_ko_from_startlist_sequence(sequence_50, classified), pdf_url
+
+
 @router.get("/tcs-ko-pairings")
 @limiter.limit("60/minute")
 async def get_tcs_ko_pairings(
@@ -1958,11 +2273,10 @@ async def get_tcs_ko_pairings(
     _user: dict = Depends(get_current_user),
 ):
     """
-    Zwraca oficjalne 25 par KO na 1. serię konkursu Turnieju Czterech Skoczni (TCS)
-    na podstawie wyników kwalifikacji (TOP 50):
-    - Parowanie: #1 vs #50, #2 vs #49, ..., #25 vs #26
-    - Kolejność skoków w 1. serii: Para 1 (#26 vs #25) -> Para 25 (#50 vs #1)
-    - Awans do 2. serii: 25 zwycięzców par + 5 Lucky Loserów z najwyższą notą wśród przegranych.
+    Zwraca oficjalne 25 par KO na 1. serię konkursu Turnieju Czterech Skoczni (TCS):
+    - Jeśli dla konkursu dostępny jest oficjalny PDF Start List 1. serii (SLR1), parowanie pochodzi z PDF.
+    - W przeciwnym razie wyliczane jest z wyników kwalifikacji (TOP 50) z regułą FIS dla remisów: (-qua_points, bib ASC).
+    - Kolejność skoków w 1. serii: Para 1 (#26 vs #25) -> Para 25 (#50 vs #1).
     """
     db = request.app.database
     clean_place = place.strip()
@@ -2016,83 +2330,7 @@ async def get_tcs_ko_pairings(
         }
 
     rows = (qua_doc.get("results_data") or {}).get("results") or []
-    classified: list[dict] = []
-    seen_athletes: set[str] = set()
-    for idx, r in enumerate(rows):
-        if not isinstance(r, dict):
-            continue
-        st_up = str(r.get("status") or "").strip().upper()
-        if st_up in _KO_DISQUALIFIED_STATUSES:
-            continue
-
-        rk: Optional[int] = None
-        rk_raw = r.get("rank")
-        if rk_raw is not None:
-            m_rk = re.match(r"^\s*(\d+)", str(rk_raw))
-            if m_rk:
-                rk_val = int(m_rk.group(1))
-                if rk_val >= 1:
-                    rk = rk_val
-
-        # Wyciągnij odległość z pierwszego skoku lub płasko
-        dist = r.get("distance")
-        if dist is None and isinstance(r.get("jumps"), list) and r["jumps"]:
-            j0 = r["jumps"][0]
-            if isinstance(j0, dict):
-                dist = j0.get("distance")
-        pts = r.get("total_points")
-        if pts is None and isinstance(r.get("jumps"), list) and r["jumps"]:
-            j0 = r["jumps"][0]
-            if isinstance(j0, dict):
-                pts = j0.get("points")
-
-        try:
-            pts_f = round(float(pts), 1) if pts is not None else None
-        except (TypeError, ValueError):
-            pts_f = None
-        try:
-            dist_f = round(float(dist), 1) if dist is not None else None
-        except (TypeError, ValueError):
-            dist_f = None
-
-        # Pomiń puste wiersze / nieklasyfikowanych bez noty i bez miejsca
-        if rk is None and pts_f is None:
-            continue
-
-        fc_str = str(r.get("fis_code") or "").strip()
-        try:
-            fc_int = int(fc_str) if fc_str else None
-        except ValueError:
-            fc_int = None
-
-        ath_name = str(r.get("name") or "").strip()
-        ath_country = str(r.get("country") or "").strip().upper()
-        ath_key = f"fc:{fc_int}" if fc_int is not None else f"nm:{ath_name.lower()}|{ath_country}"
-        if not ath_name and fc_int is None:
-            continue
-        if ath_key in seen_athletes:
-            continue
-        seen_athletes.add(ath_key)
-
-        classified.append({
-            "_raw_rk": rk,
-            "_idx": idx,
-            "fis_code": fc_int,
-            "name": ath_name,
-            "country": ath_country,
-            "qua_points": pts_f,
-            "qua_distance": dist_f,
-        })
-
-    # Sortuj po nocie malejąco (remisy ex aequo zachowują kolejność tabeli FIS),
-    # a przy braku noty po miejscu rosnąco. Nie gubimy remisów!
-    classified.sort(
-        key=lambda item: (
-            -(item["qua_points"] if item["qua_points"] is not None else -999999.0),
-            item["_raw_rk"] if item["_raw_rk"] is not None else 999999,
-            item["_idx"],
-        )
-    )
+    classified = _build_tcs_ko_classified(rows)
 
     if len(classified) < 50:
         return {
@@ -2102,29 +2340,19 @@ async def get_tcs_ko_pairings(
             "pairs": [],
         }
 
-    top50 = classified[:50]
-    qualified_by_slot: dict[int, dict] = {}
-    prev_pts: Optional[float] = None
-    prev_display_rk: Optional[int] = None
-
-    for slot_num, item in enumerate(top50, start=1):
-        raw_rk = item.pop("_raw_rk", None)
-        item.pop("_idx", None)
-        pts_val = item.get("qua_points")
-        if raw_rk is not None:
-            display_rk = raw_rk
-        elif prev_pts is not None and pts_val is not None and pts_val == prev_pts and prev_display_rk is not None:
-            display_rk = prev_display_rk
-        else:
-            display_rk = slot_num
-        item["qua_rank"] = display_rk
-        item["ko_seed"] = slot_num
-        prev_pts = pts_val
-        prev_display_rk = display_rk
-        qualified_by_slot[slot_num] = item
+    pairs, startlist_url = await _try_resolve_pairs_from_official_startlist(db, qua_doc, classified)
+    source = "official_startlist"
+    if pairs is None:
+        pairs = _pair_tcs_ko_from_qua(classified)
+        source = "qua_calculated"
 
     # Wypełnij ceny ESM i aktualną formę WC
-    fcs = [item["fis_code"] for item in top50 if item.get("fis_code") is not None]
+    fcs = list({
+        j["fis_code"]
+        for p in pairs
+        for j in (p["challenger"], p["favorite"])
+        if j.get("fis_code") is not None
+    })
     ath_docs = await db["athletes"].find(
         {"fis_code": {"$in": fcs}},
         {"_id": 0, "fis_code": 1, "price": 1},
@@ -2132,37 +2360,11 @@ async def get_tcs_ko_pairings(
     price_map = {int(d["fis_code"]): d.get("price") for d in ath_docs if d.get("fis_code") is not None}
     form_map = await fetch_recent_form_map(db, fis_codes=fcs, categories=["WC"]) if fcs else {}
 
-    for item in top50:
-        fc = item.get("fis_code")
-        item["price"] = price_map.get(fc) if fc is not None else None
-        item["recent_ranks"] = (form_map.get(str(fc)) or {}).get("recent_ranks", [])[:5] if fc is not None else []
-
-    # Oficjalna kolejność skoków w 1. serii TCS:
-    # Para 1: #26 vs #25 ... Para 25: #50 vs #1
-    pairs: list[dict] = []
-    for pair_num in range(1, 26):
-        low_slot = 25 + pair_num   # 26 .. 50 (skacze pierwszy w parze)
-        high_slot = 26 - pair_num  # 25 .. 1  (skacze drugi w parze)
-        a_low = qualified_by_slot[low_slot]
-        b_high = qualified_by_slot[high_slot]
-
-        pts_a = a_low.get("qua_points")
-        pts_b = b_high.get("qua_points")
-        pts_gap = round((pts_b or 0.0) - (pts_a or 0.0), 1) if (pts_a is not None and pts_b is not None) else None
-
-        is_close = pts_gap is not None and abs(pts_gap) <= 4.0
-        # Wskazówka fantasy: jeśli nawet faworyt przegra przy minimalnej różnicy (np. <=5 pkt) i ma wysoką notę, jest kandydatem na Lucky Losera
-        ll_candidate = is_close or (pts_a is not None and pts_b is not None and min(pts_a, pts_b) >= 120.0)
-
-        pairs.append({
-            "pair_no": pair_num,
-            "seed_no": 26 - pair_num,  # 25 -> 1 (1 = #1 vs #50)
-            "challenger": a_low,       # #26..#50 (pierwszy na belce)
-            "favorite": b_high,        # #25..#1  (drugi na belce)
-            "qua_pts_gap": pts_gap,
-            "is_close_duel": is_close,
-            "lucky_loser_watch": ll_candidate,
-        })
+    for p in pairs:
+        for j in (p["challenger"], p["favorite"]):
+            fc = j.get("fis_code")
+            j["price"] = price_map.get(fc) if fc is not None else None
+            j["recent_ranks"] = (form_map.get(str(fc)) or {}).get("recent_ranks", [])[:5] if fc is not None else []
 
     return {
         "ready": True,
@@ -2170,6 +2372,8 @@ async def get_tcs_ko_pairings(
         "country": qua_doc.get("event_country") or "",
         "qua_session_id": str(qua_doc["_id"]),
         "qua_date": str(qua_doc.get("date") or "")[:10],
+        "source": source,
+        "startlist_url": startlist_url,
         "pairs": pairs,
     }
 

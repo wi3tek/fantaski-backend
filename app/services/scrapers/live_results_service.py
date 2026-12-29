@@ -446,6 +446,11 @@ def _serialize_session_summary(
     }
 
 
+def _is_missing_event_country(country: Any) -> bool:
+    code = str(country or "").strip().upper()
+    return code in {"", "FIS"}
+
+
 async def _resolve_session_display_summary(
     db,
     doc: Optional[Dict[str, Any]],
@@ -456,12 +461,13 @@ async def _resolve_session_display_summary(
         return summary
 
     need_place = _is_generic_tour_place(summary.get("event_place") or "")
-    need_country = not summary.get("event_country")
+    need_country = _is_missing_event_country(summary.get("event_country"))
     need_cat = not summary.get("category_code")
-    if not (need_place or need_country or need_cat):
+    need_time = not str(summary.get("time") or "").strip()
+    if not (need_place or need_country or need_cat or need_time):
         return summary
 
-    # Spróbuj uzupełnić rzeczywistą nazwę miejscowości i flagę z sąsiednich sesji tego samego eventu / weekendu
+    # Spróbuj uzupełnić rzeczywistą nazwę miejscowości, flagę i godzinę z sąsiednich sesji tego samego eventu / weekendu
     d_str = summary.get("date") or ""
     or_clauses = []
     if summary.get("event_id"):
@@ -478,27 +484,52 @@ async def _resolve_session_display_summary(
     if or_clauses:
         siblings = await db["sessions"].find(
             {"$or": or_clauses, "is_cancelled": {"$ne": True}},
-            {"event_id": 1, "event_place": 1, "event_country": 1, "category_code": 1, "date": 1},
+            {
+                "event_id": 1,
+                "event_place": 1,
+                "event_country": 1,
+                "category_code": 1,
+                "date": 1,
+                "time": 1,
+                "session_type": 1,
+            },
         ).to_list(length=30)
 
         target_cat = summary.get("category_code") or "WC"
+        target_type = str(summary.get("session_type") or "").strip().upper()
         for sib in siblings:
             sib_place = str(sib.get("event_place") or "").strip()
             sib_country = str(sib.get("event_country") or "").strip().upper()
             sib_cat = str(sib.get("category_code") or "").strip().upper()
+            sib_date = str(sib.get("date") or "")[:10]
+            sib_time = str(sib.get("time") or "").strip()
+            sib_type = _normalize_session_type(sib)
             if sib_cat and target_cat and sib_cat != target_cat:
                 continue
             if need_place and sib_place and not _is_generic_tour_place(sib_place):
                 summary["event_place"] = sib_place
                 need_place = False
-            if need_country and sib_country:
+            if need_country and not _is_missing_event_country(sib_country):
                 summary["event_country"] = sib_country
                 need_country = False
             if need_cat and sib_cat:
                 summary["category_code"] = sib_cat
                 need_cat = False
-            if not (need_place or need_country or need_cat):
+            if (
+                need_time
+                and sib_time
+                and d_str
+                and sib_date == d_str
+                and target_type
+                and sib_type == target_type
+            ):
+                summary["time"] = sib_time
+                need_time = False
+            if not (need_place or need_country or need_cat or need_time):
                 break
+
+    if _is_missing_event_country(summary.get("event_country")):
+        summary["event_country"] = ""
 
     return summary
 

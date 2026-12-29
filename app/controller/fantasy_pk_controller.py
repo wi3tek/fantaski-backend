@@ -77,6 +77,8 @@ class RecalculatePkPricesRequest(BaseModel):
 class UpdatePkSettingsRequest(BaseModel):
     transfer_policy: str = Field(..., description="1_bank_2 | 2_no_bank | 2_bank_3")
     bonus_limits: Dict[str, int] = Field(default_factory=dict)
+    deadline_basis: Optional[str] = Field(default=None, description="COMPETITION | QUA")
+    deadline_offset_minutes: Optional[int] = Field(default=None, description="0 | 15 | 30 | 60")
 
 
 @router.get("/config")
@@ -104,6 +106,10 @@ async def get_fantasy_pk_config(request: Request):
         "max_banked_transfers": pk_settings["max_banked_transfers"],
         "bank_enabled": pk_settings["bank_enabled"],
         "available_transfer_policies": pk_settings["available_policies"],
+        "deadline_basis": pk_settings["deadline_basis"],
+        "deadline_offset_minutes": pk_settings["deadline_offset_minutes"],
+        "available_deadline_bases": pk_settings["available_deadline_bases"],
+        "available_deadline_offsets": pk_settings["available_deadline_offsets"],
         "max_private_leagues": PK_MAX_PRIVATE_LEAGUES_PER_USER,
         "bonus_limits": dict(pk_settings["bonus_limits"]),
     }
@@ -324,6 +330,8 @@ async def admin_update_pk_settings(
             request.app.database,
             transfer_policy=payload.transfer_policy,
             bonus_limits=payload.bonus_limits,
+            deadline_basis=payload.deadline_basis,
+            deadline_offset_minutes=payload.deadline_offset_minutes,
             updated_by=str(admin.get("email") or admin.get("_id") or ""),
         )
     except ValueError as exc:

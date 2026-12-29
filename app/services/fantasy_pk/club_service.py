@@ -56,6 +56,8 @@ def _serialize_gw(gw: Dict[str, Any]) -> Dict[str, Any]:
         "country": str(gw.get("country") or ""),
         "start_date": str(gw.get("start_date") or ""),
         "deadline_utc": _serialize_dt(gw.get("deadline_utc")),
+        "deadline_basis_applied": gw.get("deadline_basis_applied"),
+        "deadline_offset_minutes": gw.get("deadline_offset_minutes"),
         "status": str(gw.get("status") or PK_GAMEWEEK_UPCOMING),
         "session_ids": list(gw.get("session_ids") or []),
         "processed_at": _serialize_dt(gw.get("processed_at")),
@@ -256,11 +258,16 @@ def _can_edit_for_next_gw_during_lock(
     """
     Pozwala nowym graczom (lub klubom założonym już po deadlinie trwającej kolejki)
     zbudować/edytować skład od razu — będzie aktywny dopiero od `next_upcoming_gw`.
+    Jednocześnie blokuje transfery dla klubów uczestniczących w trwającej kolejce `LOCKED`
+    aż do jej rozliczenia i przeliczenia cen PK.
     """
-    if requested_gameweek_id:
+    if not window.get("found", True):
         return False
     next_gw = window.get("next_upcoming_gw")
     if next_gw is None:
+        return False
+    req_gw_id = str(requested_gameweek_id).strip() if requested_gameweek_id is not None else ""
+    if req_gw_id and req_gw_id != str(next_gw["_id"]):
         return False
     if not window.get("is_locked"):
         return True
@@ -278,6 +285,36 @@ def _can_edit_for_next_gw_during_lock(
     return False
 
 
+async def _are_prices_pending_for_gw(db, gw_doc: Optional[Dict[str, Any]]) -> bool:
+    """Zwraca True, gdy dla zablokowanej kolejki nie zostały jeszcze przeliczone ceny PK."""
+    if db is None or not gw_doc:
+        return False
+    session_ids = [str(s) for s in (gw_doc.get("session_ids") or []) if s]
+    if not session_ids:
+        return False
+    sessions = await db["sessions"].find(
+        {"_id": {"$in": session_ids}},
+        {"_id": 1, "is_cancelled": 1, "results_data.is_cancelled": 1},
+    ).to_list(length=20)
+    if sessions:
+        active_sids = [
+            str(s["_id"])
+            for s in sessions
+            if s.get("is_cancelled") is not True
+            and (s.get("results_data") or {}).get("is_cancelled") is not True
+        ]
+    else:
+        active_sids = session_ids
+    if not active_sids:
+        return False
+    priced_docs = await db["pk_price_history"].find(
+        {"session_id": {"$in": active_sids}},
+        {"session_id": 1},
+    ).to_list(length=500)
+    priced_sids = {str(d.get("session_id")) for d in priced_docs if d.get("session_id")}
+    return any(sid not in priced_sids for sid in active_sids)
+
+
 async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any]:
     """Zwraca szczegóły klubu zalogowanego użytkownika (lub has_club=False)."""
     uid = str(current_user["_id"])
@@ -289,22 +326,28 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
     dyn_bonus_limits = dict(pk_settings["bonus_limits"])
     next_gw = window.get("next_upcoming_gw")
     active_locked_gw = window.get("active_locked_gw")
+    can_create_club = (club is None) and (next_gw is not None)
     can_edit_club = _can_edit_for_next_gw_during_lock(window, club)
+    prices_pending_for_locked_gw = await _are_prices_pending_for_gw(db, active_locked_gw)
 
     if not club:
         return {
             "has_club": False,
             "club": None,
             "is_locked": window["is_locked"],
+            "can_create_club": can_create_club,
             "can_edit_club": can_edit_club,
             "lock_reason": window["reason"],
             "next_gameweek": _serialize_gw(next_gw) if next_gw else None,
             "active_locked_gameweek": _serialize_gw(active_locked_gw) if active_locked_gw else None,
+            "prices_pending_for_locked_gw": prices_pending_for_locked_gw,
             "bonus_limits": dyn_bonus_limits,
             "transfer_policy": pk_settings["transfer_policy"],
             "free_transfers_per_gw": pk_settings["free_transfers_per_gw"],
             "max_banked_transfers": pk_settings["max_banked_transfers"],
             "bank_enabled": pk_settings["bank_enabled"],
+            "deadline_basis": pk_settings["deadline_basis"],
+            "deadline_offset_minutes": pk_settings["deadline_offset_minutes"],
         }
 
     starters = [fc for fc in (normalize_fis_code(x) for x in (club.get("starters") or [])) if fc is not None]
@@ -403,15 +446,19 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
             "total_budget": total_budget,
             "total_points": int(club.get("total_points") or 0),
             "best_gameweek_points": int(club.get("best_gameweek_points") or 0),
+            "effective_from_gameweek": club.get("effective_from_gameweek")
+            or (str(next_gw["_id"]) if (not has_played_gw and next_gw) else None),
             "created_at": _serialize_dt(club.get("created_at")),
             "updated_at": _serialize_dt(club.get("updated_at")),
         },
         "history": history,
         "is_locked": window["is_locked"],
+        "can_create_club": can_create_club,
         "can_edit_club": can_edit_club,
         "lock_reason": window["reason"],
         "next_gameweek": _serialize_gw(next_gw) if next_gw else None,
         "active_locked_gameweek": _serialize_gw(active_locked_gw) if active_locked_gw else None,
+        "prices_pending_for_locked_gw": prices_pending_for_locked_gw,
         "start_list": {
             "found": start_list_info["found"],
             "source_label": start_list_info["source_label"],
@@ -422,6 +469,8 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
         "free_transfers_per_gw": pk_settings["free_transfers_per_gw"],
         "max_banked_transfers": pk_settings["max_banked_transfers"],
         "bank_enabled": pk_settings["bank_enabled"],
+        "deadline_basis": pk_settings["deadline_basis"],
+        "deadline_offset_minutes": pk_settings["deadline_offset_minutes"],
     }
 
 
@@ -449,8 +498,11 @@ async def save_my_club(
     can_edit_club = _can_edit_for_next_gw_during_lock(
         window, existing, requested_gameweek_id=gameweek_id
     )
-    if window["is_locked"] and not can_edit_club:
-        raise HTTPException(status_code=409, detail=window["reason"])
+    if not can_edit_club:
+        raise HTTPException(
+            status_code=409,
+            detail=window["reason"] or "Nie można zapisać składu dla wskazanej kolejki PK.",
+        )
 
     clean_name = " ".join(str(name or "").strip().split())
     if len(clean_name) < PK_CLUB_NAME_MIN_LEN or len(clean_name) > PK_CLUB_NAME_MAX_LEN:
@@ -593,22 +645,24 @@ async def save_my_club(
                 else max(0, allowed_for_gw - transfers_used)
             )
 
+        update_set: Dict[str, Any] = {
+            "name": clean_name,
+            "starters": norm_starters,
+            "bench": norm_bench,
+            "captain_fis_code": norm_captain,
+            "active_bonus": clean_bonus,
+            "free_transfers_available": free_transfers,
+            "bank_balance": bank_balance,
+            "gw_start_squad_by_gw": gw_start_map,
+            "gw_free_transfers_start_by_gw": gw_ft_start_map,
+            "updated_at": now,
+        }
+        if not has_played_gw:
+            update_set["effective_from_gameweek"] = target_gw_id
+
         await db["pk_clubs"].update_one(
             {"_id": existing["_id"]},
-            {
-                "$set": {
-                    "name": clean_name,
-                    "starters": norm_starters,
-                    "bench": norm_bench,
-                    "captain_fis_code": norm_captain,
-                    "active_bonus": clean_bonus,
-                    "free_transfers_available": free_transfers,
-                    "bank_balance": bank_balance,
-                    "gw_start_squad_by_gw": gw_start_map,
-                    "gw_free_transfers_start_by_gw": gw_ft_start_map,
-                    "updated_at": now,
-                }
-            },
+            {"$set": update_set},
         )
     else:
         new_cost = round_pk_money(sum(price_map[fc] for fc in all_8))
@@ -630,6 +684,7 @@ async def save_my_club(
             "bank_balance": bank_balance,
             "total_points": 0,
             "best_gameweek_points": 0,
+            "effective_from_gameweek": target_gw_id,
             "created_at": now,
             "updated_at": now,
             "locked_snapshot_by_gw": {},
@@ -772,13 +827,32 @@ async def get_club_snapshot(
     locked_map = dict(club.get("locked_snapshot_by_gw") or {})
 
     eligible_gws = [
-        g for g in gameweeks if g.get("status") in (PK_GAMEWEEK_LOCKED, PK_GAMEWEEK_SCORED)
+        g
+        for g in gameweeks
+        if g.get("status") in (PK_GAMEWEEK_LOCKED, PK_GAMEWEEK_SCORED)
+        and (not g.get("historical_skipped") or str(g["_id"]) in locked_map)
     ]
     # Najnowsza zablokowana/rozliczona kolejka pierwsza
+    _min_dt = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
     eligible_gws.sort(
-        key=lambda g: (str(g.get("start_date") or ""), str(g.get("deadline_utc") or "")),
+        key=lambda g: (
+            str(g.get("start_date") or ""),
+            parse_utc_datetime(g.get("deadline_utc")) or _min_dt,
+        ),
         reverse=True,
     )
+
+    upcoming_gws = [g for g in gameweeks if g.get("status") == PK_GAMEWEEK_UPCOMING]
+    _max_dt = datetime.datetime.max.replace(tzinfo=datetime.timezone.utc)
+    upcoming_gws.sort(
+        key=lambda g: (
+            str(g.get("start_date") or ""),
+            parse_utc_datetime(g.get("deadline_utc")) or _max_dt,
+        )
+    )
+    next_upcoming_gw = upcoming_gws[0] if upcoming_gws else None
+    eff_gw_id = str(club.get("effective_from_gameweek") or "").strip()
+    starts_from_gw = next((g for g in upcoming_gws if str(g["_id"]) == eff_gw_id), None) or next_upcoming_gw
 
     owner_name = "Gracz"
     try:
@@ -824,6 +898,7 @@ async def get_club_snapshot(
         "total_points": int(club.get("total_points") or 0),
         "best_gameweek_points": int(club.get("best_gameweek_points") or 0),
         "available_gameweeks": available_gameweeks,
+        "starts_from_gameweek": _serialize_gw(starts_from_gw) if (not locked_map and starts_from_gw) else None,
     }
 
     if not target_gw:

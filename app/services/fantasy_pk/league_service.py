@@ -42,7 +42,16 @@ async def _serialize_league_with_standings(db, league: Dict[str, Any]) -> Dict[s
         await db["pk_clubs"]
         .find(
             {"user_id": {"$in": user_ids}},
-            {"_id": 1, "user_id": 1, "name": 1, "total_points": 1, "best_gameweek_points": 1, "created_at": 1},
+            {
+                "_id": 1,
+                "user_id": 1,
+                "name": 1,
+                "total_points": 1,
+                "best_gameweek_points": 1,
+                "created_at": 1,
+                "locked_snapshot_by_gw": 1,
+                "effective_from_gameweek": 1,
+            },
         )
         .to_list(length=500)
         if user_ids
@@ -77,6 +86,8 @@ async def _serialize_league_with_standings(db, league: Dict[str, Any]) -> Dict[s
             "club_name": str(club.get("name") or "Klub PK"),
             "total_points": int(club.get("total_points") or 0),
             "best_gameweek_points": int(club.get("best_gameweek_points") or 0),
+            "has_played_gameweek": bool(club.get("locked_snapshot_by_gw")),
+            "effective_from_gameweek": club.get("effective_from_gameweek"),
             "joined_at": _serialize_dt(m.get("joined_at")),
             "_sort_created": club_created,
         })

@@ -117,6 +117,7 @@ async def sync_pk_gameweeks_from_sessions(
 
     grouped: Dict[str, Dict[str, Any]] = {}
     qua_by_event_date: Dict[tuple[str, str], List[datetime.datetime]] = {}
+    qua_by_event: Dict[str, List[datetime.datetime]] = {}
 
     for sess in sessions:
         sid = str(sess.get("_id") or "")
@@ -135,12 +136,19 @@ async def sync_pk_gameweeks_from_sessions(
         if stype == "QUA":
             if dl is not None:
                 qua_by_event_date.setdefault((event_id, date_key), []).append(dl)
+                qua_by_event.setdefault(event_id, []).append(dl)
             continue
         if stype == "COMPETITION":
             grouped[sid] = {"comp": sess, "event_id": event_id, "date_key": date_key}
 
     if not grouped:
         return []
+
+    from app.services.fantasy_pk.settings_service import get_effective_pk_settings
+
+    pk_settings = await get_effective_pk_settings(db)
+    deadline_basis = str(pk_settings.get("deadline_basis") or "COMPETITION").strip().upper()
+    offset_minutes = int(pk_settings.get("deadline_offset_minutes") or 0)
 
     existing_gws = await db["pk_gameweeks"].find({"season": cur_season}).to_list(length=300)
     existing_by_id = {str(g["_id"]): g for g in existing_gws}
@@ -155,9 +163,19 @@ async def sync_pk_gameweeks_from_sessions(
         parse_utc_datetime(earliest_club.get("created_at")) if earliest_club else None
     )
 
+    # Sortuj konkursy chronologicznie po czasie startu, aby poprawnie przypisywać QUA z dnia poprzedniego w ramach eventu
+    sorted_grouped = sorted(
+        grouped.items(),
+        key=lambda item: (
+            _session_deadline_utc(item[1]["comp"]) or datetime.datetime.max.replace(tzinfo=datetime.timezone.utc),
+            item[0],
+        ),
+    )
+
     ops: List[UpdateOne] = []
     valid_gw_ids: set[str] = set()
-    for comp_sid, meta in grouped.items():
+    prev_comp_dl_by_event: Dict[str, datetime.datetime] = {}
+    for comp_sid, meta in sorted_grouped:
         comp_sess = meta["comp"]
         event_id = meta["event_id"]
         date_key = meta["date_key"]
@@ -169,8 +187,31 @@ async def sync_pk_gameweeks_from_sessions(
         comp_dl = _session_deadline_utc(comp_sess)
         if comp_dl is None:
             continue
-        same_day_quas = [dt for dt in qua_by_event_date.get((event_id, date_key), []) if dt <= comp_dl]
-        deadline_utc = min([comp_dl] + same_day_quas) if same_day_quas else comp_dl
+
+        if deadline_basis == "QUA":
+            same_day_quas = [dt for dt in qua_by_event_date.get((event_id, date_key), []) if dt <= comp_dl]
+            if same_day_quas:
+                base_dl = min(same_day_quas)
+                deadline_source = "QUA"
+            else:
+                prev_dl = prev_comp_dl_by_event.get(event_id)
+                event_quas = [
+                    dt
+                    for dt in qua_by_event.get(event_id, [])
+                    if dt <= comp_dl and (prev_dl is None or dt > prev_dl)
+                ]
+                if event_quas:
+                    base_dl = min(event_quas)
+                    deadline_source = "QUA"
+                else:
+                    base_dl = comp_dl
+                    deadline_source = "COMPETITION_FALLBACK"
+        else:
+            base_dl = comp_dl
+            deadline_source = "COMPETITION"
+
+        prev_comp_dl_by_event[event_id] = comp_dl
+        deadline_utc = base_dl - datetime.timedelta(minutes=offset_minutes)
 
         start_date = date_key or deadline_utc.date().isoformat()
         place = str(comp_sess.get("event_place") or "UNKNOWN").strip()
@@ -211,6 +252,8 @@ async def sync_pk_gameweeks_from_sessions(
                         "country": country,
                         "start_date": start_date,
                         "deadline_utc": deadline_utc,
+                        "deadline_basis_applied": deadline_source,
+                        "deadline_offset_minutes": offset_minutes,
                         "status": status,
                         "session_ids": comp_ids,
                         "competition_mode": "per_competition",
@@ -353,10 +396,20 @@ async def get_editing_window_state(
     next_upcoming_gw = upcoming_gws[0] if upcoming_gws else None
 
     if active_locked_gw is not None:
+        if active_locked_gw.get("all_competitions_finished"):
+            lock_reason = (
+                f"Konkurs {active_locked_gw.get('place')} ({active_locked_gw.get('start_date')}) jest zakończony — "
+                "trwa rozliczanie punktów i przeliczanie cen PK. Transfery odblokują się po aktualizacji cen."
+            )
+        else:
+            lock_reason = (
+                f"Trwa kolejka {active_locked_gw.get('place')} ({active_locked_gw.get('start_date')}) — "
+                "transfery dla obecnych klubów są zablokowane do rozliczenia konkursu i przeliczenia cen PK."
+            )
         return {
             "found": True,
             "is_locked": True,
-            "reason": f"Kolejka {active_locked_gw.get('place')} jest po deadlinie ({active_locked_gw.get('start_date')}). Zmiany są zablokowane do zakończenia weekendu.",
+            "reason": lock_reason,
             "target_gw": active_locked_gw,
             "next_upcoming_gw": next_upcoming_gw,
             "active_locked_gw": active_locked_gw,
