@@ -352,6 +352,7 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
             "bank_enabled": pk_settings["bank_enabled"],
             "deadline_basis": pk_settings["deadline_basis"],
             "deadline_offset_minutes": pk_settings["deadline_offset_minutes"],
+            "max_per_country": pk_settings["max_per_country"],
         }
 
     starters = [fc for fc in (normalize_fis_code(x) for x in (club.get("starters") or [])) if fc is not None]
@@ -475,6 +476,7 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
         "bank_enabled": pk_settings["bank_enabled"],
         "deadline_basis": pk_settings["deadline_basis"],
         "deadline_offset_minutes": pk_settings["deadline_offset_minutes"],
+        "max_per_country": pk_settings["max_per_country"],
     }
 
 
@@ -492,11 +494,12 @@ async def save_my_club(
     """
     Tworzy lub aktualizuje klub Fantasy PK przed deadlinem kolejki:
     - Po deadlinie / w trakcie zablokowanej kolejki zwraca HTTP 409.
-    - Pilnuje limitu 8 skoczków (4+4), max 3/kraj, budżetu, limitu transferów i bonusów.
+    - Pilnuje limitu 8 skoczków (4+4), dynamicznego limitu na kraj (1–3), budżetu, limitu transferów i bonusów.
     """
     uid = str(current_user["_id"])
     window = await get_editing_window_state(db, requested_gameweek_id=gameweek_id)
     await _ensure_locked_gameweeks_processed(db, window["gameweeks"])
+    pk_settings = await get_effective_pk_settings(db)
 
     existing = await db["pk_clubs"].find_one({"user_id": uid})
     can_edit_club = _can_edit_for_next_gw_during_lock(
@@ -546,7 +549,12 @@ async def save_my_club(
     country_map = {int(d["_id"]): str(d.get("country_code") or "").strip().upper() for d in price_docs}
 
     try:
-        norm_starters, norm_bench = validate_squad_composition(starters, bench, country_map)
+        norm_starters, norm_bench = validate_squad_composition(
+            starters,
+            bench,
+            country_map,
+            max_per_country=int(pk_settings["max_per_country"]),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

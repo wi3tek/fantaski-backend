@@ -808,5 +808,143 @@ class TestFantasyPkStage3LeagueOpponentPreview(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(snap2_no_gw["starts_from_gameweek"]["id"], "2027_S_ZAK")
 
 
+class TestFantasyPkStage3CountryLimitSettings(unittest.IsolatedAsyncioTestCase):
+    async def test_dynamic_max_per_country_syncs_rules_and_validates_squads(self):
+        db = _FakeDB()
+        await _seed_market_athletes(db, 16)
+        for extra_fc, extra_cc in ((1017, "SLO"), (1018, "FIN")):
+            await db["athletes"].insert_one({
+                "fis_code": extra_fc,
+                "full_name": f"Athlete {extra_fc}",
+                "country_code": extra_cc,
+                "status": "Active",
+                "isDisabled": False,
+            })
+            await db["pk_athletes_prices"].insert_one({
+                "_id": extra_fc,
+                "fis_code": extra_fc,
+                "full_name": f"Athlete {extra_fc}",
+                "country_code": extra_cc,
+                "price": 0.4,
+                "previous_price": 0.4,
+                "price_delta": 0.0,
+                "wc_bonus_flag": False,
+            })
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        future_day = (now + datetime.timedelta(days=5)).date().isoformat()
+        await db["sessions"].insert_one(
+            _make_session("S_COUNTRY_1", "ev_country", "Wisla", future_day, time_str="14:00")
+        )
+        user = {"_id": ObjectId(), "name": "Rule Tester"}
+        admin_user = {"_id": ObjectId(), "email": "admin@test.pl"}
+        await db["users"].insert_one(user)
+        req = _make_fake_request(db)
+
+        with (
+            patch("app.services.fantasy_pk.gameweek_service.ensure_coc_calendar_seeded_if_empty", new=AsyncMock()),
+            patch("app.services.fantasy_pk.gameweek_service.get_current_fis_season_code", return_value="2027"),
+            patch("app.services.fantasy_pk.club_service.get_current_fis_season_code", return_value="2027"),
+            patch("app.services.fantasy_pk.club_service.fetch_recent_form_map", new=AsyncMock(return_value={})),
+            patch("app.services.fantasy_pk.club_service.detect_start_list_fis_codes_for_event", new=AsyncMock(return_value=(set(), ""))),
+            patch("app.controller.fantasy_pk_controller.get_current_fis_season_code", return_value="2027"),
+            patch("app.controller.fantasy_pk_controller.settings.FANTASY_PK_ENABLED", True),
+        ):
+            eff_default = await get_effective_pk_settings(db)
+            self.assertEqual(eff_default["max_per_country"], 3)
+            self.assertEqual(eff_default["available_max_per_country"], [1, 2, 3])
+
+            cfg_default = await get_fantasy_pk_config(req)
+            self.assertEqual(cfg_default["max_per_country"], 3)
+
+            # Admin ustawia limit 1 skoczek / kraj
+            updated_1 = await admin_update_pk_settings(
+                req,
+                UpdatePkSettingsRequest(
+                    transfer_policy="2_no_bank",
+                    bonus_limits={"FULL_SQUAD": 4, "CAPTAIN": 4, "WILDCARD": 2},
+                    max_per_country=1,
+                ),
+                admin=admin_user,
+            )
+            self.assertEqual(updated_1["max_per_country"], 1)
+
+            cfg_1 = await get_fantasy_pk_config(req)
+            self.assertEqual(cfg_1["max_per_country"], 1)
+
+            my_club_before = await get_my_club_details(db, user)
+            self.assertEqual(my_club_before["max_per_country"], 1)
+
+            # Skład z 2 skoczkami z POL (1001, 1007) musi zostać odrzucony przy limicie 1
+            with self.assertRaises(HTTPException) as err_limit_1:
+                await save_my_club(
+                    db,
+                    user,
+                    name="Nation Test",
+                    starters=[1001, 1002, 1003, 1004],
+                    bench=[1005, 1006, 1007, 1017],
+                    captain_fis_code=1001,
+                )
+            self.assertEqual(err_limit_1.exception.status_code, 400)
+            self.assertIn("1 skoczka", err_limit_1.exception.detail)
+
+            # Skład z 8 różnych krajów przechodzi przy limicie 1
+            created = await save_my_club(
+                db,
+                user,
+                name="Eight Nations",
+                starters=[1001, 1002, 1003, 1004],
+                bench=[1005, 1006, 1017, 1018],
+                captain_fis_code=1001,
+            )
+            self.assertEqual(created["max_per_country"], 1)
+
+            # Admin zwiększa limit na 2/kraj; kolejny update bez max_per_country zachowuje 2
+            await admin_update_pk_settings(
+                req,
+                UpdatePkSettingsRequest(
+                    transfer_policy="2_no_bank",
+                    bonus_limits={"FULL_SQUAD": 4, "CAPTAIN": 4, "WILDCARD": 2},
+                    max_per_country=2,
+                ),
+                admin=admin_user,
+            )
+            kept = await update_pk_settings(db, transfer_policy="1_bank_2", bonus_limits={})
+            self.assertEqual(kept["max_per_country"], 2)
+
+            # Teraz 2 z POL (1001, 1007) przechodzi, a 3 z POL (1001, 1007, 1013) jest odrzucane
+            updated_club = await save_my_club(
+                db,
+                user,
+                name="Eight Nations",
+                starters=[1001, 1007, 1003, 1004],
+                bench=[1005, 1006, 1017, 1018],
+                captain_fis_code=1001,
+            )
+            self.assertEqual(updated_club["max_per_country"], 2)
+
+            with self.assertRaises(HTTPException) as err_limit_2:
+                await save_my_club(
+                    db,
+                    user,
+                    name="Eight Nations",
+                    starters=[1001, 1007, 1013, 1004],
+                    bench=[1005, 1006, 1017, 1018],
+                    captain_fis_code=1001,
+                )
+            self.assertEqual(err_limit_2.exception.status_code, 400)
+            self.assertIn("2 skoczków", err_limit_2.exception.detail)
+
+            # Walidacja niepoprawnych wartości max_per_country
+            for invalid in (0, 4, True):
+                with self.assertRaises(ValueError):
+                    await update_pk_settings(
+                        db,
+                        transfer_policy="2_no_bank",
+                        bonus_limits={},
+                        max_per_country=invalid,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

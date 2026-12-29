@@ -3,8 +3,10 @@ from typing import Any, Dict, Optional
 from app.infrastructure.cache import clear_cache
 from app.services.fantasy_pk.constants import (
     PK_ALLOWED_BONUSES,
+    PK_ALLOWED_MAX_PER_COUNTRY,
     PK_BONUS_LIMITS,
     PK_FREE_TRANSFERS_PER_GW,
+    PK_MAX_PER_COUNTRY,
     normalize_fis_code,
     utc_now,
 )
@@ -84,6 +86,18 @@ def _normalize_deadline_offset(raw: Any) -> int:
     return DEFAULT_PK_DEADLINE_OFFSET_MINUTES
 
 
+def _normalize_max_per_country(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return PK_MAX_PER_COUNTRY
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return PK_MAX_PER_COUNTRY
+    if val in PK_ALLOWED_MAX_PER_COUNTRY:
+        return val
+    return PK_MAX_PER_COUNTRY
+
+
 def compute_next_gw_free_transfers(
     pk_settings: Dict[str, Any],
     remaining_before_lock: int,
@@ -113,6 +127,7 @@ async def get_effective_pk_settings(db) -> Dict[str, Any]:
     bonus_limits = _normalize_bonus_limits(doc.get("bonus_limits") if doc else None)
     deadline_basis = _normalize_deadline_basis(doc.get("deadline_basis") if doc else None)
     deadline_offset_minutes = _normalize_deadline_offset(doc.get("deadline_offset_minutes") if doc else None)
+    max_per_country = _normalize_max_per_country(doc.get("max_per_country") if doc else None)
 
     return {
         "transfer_policy": policy_key,
@@ -122,9 +137,11 @@ async def get_effective_pk_settings(db) -> Dict[str, Any]:
         "bonus_limits": bonus_limits,
         "deadline_basis": deadline_basis,
         "deadline_offset_minutes": deadline_offset_minutes,
+        "max_per_country": max_per_country,
         "available_policies": list(PK_TRANSFER_POLICIES.keys()),
         "available_deadline_bases": list(PK_DEADLINE_BASES),
         "available_deadline_offsets": list(PK_DEADLINE_OFFSETS),
+        "available_max_per_country": list(PK_ALLOWED_MAX_PER_COUNTRY),
         "updated_at": doc.get("updated_at").isoformat() if doc and hasattr(doc.get("updated_at"), "isoformat") else None,
         "updated_by": doc.get("updated_by") if doc else None,
     }
@@ -137,6 +154,7 @@ async def update_pk_settings(
     bonus_limits: Dict[str, int],
     deadline_basis: Optional[str] = None,
     deadline_offset_minutes: Optional[int] = None,
+    max_per_country: Optional[int] = None,
     updated_by: str = "",
 ) -> Dict[str, Any]:
     """
@@ -179,6 +197,25 @@ async def update_pk_settings(
     else:
         norm_deadline_offset = int(current_settings["deadline_offset_minutes"])
 
+    if max_per_country is not None:
+        if isinstance(max_per_country, bool):
+            raise ValueError(
+                f"Nieprawidłowy limit na kraj '{max_per_country}'. Dozwolone: {', '.join(map(str, PK_ALLOWED_MAX_PER_COUNTRY))}."
+            )
+        try:
+            cand_country_limit = int(max_per_country)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Nieprawidłowy limit na kraj '{max_per_country}'. Dozwolone: {', '.join(map(str, PK_ALLOWED_MAX_PER_COUNTRY))}."
+            )
+        if cand_country_limit not in PK_ALLOWED_MAX_PER_COUNTRY:
+            raise ValueError(
+                f"Nieprawidłowy limit na kraj '{max_per_country}'. Dozwolone: {', '.join(map(str, PK_ALLOWED_MAX_PER_COUNTRY))}."
+            )
+        norm_max_per_country = cand_country_limit
+    else:
+        norm_max_per_country = int(current_settings["max_per_country"])
+
     norm_limits = _normalize_bonus_limits(bonus_limits)
     now = utc_now()
 
@@ -190,6 +227,7 @@ async def update_pk_settings(
                 "bonus_limits": norm_limits,
                 "deadline_basis": norm_deadline_basis,
                 "deadline_offset_minutes": norm_deadline_offset,
+                "max_per_country": norm_max_per_country,
                 "updated_at": now,
                 "updated_by": str(updated_by or "").strip(),
             }

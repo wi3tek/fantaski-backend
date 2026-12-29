@@ -29,6 +29,7 @@ def validate_squad_composition(
     starters: Iterable[Any],
     bench: Iterable[Any],
     country_by_fis: Dict[int, str],
+    max_per_country: Optional[int] = None,
 ) -> Tuple[List[int], List[int]]:
     """
     Waliduje skład Fantasy PK (czyste reguły ESM):
@@ -59,15 +60,24 @@ def validate_squad_composition(
     if len(set(combined)) != PK_SQUAD_SIZE:
         raise ValueError("Wszyscy 8 skoczkowie w składzie muszą być unikalni (brak duplikatów).")
 
+    limit_per_country = (
+        PK_MAX_PER_COUNTRY
+        if max_per_country is None
+        else max(1, min(3, int(max_per_country)))
+    )
     country_counts: Dict[str, int] = {}
     for fc in combined:
         country = str(country_by_fis.get(fc) or "").strip().upper()
         if not country:
             continue
         country_counts[country] = country_counts.get(country, 0) + 1
-        if country_counts[country] > PK_MAX_PER_COUNTRY:
+        if country_counts[country] > limit_per_country:
+            if limit_per_country == 1:
+                raise ValueError(
+                    f"Przekroczono limit maksymalnie 1 skoczka z jednego kraju ({country})."
+                )
             raise ValueError(
-                f"Przekroczono limit maksymalnie {PK_MAX_PER_COUNTRY} skoczków z jednego kraju ({country})."
+                f"Przekroczono limit maksymalnie {limit_per_country} skoczków z jednego kraju ({country})."
             )
 
     return norm_starters, norm_bench

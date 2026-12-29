@@ -79,6 +79,7 @@ class UpdatePkSettingsRequest(BaseModel):
     bonus_limits: Dict[str, int] = Field(default_factory=dict)
     deadline_basis: Optional[str] = Field(default=None, description="COMPETITION | QUA")
     deadline_offset_minutes: Optional[int] = Field(default=None, description="0 | 15 | 30 | 60")
+    max_per_country: Optional[int] = Field(default=None, description="1 | 2 | 3")
 
 
 @router.get("/config")
@@ -100,7 +101,8 @@ async def get_fantasy_pk_config(request: Request):
         "squad_size": PK_SQUAD_SIZE,
         "starters_count": PK_STARTERS_COUNT,
         "bench_count": PK_BENCH_COUNT,
-        "max_per_country": PK_MAX_PER_COUNTRY,
+        "max_per_country": int(pk_settings.get("max_per_country", PK_MAX_PER_COUNTRY)),
+        "available_max_per_country": pk_settings.get("available_max_per_country", [1, 2, 3]),
         "transfer_policy": pk_settings["transfer_policy"],
         "free_transfers_per_gw": pk_settings["free_transfers_per_gw"],
         "max_banked_transfers": pk_settings["max_banked_transfers"],
@@ -332,6 +334,7 @@ async def admin_update_pk_settings(
             bonus_limits=payload.bonus_limits,
             deadline_basis=payload.deadline_basis,
             deadline_offset_minutes=payload.deadline_offset_minutes,
+            max_per_country=payload.max_per_country,
             updated_by=str(admin.get("email") or admin.get("_id") or ""),
         )
     except ValueError as exc:
