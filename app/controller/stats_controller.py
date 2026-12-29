@@ -146,6 +146,35 @@ def _apply_effective_cancellation(doc: dict, has_results: bool) -> bool:
     return doc["is_cancelled"]
 
 
+def _is_tcs_ko_session(session: dict) -> bool:
+    """Zwraca True, gdy sesja jest indywidualnym konkursem głównym Turnieju Czterech Skoczni (system KO)."""
+    if str(session.get("session_type") or "").strip().upper() != "COMPETITION":
+        return False
+    if str(session.get("category_code") or "").strip().upper() != "WC":
+        return False
+    comp_type = str(session.get("type") or "").strip().upper()
+    title_low = str(session.get("title") or "").strip().lower()
+    if comp_type in {"TEAM", "MIXED", "MIXED_TEAM", "SUPER_TEAM"}:
+        return False
+    if any(tok in title_low for tok in ("team", "mixed", "duet", "drużyn")):
+        return False
+    place_norm = str(session.get("event_place") or "").strip().lower()
+    if place_norm not in TCS_VENUES:
+        return False
+    date_iso = str(session.get("date") or "").strip()[:10]
+    if len(date_iso) != 10:
+        return False
+    season_raw = str(session.get("season") or "").strip()
+    if not season_raw:
+        try:
+            d0 = datetime.date.fromisoformat(date_iso)
+            season_raw = str(d0.year + 1 if d0.month >= 7 else d0.year)
+        except ValueError:
+            return False
+    tcs_from, tcs_to = _tournament_default_bounds(season_raw, "TCS")
+    return bool(tcs_from and tcs_to and tcs_from <= date_iso <= tcs_to)
+
+
 @router.post("/sessions")
 @limiter.limit("120/minute")
 async def get_sessions_list(request: Request, filters: SessionSearchFilter):
@@ -267,6 +296,7 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         session["has_results"] = has_results
         session["awaiting_results"] = (not has_results) and (not eff_canc)
         session["documents_count"] = len(session.get("documents") or [])
+        session["has_ko"] = _is_tcs_ko_session(session)
         session.pop("results_data", None)
         session.pop("documents", None)
 
