@@ -811,6 +811,8 @@ async def run_auto_refresh_cycle(
         seen_training_ids = set()
         triggered_competition_session_id: Optional[str] = None
         triggered_coc_official_session_ids: List[str] = []
+        triggered_engine_tier_official_session_ids: List[str] = []
+        _engine_tier_categories = {"WC", "OWG", "WSC", "SFWC", "FC"}
 
         def _register_training_target(session_doc: Dict[str, Any], force_include: bool = False) -> None:
             sid = session_doc.get("_id")
@@ -1114,12 +1116,11 @@ async def run_auto_refresh_cycle(
                             summary["verified_official"] += 1
                             if str(candidate_doc.get("session_type") or "").strip().upper() == "COMPETITION":
                                 triggered_competition_session_id = str(candidate_doc.get("_id") or "")
-                                if (
-                                    settings.FANTASY_PK_ENABLED
-                                    and category == "COC"
-                                    and (candidate_doc.get("results_data") or {}).get("results")
-                                ):
-                                    triggered_coc_official_session_ids.append(str(candidate_doc.get("_id") or ""))
+                                if (candidate_doc.get("results_data") or {}).get("results"):
+                                    if settings.FANTASY_PK_ENABLED and category == "COC":
+                                        triggered_coc_official_session_ids.append(str(candidate_doc.get("_id") or ""))
+                                    elif category in _engine_tier_categories and mode != "TEAM":
+                                        triggered_engine_tier_official_session_ids.append(str(candidate_doc.get("_id") or ""))
                         else:
                             review_doc = dict(candidate_doc)
                             review_doc["review_reason"] = "LIVE_VS_FIS_DIFF"
@@ -1204,12 +1205,13 @@ async def run_auto_refresh_cycle(
                         clear_cache("medium")
                         summary["verified_official"] += 1
                         if (
-                            settings.FANTASY_PK_ENABLED
-                            and category == "COC"
-                            and str(candidate_doc.get("session_type") or "").strip().upper() == "COMPETITION"
+                            str(candidate_doc.get("session_type") or "").strip().upper() == "COMPETITION"
                             and (session.get("results_data") or {}).get("results")
                         ):
-                            triggered_coc_official_session_ids.append(str(session.get("_id") or ""))
+                            if settings.FANTASY_PK_ENABLED and category == "COC":
+                                triggered_coc_official_session_ids.append(str(session.get("_id") or ""))
+                            elif category in _engine_tier_categories and mode != "TEAM":
+                                triggered_engine_tier_official_session_ids.append(str(session.get("_id") or ""))
                     else:
                         candidate_doc["results_status"] = "OFFICIAL"
                         candidate_doc["results_verified_at"] = now_utc
@@ -1230,12 +1232,11 @@ async def run_auto_refresh_cycle(
                         summary["verified_official"] += 1
                         if str(candidate_doc.get("session_type") or "").strip().upper() == "COMPETITION":
                             triggered_competition_session_id = str(candidate_doc.get("_id") or "")
-                            if (
-                                settings.FANTASY_PK_ENABLED
-                                and category == "COC"
-                                and (candidate_doc.get("results_data") or {}).get("results")
-                            ):
-                                triggered_coc_official_session_ids.append(str(candidate_doc.get("_id") or ""))
+                            if (candidate_doc.get("results_data") or {}).get("results"):
+                                if settings.FANTASY_PK_ENABLED and category == "COC":
+                                    triggered_coc_official_session_ids.append(str(candidate_doc.get("_id") or ""))
+                                elif category in _engine_tier_categories and mode != "TEAM":
+                                    triggered_engine_tier_official_session_ids.append(str(candidate_doc.get("_id") or ""))
 
                 _register_training_target(candidate_doc, force_include=bool(new_pdf_urls))
             except Exception as e:
@@ -1265,6 +1266,18 @@ async def run_auto_refresh_cycle(
             except Exception as pk_exc:
                 logger.warning(
                     f"[Fantasy PK] Błąd rozliczania po konkursach COC {triggered_coc_official_session_ids}: {pk_exc}"
+                )
+
+        # Silnik cen FantaSKI (WC / FC): idempotentna aktualizacja po oficjalnych konkursach indywidualnych
+        if triggered_engine_tier_official_session_ids:
+            try:
+                from app.services.fantasy_pk.pricing_engine import update_engine_tier_prices_for_session
+
+                for tier_sid in dict.fromkeys(triggered_engine_tier_official_session_ids):
+                    await update_engine_tier_prices_for_session(db, tier_sid)
+            except Exception as tier_exc:
+                logger.warning(
+                    f"[FantaSKI Pricing] Błąd aktualizacji cen WC/FC dla {triggered_engine_tier_official_session_ids}: {tier_exc}"
                 )
 
         # Celowane automatyczne dociąganie PDF treningowych / serii próbnych

@@ -227,6 +227,30 @@ async def ensure_all_indexes(db):
         name="idx_pk_score_ledger_gw",
     )
 
+    # 8. Kolekcje wielocyklowego silnika cen FantaSKI (WC / FC — izolowane od esm_price_snapshots)
+    await _safe_index(
+        db["engine_tier_prices"],
+        [("tier", pymongo.ASCENDING), ("fis_code", pymongo.ASCENDING)],
+        unique=True,
+        name="idx_engine_tier_prices_tier_fis_unique",
+    )
+    await _safe_index(
+        db["engine_tier_prices"],
+        [("tier", pymongo.ASCENDING), ("price", pymongo.DESCENDING)],
+        name="idx_engine_tier_prices_tier_price",
+    )
+    await _safe_index(
+        db["engine_tier_price_history"],
+        [("tier", pymongo.ASCENDING), ("session_id", pymongo.ASCENDING), ("fis_code", pymongo.ASCENDING)],
+        unique=True,
+        name="idx_engine_tier_history_tier_session_fis_unique",
+    )
+    await _safe_index(
+        db["engine_tier_price_history"],
+        [("tier", pymongo.ASCENDING), ("fis_code", pymongo.ASCENDING), ("updated_at", pymongo.DESCENDING)],
+        name="idx_engine_tier_history_tier_fis_updated",
+    )
+
 
 async def create_all_indexes():
     print("=" * 60)

@@ -974,10 +974,13 @@ async def approve_session_review(request: Request, session_id: str):
         except Exception as exc:
             print(f"[ESM] Błąd triggera cen po zatwierdzeniu sesji {session_id}: {exc}")
 
+        cat_upper = str(review_session.get("category_code") or "").strip().upper()
+        type_upper = str(review_session.get("type") or "").strip().upper()
+        status_upper = str(review_session.get("results_status") or "").strip().upper()
         if (
             settings.FANTASY_PK_ENABLED
-            and str(review_session.get("category_code") or "").strip().upper() == "COC"
-            and str(review_session.get("results_status") or "").strip().upper() == "OFFICIAL"
+            and cat_upper == "COC"
+            and status_upper == "OFFICIAL"
         ):
             try:
                 from app.services.fantasy_pk.scoring_service import handle_official_coc_competitions
@@ -985,6 +988,17 @@ async def approve_session_review(request: Request, session_id: str):
                 await handle_official_coc_competitions(db, [session_id])
             except Exception as pk_exc:
                 print(f"[Fantasy PK] Błąd rozliczania po zatwierdzeniu sesji {session_id}: {pk_exc}")
+        elif (
+            cat_upper in {"WC", "OWG", "WSC", "SFWC", "FC"}
+            and type_upper != "TEAM"
+            and status_upper != "PROVISIONAL"
+        ):
+            try:
+                from app.services.fantasy_pk.pricing_engine import update_engine_tier_prices_for_session
+
+                await update_engine_tier_prices_for_session(db, session_id)
+            except Exception as tier_exc:
+                print(f"[FantaSKI Pricing] Błąd aktualizacji cen WC/FC po zatwierdzeniu sesji {session_id}: {tier_exc}")
 
     return {"message": f"Zmiany dla sesji {session_id} zostały zatwierdzone i zapisane w bazie."}
 
@@ -1132,12 +1146,22 @@ async def approve_all_session_reviews(request: Request):
         await db["sessions_review"].delete_many({"_id": {"$in": review_ids_to_del}})
         clear_cache("short")
         clear_cache("medium")
+        coc_official_ids: List[str] = []
+        tier_official_ids: List[str] = []
         for approved_doc in reviews:
             if str(approved_doc.get("session_type") or "").strip().upper() == "COMPETITION":
                 await notify_season_started_for_session(db, approved_doc)
                 results_list = (approved_doc.get("results_data") or {}).get("results")
                 if isinstance(results_list, list) and len(results_list) > 0:
-                    last_competition_session_id = str(approved_doc.get("_id") or "")
+                    sid_str = str(approved_doc.get("_id") or "")
+                    last_competition_session_id = sid_str
+                    cat_up = str(approved_doc.get("category_code") or "").strip().upper()
+                    type_up = str(approved_doc.get("type") or "").strip().upper()
+                    st_up = str(approved_doc.get("results_status") or "").strip().upper()
+                    if settings.FANTASY_PK_ENABLED and cat_up == "COC" and st_up == "OFFICIAL":
+                        coc_official_ids.append(sid_str)
+                    elif cat_up in {"WC", "OWG", "WSC", "SFWC", "FC"} and type_up != "TEAM" and st_up != "PROVISIONAL":
+                        tier_official_ids.append(sid_str)
 
         if last_competition_session_id:
             try:
@@ -1153,6 +1177,23 @@ async def approve_all_session_reviews(request: Request):
                 print(
                     f"[ESM] Błąd wspólnego triggera cen po approve-all (session={last_competition_session_id}): {exc}"
                 )
+
+        if coc_official_ids:
+            try:
+                from app.services.fantasy_pk.scoring_service import handle_official_coc_competitions
+
+                await handle_official_coc_competitions(db, coc_official_ids)
+            except Exception as pk_exc:
+                print(f"[Fantasy PK] Błąd rozliczania COC po approve-all: {pk_exc}")
+
+        if tier_official_ids:
+            try:
+                from app.services.fantasy_pk.pricing_engine import update_engine_tier_prices_for_session
+
+                for tier_sid in tier_official_ids:
+                    await update_engine_tier_prices_for_session(db, tier_sid)
+            except Exception as tier_exc:
+                print(f"[FantaSKI Pricing] Błąd aktualizacji cen WC/FC po approve-all: {tier_exc}")
 
     return {"message": f"Pomyślnie zatwierdzono {len(reviews)} sesji."}
 

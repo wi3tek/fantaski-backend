@@ -26,7 +26,7 @@ from app.services.fantasy_pk.constants import (
     utc_now,
 )
 from app.services.fantasy_pk.gameweek_service import get_editing_window_state, get_pk_gameweeks
-from app.services.fantasy_pk.pricing_engine import seed_pk_prices
+from app.services.fantasy_pk.pricing_engine import ensure_debutant_pk_prices, seed_pk_prices
 from app.services.fantasy_pk.settings_service import get_effective_pk_settings
 from app.services.fantasy_pk.scoring_service import (
     ensure_clubs_locked_for_gameweek,
@@ -70,6 +70,54 @@ async def _ensure_locked_gameweeks_processed(db, gameweeks: List[Dict[str, Any]]
             await ensure_clubs_locked_for_gameweek(db, gw)
 
 
+async def _collect_weekend_training_fis_codes(db, target_gw: Dict[str, Any]) -> set[int]:
+    """Zbiera kody FIS zawodników z sesji treningowych / próbnych danego weekendu COC (gdy brak QUA)."""
+    if db is None or not target_gw:
+        return set()
+    place = str(target_gw.get("place") or "").strip()
+    start_date = str(target_gw.get("start_date") or "")[:10]
+    event_id = str(target_gw.get("event_id") or "").strip()
+    if not start_date and not event_id:
+        return set()
+
+    date_filters: List[str] = []
+    if start_date:
+        try:
+            base_dt = datetime.date.fromisoformat(start_date)
+            date_filters = [(base_dt + datetime.timedelta(days=off)).isoformat() for off in (-2, -1, 0, 1, 2)]
+        except ValueError:
+            date_filters = [start_date]
+
+    query: Dict[str, Any] = {
+        "category_code": PK_CATEGORY_CODE,
+        "session_type": {"$in": ["TRAINING", "TRIAL"]},
+        "gender": {"$ne": "W"},
+        "is_cancelled": {"$ne": True},
+        "results_data.results.0": {"$exists": True},
+    }
+    if event_id:
+        query["event_id"] = event_id
+    elif place and date_filters:
+        query["event_place"] = place
+        query["date"] = {"$in": date_filters}
+    else:
+        return set()
+
+    docs = await db["sessions"].find(
+        query,
+        {"_id": 0, "results_data.results.fis_code": 1},
+    ).to_list(length=20)
+    codes: set[int] = set()
+    for doc in docs:
+        for row in (doc.get("results_data") or {}).get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            fc = normalize_fis_code(row.get("fis_code"))
+            if fc is not None:
+                codes.add(fc)
+    return codes
+
+
 async def _detect_active_coc_start_list(db, gameweeks: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Sprawdza oficjalną listę startową PDF dla najbliższego/aktywnego weekendu COC."""
     target_gw = next(
@@ -80,12 +128,28 @@ async def _detect_active_coc_start_list(db, gameweeks: List[Dict[str, Any]]) -> 
         None,
     )
     if not target_gw:
-        return {"found": False, "source_label": "", "codes": set(), "gameweek_id": None}
+        return {
+            "found": False,
+            "source_label": "",
+            "codes": set(),
+            "training_codes": set(),
+            "gameweek_id": None,
+            "event_place": None,
+            "start_date": None,
+        }
 
     place = str(target_gw.get("place") or "").strip()
     start_date = str(target_gw.get("start_date") or "").strip()
     if not place or not start_date:
-        return {"found": False, "source_label": "", "codes": set(), "gameweek_id": str(target_gw["_id"])}
+        return {
+            "found": False,
+            "source_label": "",
+            "codes": set(),
+            "training_codes": set(),
+            "gameweek_id": str(target_gw["_id"]),
+            "event_place": place or None,
+            "start_date": start_date or None,
+        }
 
     # Konkurs w weekendzie może być od start_date do start_date + 3 dni
     try:
@@ -107,12 +171,16 @@ async def _detect_active_coc_start_list(db, gameweeks: List[Dict[str, Any]]) -> 
             target_date_str=start_date,
             competition_type=PK_CATEGORY_CODE,
         )
+    training_codes = await _collect_weekend_training_fis_codes(db, target_gw)
 
     return {
         "found": bool(codes),
         "source_label": label or "",
         "codes": {int(c) for c in codes if normalize_fis_code(c) is not None},
+        "training_codes": training_codes,
         "gameweek_id": str(target_gw["_id"]),
+        "event_place": place,
+        "start_date": start_date[:10],
     }
 
 
@@ -172,13 +240,58 @@ async def _fetch_coc_season_points_map(db, season: str) -> Dict[int, int]:
     return totals
 
 
+def _serialize_recent_price_history(raw_history: Any, limit: int = 6) -> List[Dict[str, Any]]:
+    """Buduje lekką tablicę ostatnich zmian ceny PK do natychmiastowego wyświetlenia w modalu."""
+    if not isinstance(raw_history, list) or not raw_history:
+        return []
+    out: List[Dict[str, Any]] = []
+    for entry in raw_history[-max(1, int(limit)):]:
+        if not isinstance(entry, dict):
+            continue
+        price_raw = entry.get("price")
+        if price_raw is None:
+            continue
+        try:
+            price_val = round_pk_money(float(price_raw))
+        except (TypeError, ValueError):
+            continue
+        delta_raw = entry.get("delta")
+        try:
+            delta_val = round_pk_money(float(delta_raw)) if delta_raw is not None else 0.0
+        except (TypeError, ValueError):
+            delta_val = 0.0
+
+        date_val = str(entry.get("date") or "")[:10]
+        if not date_val:
+            dt_iso = _serialize_dt(entry.get("updated_at"))
+            date_val = dt_iso[:10] if dt_iso else ""
+
+        actual_pts_raw = entry.get("actual_pts")
+        actual_pts: Optional[int] = None
+        if actual_pts_raw is not None:
+            try:
+                actual_pts = int(actual_pts_raw)
+            except (TypeError, ValueError):
+                actual_pts = None
+
+        out.append({
+            "event_place": entry.get("event_place") or None,
+            "date": date_val or None,
+            "price": price_val,
+            "delta": delta_val,
+            "actual_pts": actual_pts,
+            "source": str(entry.get("source") or "seed"),
+        })
+    return out
+
+
 async def get_transfer_market(db) -> Dict[str, Any]:
     """
-    Zwraca listę skoczków Fantasy PK z cenami PK, formą z `COC` (`recent_ranks`),
-    punktami generalnymi PK z bieżącego i poprzedniego sezonu
+    Zwraca listę skoczków Fantasy PK z cenami PK, formą z `COC`/`WC`/`FC`,
+    ostatnią mini-historią zmian cen PK, punktami generalnymi PK z bieżącego i poprzedniego sezonu
     oraz flagą oficjalnej listy startowej PDF jeśli istnieje.
     """
-    cached = get_cached_value("short", "pk_transfer_market_v3")
+    cached = get_cached_value("short", "pk_transfer_market_v4")
     if cached is not None:
         return cached
 
@@ -191,7 +304,7 @@ async def get_transfer_market(db) -> Dict[str, Any]:
 
     price_docs, gameweeks, coc_pts_curr_map, coc_pts_prev_map, coc_pts_prev2_map = await asyncio.gather(
         db["pk_athletes_prices"]
-        .find({}, {"price_history": 0})
+        .find({}, {"price_history": {"$slice": -6}})
         .sort([("price", -1), ("full_name", 1)])
         .to_list(length=1000),
         get_pk_gameweeks(db),
@@ -200,10 +313,31 @@ async def get_transfer_market(db) -> Dict[str, Any]:
         _fetch_coc_season_points_map(db, prev2_season),
     )
 
+    existing_price_ids = {
+        fc for fc in (normalize_fis_code(d.get("_id") or d.get("fis_code")) for d in price_docs) if fc is not None
+    }
+    start_list_info = await _detect_active_coc_start_list(db, gameweeks)
+    debut_candidates = start_list_info["codes"] | set(start_list_info.get("training_codes") or set())
+    missing_debuts = debut_candidates - existing_price_ids
+    if missing_debuts:
+        created_debuts = await ensure_debutant_pk_prices(
+            db,
+            missing_debuts,
+            event_place=start_list_info.get("event_place"),
+            event_date=start_list_info.get("start_date"),
+        )
+        if created_debuts:
+            price_docs.extend(created_debuts.values())
+            price_docs.sort(key=lambda d: (-float(d.get("price", 0.1)), str(d.get("full_name") or "")))
+
     fis_codes = [d["fis_code"] for d in price_docs if d.get("fis_code") is not None]
-    recent_form_map, start_list_info, active_ath_docs = await asyncio.gather(
-        fetch_recent_form_map(db, fis_codes=fis_codes, categories=[PK_CATEGORY_CODE]),
-        _detect_active_coc_start_list(db, gameweeks),
+    recent_form_map, active_ath_docs = await asyncio.gather(
+        fetch_recent_form_map(
+            db,
+            fis_codes=fis_codes,
+            categories=[PK_CATEGORY_CODE],
+            include_tiers=("COC", "WC", "FC"),
+        ),
         db["athletes"]
         .find({"fis_code": {"$in": fis_codes}, "status": "Active", "isDisabled": {"$ne": True}}, {"_id": 0, "fis_code": 1})
         .to_list(length=len(fis_codes) + 10),
@@ -235,6 +369,11 @@ async def get_transfer_market(db) -> Dict[str, Any]:
             "coc_pts_prev2": int(coc_pts_prev2_map.get(fc, 0)),
             "recent_ranks": form.get("recent_ranks") or [],
             "recent_form": form.get("recent_form") or [],
+            "recent_ranks_wc": form.get("recent_ranks_wc") or [],
+            "recent_form_wc": form.get("recent_form_wc") or [],
+            "recent_ranks_fc": form.get("recent_ranks_fc") or [],
+            "recent_form_fc": form.get("recent_form_fc") or [],
+            "recent_price_history": _serialize_recent_price_history(doc.get("price_history"), limit=6),
             "on_start_list": fc in start_codes if start_list_info["found"] else False,
         })
 
@@ -250,7 +389,7 @@ async def get_transfer_market(db) -> Dict[str, Any]:
         },
         "athletes": athletes,
     }
-    set_cached_value("short", "pk_transfer_market_v3", payload)
+    set_cached_value("short", "pk_transfer_market_v4", payload)
     return payload
 
 
@@ -361,12 +500,17 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
 
     price_docs = await db["pk_athletes_prices"].find(
         {"_id": {"$in": all_8}},
-        {"price_history": 0},
+        {"price_history": {"$slice": -6}},
     ).to_list(length=16)
     price_by_fc = {int(d["_id"]): d for d in price_docs}
 
     recent_form_map, start_list_info, ledger_docs = await asyncio.gather(
-        fetch_recent_form_map(db, fis_codes=all_8, categories=[PK_CATEGORY_CODE]),
+        fetch_recent_form_map(
+            db,
+            fis_codes=all_8,
+            categories=[PK_CATEGORY_CODE],
+            include_tiers=("COC", "WC", "FC"),
+        ),
         _detect_active_coc_start_list(db, window["gameweeks"]),
         db["pk_score_ledger"]
         .find({"club_id": str(club["_id"])}, {"_id": 0})
@@ -389,6 +533,11 @@ async def get_my_club_details(db, current_user: Dict[str, Any]) -> Dict[str, Any
             "wc_bonus_flag": bool(doc.get("wc_bonus_flag", False)),
             "recent_ranks": form.get("recent_ranks") or [],
             "recent_form": form.get("recent_form") or [],
+            "recent_ranks_wc": form.get("recent_ranks_wc") or [],
+            "recent_form_wc": form.get("recent_form_wc") or [],
+            "recent_ranks_fc": form.get("recent_ranks_fc") or [],
+            "recent_form_fc": form.get("recent_form_fc") or [],
+            "recent_price_history": _serialize_recent_price_history(doc.get("price_history"), limit=6),
             "on_start_list": fc in start_codes if start_list_info["found"] else False,
         }
 
@@ -547,6 +696,22 @@ async def save_my_club(
     ).to_list(length=len(lookup_codes) + 5)
     price_map = {int(d["_id"]): round_pk_money(float(d.get("price", 0.1))) for d in price_docs}
     country_map = {int(d["_id"]): str(d.get("country_code") or "").strip().upper() for d in price_docs}
+
+    missing_requested = [fc for fc in requested_8 if fc not in price_map]
+    if missing_requested:
+        start_info = await _detect_active_coc_start_list(db, window["gameweeks"])
+        debut_candidates = start_info["codes"] | set(start_info.get("training_codes") or set())
+        eligible_missing = [fc for fc in missing_requested if fc in debut_candidates]
+        if eligible_missing:
+            created_debuts = await ensure_debutant_pk_prices(
+                db,
+                eligible_missing,
+                event_place=start_info.get("event_place"),
+                event_date=start_info.get("start_date"),
+            )
+            for fc, d_doc in created_debuts.items():
+                price_map[fc] = round_pk_money(float(d_doc.get("price", 0.1)))
+                country_map[fc] = str(d_doc.get("country_code") or "").strip().upper()
 
     try:
         norm_starters, norm_bench = validate_squad_composition(

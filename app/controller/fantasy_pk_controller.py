@@ -34,7 +34,11 @@ from app.services.fantasy_pk.league_service import (
     join_pk_league_by_code,
     remove_pk_league_member,
 )
-from app.services.fantasy_pk.pricing_engine import seed_pk_prices, update_pk_prices_for_session
+from app.services.fantasy_pk.pricing_engine import (
+    replay_season_prices,
+    seed_pk_prices,
+    update_pk_prices_for_session,
+)
 from app.services.fantasy_pk.scoring_service import ensure_clubs_locked_for_gameweek, score_gameweek
 from app.services.fantasy_pk.settings_service import get_effective_pk_settings, update_pk_settings
 from app.services.season_utils import get_current_fis_season_code
@@ -72,6 +76,11 @@ class RecalculatePkPricesRequest(BaseModel):
     session_id: Optional[str] = None
     limit_competitions: int = Field(default=15, ge=10, le=25)
     overwrite_existing: bool = True
+
+
+class ReplayPkPricesRequest(BaseModel):
+    season: Optional[str] = Field(default=None, max_length=12)
+    tiers: List[str] = Field(default_factory=lambda: ["COC", "WC", "FC"])
 
 
 class UpdatePkSettingsRequest(BaseModel):
@@ -293,6 +302,29 @@ async def admin_recalculate_pk_prices(
         limit_competitions=req.limit_competitions,
         overwrite_existing=req.overwrite_existing,
     )
+
+
+@router.post("/admin/replay-prices")
+@limiter.limit("5/minute")
+async def admin_replay_pk_prices(
+    request: Request,
+    payload: Optional[ReplayPkPricesRequest] = None,
+    _admin: dict = Depends(require_role(Role.ADMIN)),
+):
+    """
+    Endpoint ADMIN do pełnego chronologicznego odtworzenia (replay/backfill) cen
+    dla wybranego sezonu (domyślnie bieżącego) i cykli WC/COC/FC bez naruszania `pk_clubs`,
+    `pk_gameweeks`, `pk_score_ledger` ani `esm_price_snapshots`.
+    """
+    req = payload or ReplayPkPricesRequest()
+    try:
+        return await replay_season_prices(
+            request.app.database,
+            season=req.season,
+            tiers=req.tiers,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/admin/score-gameweek/{gw_id}", dependencies=[Depends(_require_fantasy_pk_enabled)])

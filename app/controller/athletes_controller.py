@@ -6,14 +6,14 @@ from datetime import datetime, date as dt_date, timezone
 import asyncio
 import re
 
-from app.auth import require_role
+from app.auth import get_current_user, require_role
 from app.services.auth_service import Role
 from app.services.season_utils import get_current_fis_season_code
 from app.infrastructure.cache import get_cached_value, set_cached_value
 from app.infrastructure.limiter import limiter
 from app.repository.athlete_repository import AthleteRepository, get_athlete_repository
 from app.services.dictionaries.dictionary_service import DictionaryService, get_dictionary_service
-from app.services.recent_form import fetch_recent_form_map, fetch_winter_cards_map
+from app.services.recent_form import WC_TIER_CATEGORIES, fetch_recent_form_map, fetch_winter_cards_map
 
 router = APIRouter(
     prefix="/athletes",
@@ -562,116 +562,35 @@ async def get_athlete_price_history(
     }
 
 
-@router.get("/{fis_code}/pk-price-history")
-@limiter.limit("60/minute")
-async def get_athlete_pk_price_history(
-    fis_code: int,
-    request: Request,
-    season: Optional[str] = Query(default=None, max_length=20),
-    user: dict = Depends(require_role(Role.USER_PRO, Role.ADMIN)),
-):
-    """
-    Zwraca historię cen PK (Puchar Kontynentalny / COC) aktualizowaną po każdym konkursie.
-    Zwraca `has_pk_history: False` dla skoczków, którzy nie startowali w PK.
-    """
-    db = request.app.database
-    season_filter = season.strip() if season and season.strip() else None
+async def _is_active_athlete(db, fis_code: int) -> bool:
+    """Sprawdza, czy zawodnik istnieje i ma status Active (nie jest wyłączony)."""
+    athlete = await db["athletes"].find_one(
+        {"fis_code": fis_code},
+        {"_id": 0, "status": 1, "isDisabled": 1},
+    )
+    if not athlete:
+        return False
+    return athlete.get("status") == "Active" and athlete.get("isDisabled") is not True
 
-    pk_doc = await db["pk_athletes_prices"].find_one(
-        {"_id": fis_code},
-        {"_id": 1, "price": 1, "price_history": 1, "last_coc_points_avg": 1},
-    )
-    ph_docs = (
-        await db["pk_price_history"]
-        .find({"fis_code": fis_code}, {"_id": 0})
-        .sort("updated_at", 1)
-        .to_list(length=500)
-    )
-    coc_participation = await db["sessions"].find_one(
-        {
-            "category_code": "COC",
-            "results_data.results.fis_code": {"$in": [fis_code, str(fis_code)]},
-        },
-        {"_id": 1},
-    )
-    has_pk_participation = bool(ph_docs or coc_participation)
-    if not has_pk_participation:
+
+async def _finalize_engine_points(
+    db,
+    merged: list[dict],
+    season_filter: Optional[str],
+    has_participation: bool,
+) -> dict:
+    """Wspólny formatter i deduplikator punktów historii cen dla cykli WC/COC/FC."""
+    if not merged or not has_participation:
         return {
-            "fis_code": fis_code,
-            "has_pk_history": False,
-            "season": season_filter,
+            "has_history": False,
             "seasons": [],
             "summary": None,
             "points": [],
         }
 
-    # Zbierz połączoną historię: pk_price_history (per konkurs) + seed/wpisy z pk_athletes_prices.price_history
-    merged: list[dict] = []
-    seen_session_ids: set[str] = set()
-    session_ids_to_lookup: set[str] = set()
-
-    for doc in ph_docs:
-        sid = str(doc.get("session_id") or "").strip()
-        if sid:
-            seen_session_ids.add(sid)
-            session_ids_to_lookup.add(sid)
-        dt = _parse_utc_datetime(doc.get("updated_at")) or _parse_utc_datetime(doc.get("date"))
-        price_raw = doc.get("price")
-        if dt is None or price_raw is None:
-            continue
-        merged.append({
-            "_dt": dt,
-            "_session_id": sid or None,
-            "date": dt.isoformat(),
-            "event_date": str(doc.get("date") or "")[:10] or None,
-            "event_place": doc.get("event_place") or None,
-            "source": "competition",
-            "price": round(float(price_raw), 2),
-            "previous_price": round(float(doc["previous_price"]), 2) if doc.get("previous_price") is not None else None,
-            "delta": round(float(doc["delta"]), 2) if doc.get("delta") is not None else None,
-            "actual_pts": doc.get("actual_pts"),
-            "expected_pts": doc.get("expected_pts"),
-        })
-
-    if pk_doc and isinstance(pk_doc.get("price_history"), list):
-        for entry in pk_doc["price_history"]:
-            if not isinstance(entry, dict):
-                continue
-            sid = str(entry.get("session_id") or "").strip()
-            if sid and sid in seen_session_ids:
-                continue
-            if sid:
-                session_ids_to_lookup.add(sid)
-            dt = _parse_utc_datetime(entry.get("updated_at")) or _parse_utc_datetime(entry.get("date"))
-            price_raw = entry.get("price")
-            if dt is None or price_raw is None:
-                continue
-            merged.append({
-                "_dt": dt,
-                "_session_id": sid or None,
-                "date": dt.isoformat(),
-                "event_date": str(entry.get("date") or "")[:10] or None,
-                "event_place": entry.get("event_place") or None,
-                "source": str(entry.get("source") or "seed"),
-                "price": round(float(price_raw), 2),
-                "previous_price": round(float(entry["previous_price"]), 2) if entry.get("previous_price") is not None else None,
-                "delta": round(float(entry["delta"]), 2) if entry.get("delta") is not None else None,
-                "actual_pts": entry.get("actual_pts"),
-                "expected_pts": entry.get("expected_pts"),
-            })
-
-    if not merged:
-        # Zawodnik skakał w COC, ale nie miał jeszcze wyliczonej historii cen PK
-        return {
-            "fis_code": fis_code,
-            "has_pk_history": False,
-            "season": season_filter,
-            "seasons": [],
-            "summary": None,
-            "points": [],
-        }
-
-    # Uzupełnij sezon i miejsce z kolekcji sessions
+    session_ids_to_lookup = {
+        str(item["_session_id"]) for item in merged if item.get("_session_id")
+    }
     session_meta: dict[str, dict] = {}
     if session_ids_to_lookup:
         s_docs = await db["sessions"].find(
@@ -685,7 +604,13 @@ async def get_athlete_pk_price_history(
                 "event_date": str(s.get("date") or "")[:10] or None,
             }
 
-    merged.sort(key=lambda x: (x.get("event_date") or x["date"][:10], 0 if x["source"] == "seed" else 1, x["_dt"]))
+    merged.sort(
+        key=lambda x: (
+            x.get("event_date") or x["date"][:10],
+            0 if x["source"] == "seed" else 1,
+            x["_dt"],
+        )
+    )
 
     all_points: list[dict] = []
     seasons_set: set[str] = set()
@@ -693,7 +618,7 @@ async def get_athlete_pk_price_history(
     for item in merged:
         meta = session_meta.get(item["_session_id"]) if item.get("_session_id") else None
         ev_date = item.get("event_date") or (meta.get("event_date") if meta else None)
-        resolved_season = (meta.get("season") if meta else None)
+        resolved_season = item.get("season") or (meta.get("season") if meta else None)
         if not resolved_season:
             try:
                 d_obj = dt_date.fromisoformat(ev_date) if ev_date else item["_dt"].date()
@@ -704,7 +629,11 @@ async def get_athlete_pk_price_history(
 
         price = item["price"]
         prev_price = item["previous_price"] if item["previous_price"] is not None else prev_seen
-        delta = item["delta"] if item["delta"] is not None else (round(price - prev_price, 2) if prev_price is not None else 0.0)
+        delta = (
+            item["delta"]
+            if item["delta"] is not None
+            else (round(price - prev_price, 2) if prev_price is not None else 0.0)
+        )
         prev_seen = price
 
         all_points.append({
@@ -722,12 +651,14 @@ async def get_athlete_pk_price_history(
         })
 
     available_seasons = sorted(seasons_set, reverse=True)
-    points = [p for p in all_points if p["season"] == season_filter] if season_filter else all_points
+    points = (
+        [p for p in all_points if p["season"] == season_filter]
+        if season_filter
+        else all_points
+    )
     if not points:
         return {
-            "fis_code": fis_code,
-            "has_pk_history": True,
-            "season": season_filter,
+            "has_history": True,
             "seasons": available_seasons,
             "summary": None,
             "points": [],
@@ -744,10 +675,222 @@ async def get_athlete_pk_price_history(
         "seasons": available_seasons,
     }
     return {
-        "fis_code": fis_code,
-        "has_pk_history": True,
-        "season": season_filter,
+        "has_history": True,
         "seasons": available_seasons,
         "summary": summary,
         "points": points,
+    }
+
+
+def _collect_merged_tier_entries(
+    ph_docs: list[dict],
+    price_doc: Optional[dict],
+) -> list[dict]:
+    """Łączy wpisy z kolekcji historii konkursowej i zagnieżdżonej tablicy `price_history`."""
+    merged: list[dict] = []
+    seen_session_ids: set[str] = set()
+
+    for doc in ph_docs:
+        sid = str(doc.get("session_id") or "").strip()
+        if sid:
+            seen_session_ids.add(sid)
+        dt = _parse_utc_datetime(doc.get("updated_at")) or _parse_utc_datetime(doc.get("date"))
+        price_raw = doc.get("price")
+        if dt is None or price_raw is None:
+            continue
+        merged.append({
+            "_dt": dt,
+            "_session_id": sid or None,
+            "date": dt.isoformat(),
+            "event_date": str(doc.get("date") or "")[:10] or None,
+            "event_place": doc.get("event_place") or None,
+            "season": str(doc.get("season") or "").strip() or None,
+            "source": "competition",
+            "price": round(float(price_raw), 2),
+            "previous_price": round(float(doc["previous_price"]), 2) if doc.get("previous_price") is not None else None,
+            "delta": round(float(doc["delta"]), 2) if doc.get("delta") is not None else None,
+            "actual_pts": doc.get("actual_pts"),
+            "expected_pts": doc.get("expected_pts"),
+        })
+
+    if price_doc and isinstance(price_doc.get("price_history"), list):
+        for entry in price_doc["price_history"]:
+            if not isinstance(entry, dict):
+                continue
+            sid = str(entry.get("session_id") or "").strip()
+            if sid and sid in seen_session_ids:
+                continue
+            dt = _parse_utc_datetime(entry.get("updated_at")) or _parse_utc_datetime(entry.get("date"))
+            price_raw = entry.get("price")
+            if dt is None or price_raw is None:
+                continue
+            merged.append({
+                "_dt": dt,
+                "_session_id": sid or None,
+                "date": dt.isoformat(),
+                "event_date": str(entry.get("date") or "")[:10] or None,
+                "event_place": entry.get("event_place") or None,
+                "season": str(entry.get("season") or "").strip() or None,
+                "source": str(entry.get("source") or "seed"),
+                "price": round(float(price_raw), 2),
+                "previous_price": round(float(entry["previous_price"]), 2) if entry.get("previous_price") is not None else None,
+                "delta": round(float(entry["delta"]), 2) if entry.get("delta") is not None else None,
+                "actual_pts": entry.get("actual_pts"),
+                "expected_pts": entry.get("expected_pts"),
+            })
+    return merged
+
+
+async def _load_tier_price_series(
+    db,
+    fis_code: int,
+    tier: str,
+    season_filter: Optional[str],
+) -> dict:
+    """Ładuje historię cen dla wybranego cyklu (`COC`, `WC`, `FC`) i weryfikuje starty w tym cyklu."""
+    clean_tier = tier.upper()
+    if clean_tier == "COC":
+        cats: Any = "COC"
+        price_doc, ph_docs, participation = await asyncio.gather(
+            db["pk_athletes_prices"].find_one(
+                {"_id": fis_code},
+                {"_id": 1, "price": 1, "price_history": 1},
+            ),
+            db["pk_price_history"]
+            .find({"fis_code": fis_code}, {"_id": 0})
+            .sort("updated_at", 1)
+            .to_list(length=500),
+            db["sessions"].find_one(
+                {
+                    "category_code": cats,
+                    "session_type": {"$in": ["COMPETITION", "QUA"]},
+                    "type": {"$ne": "TEAM"},
+                    "gender": {"$ne": "W"},
+                    "is_cancelled": {"$ne": True},
+                    "results_data.results.fis_code": {"$in": [fis_code, str(fis_code)]},
+                },
+                {"_id": 1},
+            ),
+        )
+        has_participation = bool(ph_docs or participation)
+    else:
+        cats = {"$in": list(WC_TIER_CATEGORIES)} if clean_tier == "WC" else "FC"
+        price_doc, ph_docs, participation = await asyncio.gather(
+            db["engine_tier_prices"].find_one(
+                {"_id": f"{clean_tier}_{fis_code}"},
+                {"_id": 1, "price": 1, "price_history": 1},
+            ),
+            db["engine_tier_price_history"]
+            .find({"tier": clean_tier, "fis_code": fis_code}, {"_id": 0})
+            .sort("updated_at", 1)
+            .to_list(length=500),
+            db["sessions"].find_one(
+                {
+                    "category_code": cats,
+                    "session_type": {"$in": ["COMPETITION", "QUA"]},
+                    "type": {"$ne": "TEAM"},
+                    "gender": {"$ne": "W"},
+                    "is_cancelled": {"$ne": True},
+                    "results_data.results.fis_code": {"$in": [fis_code, str(fis_code)]},
+                },
+                {"_id": 1},
+            ),
+        )
+        has_participation = bool(participation)
+
+    merged = _collect_merged_tier_entries(ph_docs, price_doc)
+    return await _finalize_engine_points(db, merged, season_filter, has_participation)
+
+
+@router.get("/{fis_code}/pk-price-history")
+@limiter.limit("60/minute")
+async def get_athlete_pk_price_history(
+    fis_code: int,
+    request: Request,
+    season: Optional[str] = Query(default=None, max_length=20),
+    user: dict = Depends(get_current_user),
+):
+    """
+    Zwraca historię cen PK (Puchar Kontynentalny / COC) aktualizowaną po każdym konkursie.
+    Dostępne dla wszystkich zalogowanych użytkowników; zwraca `has_pk_history: False` dla skoczków
+    nieaktywnych lub bez historii startów w PK.
+    """
+    db = request.app.database
+    season_filter = season.strip() if season and season.strip() else None
+
+    if not await _is_active_athlete(db, fis_code):
+        return {
+            "fis_code": fis_code,
+            "has_pk_history": False,
+            "season": season_filter,
+            "seasons": [],
+            "summary": None,
+            "points": [],
+        }
+
+    res = await _load_tier_price_series(db, fis_code, "COC", season_filter)
+    return {
+        "fis_code": fis_code,
+        "has_pk_history": bool(res["has_history"]),
+        "season": season_filter,
+        "seasons": res["seasons"],
+        "summary": res["summary"],
+        "points": res["points"],
+    }
+
+
+@router.get("/{fis_code}/engine-price-history")
+@limiter.limit("60/minute")
+async def get_athlete_engine_price_history(
+    fis_code: int,
+    request: Request,
+    season: Optional[str] = Query(default=None, max_length=20),
+    user: dict = Depends(get_current_user),
+):
+    """
+    Zwraca niezależne serie cenowe silnika FantaSKI (`WC`, `COC`, `FC`) dla zalogowanych użytkowników,
+    wyłącznie dla aktywnych zawodników i wyłącznie dla cykli, w których skoczek startował.
+    """
+    db = request.app.database
+    season_filter = season.strip() if season and season.strip() else None
+
+    if not await _is_active_athlete(db, fis_code):
+        return {
+            "fis_code": fis_code,
+            "has_history": False,
+            "available_tiers": [],
+            "season": season_filter,
+            "seasons": [],
+            "series": {},
+        }
+
+    wc_res, coc_res, fc_res = await asyncio.gather(
+        _load_tier_price_series(db, fis_code, "WC", season_filter),
+        _load_tier_price_series(db, fis_code, "COC", season_filter),
+        _load_tier_price_series(db, fis_code, "FC", season_filter),
+    )
+
+    tier_map = {"WC": wc_res, "COC": coc_res, "FC": fc_res}
+    available_tiers: list[str] = []
+    series: dict[str, dict] = {}
+    all_seasons_set: set[str] = set()
+
+    for tier_code in ("WC", "COC", "FC"):
+        tier_data = tier_map[tier_code]
+        if tier_data["has_history"] and tier_data["points"]:
+            available_tiers.append(tier_code)
+            series[tier_code] = {
+                "seasons": tier_data["seasons"],
+                "summary": tier_data["summary"],
+                "points": tier_data["points"],
+            }
+            all_seasons_set.update(tier_data["seasons"])
+
+    return {
+        "fis_code": fis_code,
+        "has_history": len(available_tiers) > 0,
+        "available_tiers": available_tiers,
+        "season": season_filter,
+        "seasons": sorted(all_seasons_set, reverse=True),
+        "series": series,
     }
