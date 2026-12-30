@@ -534,6 +534,24 @@ async def sync_season_calendar_metadata(
                 logger.warning(f"[CalendarSync] Błąd pobierania eventu {event_id} ({cur_season}/{cat}): {exc}")
                 continue
 
+            existing_projection = {
+                "_id": 1,
+                "event_id": 1,
+                "date": 1,
+                "time": 1,
+                "documents": 1,
+                "raceUrl": 1,
+                "codex": 1,
+                "title": 1,
+                "training_date": 1,
+                "training_time": 1,
+                "training_codex": 1,
+                "trial_date": 1,
+                "trial_time": 1,
+                "trainings_processed": 1,
+                "processed_training_urls": 1,
+                "results_data.results": {"$slice": 1},
+            }
             for race in details:
                 race_id = str(race.get("raceId") or "").strip()
                 codex = str(race.get("codex") or "").strip() or None
@@ -542,13 +560,14 @@ async def sync_season_calendar_metadata(
 
                 existing = None
                 if race_id and codex:
-                    existing = await sessions_col.find_one({"_id": f"{race_id}_{codex}"})
+                    existing = await sessions_col.find_one({"_id": f"{race_id}_{codex}"}, existing_projection)
                 if not existing and race_id:
                     existing = await sessions_col.find_one(
                         {
                             "raceId": race_id,
                             "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)(?:_\\d+)?$", "$options": "i"}},
-                        }
+                        },
+                        existing_projection,
                     )
                 if not existing and race.get("date") and race.get("session_type"):
                     existing = await sessions_col.find_one(
@@ -560,7 +579,8 @@ async def sync_season_calendar_metadata(
                             "gender": race.get("gender") or "M",
                             "title": race.get("title") or "",
                             "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)(?:_\\d+)?$", "$options": "i"}},
-                        }
+                        },
+                        existing_projection,
                     )
 
                 if existing is None:

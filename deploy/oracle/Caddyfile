@@ -1,0 +1,43 @@
+# ==============================================================================
+# FantaSKI API — Caddyfile (Automatic HTTPS via Let's Encrypt)
+# ==============================================================================
+# Works with:
+#   - Free DuckDNS subdomain (e.g. fantaski-api.duckdns.org)
+#   - Custom domain behind Cloudflare DNS (DNS-only or Proxied Full/Strict)
+#
+# Required env vars in .env:
+#   API_DOMAIN=fantaski-api.duckdns.org
+#   ACME_EMAIL=twoj-email@example.com
+# ==============================================================================
+
+{
+	email {$ACME_EMAIL}
+}
+
+{$API_DOMAIN} {
+	encode zstd gzip
+
+	# Forward all requests to the internal FastAPI container
+	reverse_proxy api:8000 {
+		health_uri /health
+		health_interval 30s
+		health_timeout 5s
+
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+
+	# Extra hardening (FastAPI also sets security headers)
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	log {
+		output stdout
+		format console
+		level INFO
+	}
+}

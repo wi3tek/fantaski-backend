@@ -6,10 +6,17 @@ from typing import Optional, List, Dict, Any, Union
 from fastapi import APIRouter, Request, HTTPException, Query, BackgroundTasks, Depends
 from pydantic import BaseModel, Field
 
-from app.infrastructure.cache import get_cached_value, set_cached_value
+from app.infrastructure.cache import clear_cache, get_cached_value, set_cached_value
 from app.infrastructure.limiter import limiter
 from app.services.weather.weather_service import get_weather_service
-from app.services.prediction.neural_network import get_prediction_manager
+from app.services.prediction.ml_storage import (
+    ensure_ml_reports_loaded,
+    ensure_nn_artifacts_loaded,
+)
+from app.services.prediction.neural_network import (
+    get_prediction_manager,
+    is_torch_available,
+)
 from app.services.prediction.backtester import get_walk_forward_backtester
 from app.services.prediction.auto_tuner import get_auto_tuner_manager
 from app.services.prediction.hyperparams_service import (
@@ -331,13 +338,25 @@ async def resolve_historical_startlist_codes(
     Rozwiązuje kody FIS dla wybranej historycznej sesji konkursowej ('competition')
     lub pełnej stawki weekendu ('weekend').
     """
-    anchor = await db["sessions"].find_one({"_id": source_session_id})
+    mode = (source_mode or "competition").strip().lower()
+    anchor_projection: Dict[str, int] = {
+        "_id": 1,
+        "event_place": 1,
+        "date": 1,
+        "category_code": 1,
+        "event_id": 1,
+        "title": 1,
+    }
+    if mode != "weekend":
+        anchor_projection["results_data.results.fis_code"] = 1
+        anchor_projection["results_data.results.status"] = 1
+
+    anchor = await db["sessions"].find_one({"_id": source_session_id}, anchor_projection)
     if not anchor:
         return [], ""
 
     place = str(anchor.get("event_place") or "").strip()
     s_date = str(anchor.get("date") or "").strip()[:10]
-    mode = (source_mode or "competition").strip().lower()
 
     if mode == "competition":
         codes = _extract_codes_from_session_results((anchor.get("results_data") or {}).get("results"))
@@ -545,6 +564,12 @@ async def get_available_athletes(
     """
     db = request.app.database
     target_cat = (competition_type or "WC").upper().strip()
+    cache_key = f"prediction_available_athletes_{target_cat}"
+    cached = get_cached_value("medium", cache_key)
+    if cached is not None:
+        return cached
+
+    await ensure_nn_artifacts_loaded(db)
     is_coc = target_cat == "COC"
     manager = get_prediction_manager()
     wc_set = manager.feature_extractor.wc_athletes_fis
@@ -554,7 +579,7 @@ async def get_available_athletes(
     # Znajdź zawodników, którzy zdobyli punkty (TOP 30) w bieżącym sezonie zimowym
     scored_set = set()
     try:
-        cursor_lat = db["sessions"].find({"date": {"$ne": None}}).sort("date", -1).limit(1)
+        cursor_lat = db["sessions"].find({"date": {"$ne": None}}, {"_id": 0, "date": 1}).sort("date", -1).limit(1)
         lat_list = await cursor_lat.to_list(1)
         if lat_list:
             latest_date = str(lat_list[0].get("date") or "2026-11-22")
@@ -572,7 +597,7 @@ async def get_available_athletes(
 
             comp_sessions = await db["sessions"].find(
                 scored_query,
-                {"results_data.results": 1},
+                {"_id": 0, "results_data.results.rank": 1, "results_data.results.fis_code": 1},
             ).to_list(100)
 
             for s in comp_sessions:
@@ -585,7 +610,10 @@ async def get_available_athletes(
     except Exception as e:
         logger.warning(f"Błąd podczas wyliczania punktujących w bieżącym sezonie: {e}")
 
-    athletes = await db["athletes"].find({"status": "Active"}).sort("full_name", 1).to_list(1500)
+    athletes = await db["athletes"].find(
+        {"status": "Active"},
+        {"_id": 0, "fis_code": 1, "full_name": 1, "country_code": 1, "price": 1},
+    ).sort("full_name", 1).to_list(1500)
 
     result = []
     for a in athletes:
@@ -601,6 +629,7 @@ async def get_available_athletes(
             "scored_current_season": code_str in scored_set
         })
 
+    set_cached_value("medium", cache_key, result)
     return result
 
 
@@ -617,6 +646,7 @@ async def predict_competition(
     - Z wielowymiarowymi profilami zawodników (konwersja presji, powtarzalność, afinitet skoczni).
     """
     db = request.app.database
+    await ensure_nn_artifacts_loaded(db)
     manager = get_prediction_manager()
 
     if not manager.is_trained:
@@ -658,7 +688,7 @@ async def predict_competition(
         }
         if is_coc:
             weekend_query["category_code"] = "COC"
-        cursor = db["sessions"].find(weekend_query).sort([("date", 1), ("time", 1)])
+        cursor = db["sessions"].find(weekend_query, _WEEKEND_SESSION_PROJECTION).sort([("date", 1), ("time", 1)])
         found_sessions = await cursor.to_list(25)
 
         # Odfiltruj ewentualną sesję tego samego konkursu o tej samej godzinie
@@ -870,8 +900,10 @@ async def predict_competition(
 @limiter.limit("60/minute")
 async def get_model_info(request: Request):
     """Zwraca aktualny stan, postęp treningu i metryki sieci neuronowej."""
+    db = getattr(request.app, "database", None)
+    await ensure_nn_artifacts_loaded(db)
     manager = get_prediction_manager()
-    retrain_state = await get_model_retrain_state(getattr(request.app, "database", None))
+    retrain_state = await get_model_retrain_state(db)
     return {
         "is_trained": manager.is_trained,
         "model_path": str(manager.model is not None),
@@ -881,6 +913,25 @@ async def get_model_info(request: Request):
         "wc_athletes_count": len(manager.feature_extractor.wc_athletes_fis),
         **retrain_state,
     }
+
+
+_WEEKEND_SESSION_PROJECTION = {
+    "_id": 1,
+    "raceId": 1,
+    "date": 1,
+    "time": 1,
+    "hillSize": 1,
+    "hillType": 1,
+    "event_place": 1,
+    "session_type": 1,
+    "race_category": 1,
+    "category_code": 1,
+    "title": 1,
+    "results_data.results.fis_code": 1,
+    "results_data.results.jumps": 1,
+    "results_data.results.total_points": 1,
+    "results_data.results.rank": 1,
+}
 
 
 _SESSION_PROJECTION = {
@@ -916,6 +967,8 @@ async def _run_retraining_task(db):
         from app.services.prediction.ml_storage import save_nn_artifacts_to_db
         await save_nn_artifacts_to_db(db, manager)
         await clear_model_needs_retrain(db)
+        clear_cache("short")
+        clear_cache("medium")
     except Exception as e:
         manager.mark_training_failed(str(e))
         logger.error(f"Błąd zadania w tle trenowania modelu: {e}")
@@ -931,6 +984,12 @@ async def trigger_retrain(
     admin: dict = Depends(require_role(Role.ADMIN))
 ):
     """Uruchamia ponowny trening sieci neuronowej w tle (wymaga uprawnień ADMIN)."""
+    if not is_torch_available():
+        raise HTTPException(
+            status_code=409,
+            detail="Trening sieci neuronowej wymaga PyTorch (requirements-ml.txt), który jest wyłączony na lekkim kontenerze produkcyjnym. Uruchom trening przez worker GitHub Actions lub lokalnie.",
+        )
+
     manager = get_prediction_manager()
     if manager.is_training:
         raise HTTPException(status_code=409, detail="Trening sieci neuronowej jest już w toku.")
@@ -972,6 +1031,7 @@ async def _run_backtest_task(db):
 @limiter.limit("60/minute")
 async def get_backtest_status(request: Request):
     """Zwraca bieżący postęp oraz ostatnie zapisane wyniki walidacji Walk-Forward."""
+    await ensure_ml_reports_loaded(getattr(request.app, "database", None))
     return get_walk_forward_backtester().get_status()
 
 
@@ -983,6 +1043,12 @@ async def trigger_backtest(
     admin: dict = Depends(require_role(Role.ADMIN))
 ):
     """Uruchamia kroczącą walidację historyczną Walk-Forward po sezonach (wymaga uprawnień ADMIN)."""
+    if not is_torch_available():
+        raise HTTPException(
+            status_code=409,
+            detail="Walidacja Walk-Forward Backtest wymaga PyTorch (requirements-ml.txt), który jest wyłączony na lekkim kontenerze produkcyjnym. Uruchom backtest lokalnie z requirements-ml.txt.",
+        )
+
     backtester = get_walk_forward_backtester()
     if backtester.is_running:
         raise HTTPException(status_code=409, detail="Backtest Walk-Forward jest już w toku.")
@@ -1047,6 +1113,7 @@ async def _run_autotune_task(db):
 @limiter.limit("60/minute")
 async def get_autotune_status(request: Request):
     """Zwraca bieżący postęp oraz ostatnie wyniki 2-etapowego Auto-Tunera."""
+    await ensure_ml_reports_loaded(getattr(request.app, "database", None))
     return get_auto_tuner_manager().get_status()
 
 
@@ -1058,6 +1125,12 @@ async def trigger_autotune(
     admin: dict = Depends(require_role(Role.ADMIN)),
 ):
     """Uruchamia automatyczne 2-etapowe strojenie parametrów z walidacją holdout i zapisem w MongoDB."""
+    if not is_torch_available():
+        raise HTTPException(
+            status_code=409,
+            detail="Auto-Tuning wymaga PyTorch (requirements-ml.txt), który jest wyłączony na lekkim kontenerze produkcyjnym. Uruchom Auto-Tuner lokalnie z requirements-ml.txt.",
+        )
+
     tuner = get_auto_tuner_manager()
     if tuner.is_running:
         raise HTTPException(status_code=409, detail="Auto-Tuning sieci neuronowej jest już w toku.")

@@ -1,7 +1,8 @@
 # app/services/stats/generate_standings.py
 from collections import defaultdict
+from app.services.competition_metadata import TCS_VENUES
 from app.services.dictionaries.dictionary_service import DictionaryService
-from app.services.draft_service import TCS_VENUES, _tournament_default_bounds
+from app.services.draft_service import _tournament_default_bounds
 from app.services.hill_service import normalize_place_name
 
 

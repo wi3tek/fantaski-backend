@@ -17,6 +17,7 @@ from app.model.StandingsRequest import StandingsRequest
 from app.services.stats.search_results import search_athlete_results
 from app.services.stats.generate_standings import generate_standings_from_db
 from app.services.recent_form import fetch_recent_form_map
+from app.services.text_utils import normalize_search_text as _norm_weekend_text
 from app.services.dictionaries.dictionary_service import DictionaryService, get_dictionary_service
 from app.infrastructure.cache import clear_cache, get_cached_value, set_cached_value
 from app.services.prediction.retrain_state import mark_model_needs_retrain
@@ -644,15 +645,6 @@ async def refresh_weekend_event(
         "trainings_pending": pending_pdf_count,
         "trainings_dispatched": dispatched_pdf_worker,
     }
-
-
-def _norm_weekend_text(value: Optional[str]) -> str:
-    txt = str(value or "").strip().lower()
-    if not txt:
-        return ""
-    decomposed = unicodedata.normalize("NFKD", txt)
-    ascii_txt = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return re.sub(r"\s+", " ", ascii_txt).strip()
 
 
 def _parse_iso_date_safe(value: Optional[str]) -> Optional[datetime.date]:
@@ -1715,19 +1707,56 @@ async def finish_live_results_endpoint(
 # Dodaj na górze pliku, jeśli brakuje
 # z fastapi import Request
 
+async def _load_form_data_places(db, dicts: dict) -> list[str]:
+    """
+    Leniwie buduje posortowaną listę unikalnych miejscowości skoczni:
+    1) z lekkiej kolekcji `hills` (`distinct("place")`),
+    2) w przypadku pustej kolekcji `hills` fallback na indeksowane `sessions.distinct("event_place")`,
+    3) fallback na ewentualny słownik w `app.state.dicts["hills"]` (testy / tryb offline).
+    """
+    raw_places: list[str] = []
+    if db is not None:
+        for col_name, field_name in (("hills", "place"), ("sessions", "event_place")):
+            try:
+                col = db[col_name]
+            except Exception:
+                col = None
+            if col is None:
+                continue
+            try:
+                if hasattr(col, "distinct"):
+                    vals = await col.distinct(field_name)
+                else:
+                    docs = await col.find({}, {"_id": 0, field_name: 1}).to_list(length=5000)
+                    vals = [d.get(field_name) for d in docs if isinstance(d, dict)]
+                raw_places = [str(v).strip() for v in (vals or []) if v and str(v).strip()]
+                if raw_places:
+                    break
+            except Exception:
+                continue
+
+    if not raw_places:
+        hills_list = (dicts or {}).get("hills", [])
+        raw_places = [
+            str(h.get("name") or h.get("place") or "").strip()
+            for h in hills_list
+            if isinstance(h, dict) and (h.get("name") or h.get("place"))
+        ]
+
+    return sorted({p for p in raw_places if p})
+
+
 @router.get("/form-data")
 @limiter.limit("60/minute")
 async def get_stats_form_data(request: Request):
-    """Zwraca słowniki (w tym dynamicznie wygenerowane skocznie, kategorie i sesje) dla wyszukiwarki statystyk."""
-    cached = get_cached_value("medium", "stats_form_data")
+    """Zwraca słowniki (w tym leniwie budowane miejscowości skoczni z cache 'long', kategorie i sesje) dla wyszukiwarki statystyk."""
+    cached = get_cached_value("long", "stats_form_data")
     if cached is not None:
         return cached
 
-    dicts = request.app.state.dicts
-
-    # Z całego słownika hills wyciągamy tylko unikalne nazwy miejscowości
-    hills_list = dicts.get("hills", [])
-    places = sorted(list(set([h["name"] for h in hills_list if h.get("name")])))
+    dicts = getattr(request.app.state, "dicts", None) or {}
+    db = getattr(request.app, "database", None)
+    places = await _load_form_data_places(db, dicts)
 
     result = {
         "places": places,
@@ -1735,7 +1764,7 @@ async def get_stats_form_data(request: Request):
         "categories": dicts.get("categories", {}),
         "sessions": dicts.get("sessions", {})
     }
-    set_cached_value("medium", "stats_form_data", result)
+    set_cached_value("long", "stats_form_data", result)
     return result
 
 

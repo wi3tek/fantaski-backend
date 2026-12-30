@@ -1,9 +1,9 @@
 import math
 import datetime
-import unicodedata
 from typing import Dict, Any, List, Optional, Set
 import numpy as np
 
+from app.services.text_utils import normalize_tokens_text
 from app.services.prediction.prediction_config import (
     RACE_CATEGORY_WEIGHTS,
     SESSION_TYPE_WEIGHTS,
@@ -52,11 +52,9 @@ def normalize_place_name(place: Optional[str]) -> str:
     """Normalizuje nazwę miejscowości skoczni (usuwa polskie/specjalne znaki i ujednolica warianty)."""
     if not place:
         return ""
-    raw = unicodedata.normalize("NFKD", str(place))
-    ascii_str = "".join(ch for ch in raw if not unicodedata.combining(ch)).lower().strip()
+    ascii_str = normalize_tokens_text(place, keep_hyphen=False)
     ascii_str = ascii_str.replace("od radhostem", "pod radhostem").replace("kulm mitterndorf", "bad mitterndorf")
-    cleaned = " ".join("".join(c if c.isalnum() else " " for c in ascii_str).split())
-    return cleaned
+    return " ".join(ascii_str.split())
 
 
 def places_match_norm(norm_a: str, tok_a: str, norm_b: str) -> bool:

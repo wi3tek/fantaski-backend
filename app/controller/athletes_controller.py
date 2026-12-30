@@ -236,24 +236,6 @@ async def find_athlete(
     return athlete
 
 
-@router.get("/all")
-@limiter.limit("30/minute")
-async def get_all_athletes(
-        request: Request,
-        limit: int = Query(default=200, ge=1, le=500),
-        repo: AthleteRepository = Depends(get_athlete_repository),
-        dictionaries: DictionaryService = Depends(get_dictionary_service),
-        current_user: Optional[dict] = Depends(get_current_user_optional),
-):
-    athletes = await repo.find_all(limit=limit)  # type: ignore
-    esm_allowed = _is_esm_connected(current_user)
-    for athlete in athletes:
-        athlete["flagUrl"] = dictionaries.get_flag_url(athlete.get("country_code"))
-        if not esm_allowed:
-            _strip_esm_price_fields(athlete)
-    return athletes
-
-
 @router.get("/names")
 @limiter.limit("60/minute")
 async def get_names(request: Request, repo: AthleteRepository = Depends(get_athlete_repository)):
@@ -929,43 +911,6 @@ async def _load_tier_price_series(
         has_participation,
         eligible_seasons=eligible_seasons,
     )
-
-
-@router.get("/{fis_code}/pk-price-history")
-@limiter.limit("60/minute")
-async def get_athlete_pk_price_history(
-    fis_code: int,
-    request: Request,
-    season: Optional[str] = Query(default=None, max_length=20),
-    user: dict = Depends(get_current_user),
-):
-    """
-    Zwraca historię cen PK (Puchar Kontynentalny / COC) aktualizowaną po każdym konkursie.
-    Dostępne dla wszystkich zalogowanych użytkowników; zwraca `has_pk_history: False` dla skoczków
-    nieaktywnych lub bez historii startów w PK.
-    """
-    db = request.app.database
-    season_filter = season.strip() if season and season.strip() else None
-
-    if not await _is_active_athlete(db, fis_code):
-        return {
-            "fis_code": fis_code,
-            "has_pk_history": False,
-            "season": season_filter,
-            "seasons": [],
-            "summary": None,
-            "points": [],
-        }
-
-    res = await _load_tier_price_series(db, fis_code, "COC", season_filter)
-    return {
-        "fis_code": fis_code,
-        "has_pk_history": bool(res["has_history"]),
-        "season": season_filter,
-        "seasons": res["seasons"],
-        "summary": res["summary"],
-        "points": res["points"],
-    }
 
 
 @router.get("/{fis_code}/engine-price-history")

@@ -4,7 +4,6 @@ from app.controller.auth_controller import router as auth_router
 from app.controller.athletes_controller import router as athletes_router
 from app.controller.admin_controller import router as admin_router
 from app.controller.stats_controller import router as stats_router
-from app.controller.pdf_scraper_controller import router as pdf_router
 from app.controller.hills_controller import router as hills_router
 from app.controller.prediction_controller import router as prediction_router
 from app.controller.esm_controller import router as esm_router
@@ -42,11 +41,6 @@ class _RedactTokenFilter(logging.Filter):
 
 
 logging.getLogger("uvicorn.access").addFilter(_RedactTokenFilter())
-try:
-    import torch
-    torch.set_num_threads(1)
-except Exception:
-    pass
 
 def load_dictionaries():
     """
@@ -121,54 +115,20 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"Uwaga: Nie udało się załadować hiperparametrów predykcji z MongoDB: {e}")
 
-    # Automatyczne zapewnienie kompletu indeksów produkcyjnych (users, draft, notifications, sessions, athletes, hills)
-    try:
-        from app.scripts.setup_indexes import ensure_all_indexes
-        await ensure_all_indexes(app.database)
-    except Exception as e:
-        print(f"Błąd podczas tworzenia indeksów MongoDB: {e}")
+    # Opcjonalne zapewnienie indeksów przy starcie (w production domyślnie wyłączone — uruchamiane przez setup_indexes.py przy deployu)
+    if settings.RUN_INDEX_SYNC_ON_STARTUP:
+        try:
+            from app.scripts.setup_indexes import ensure_all_indexes
+            await ensure_all_indexes(app.database)
+        except Exception as e:
+            print(f"Błąd podczas tworzenia indeksów MongoDB: {e}")
+    else:
+        print("Pominięto synchronizację indeksów MongoDB przy starcie (RUN_INDEX_SYNC_ON_STARTUP=False).")
 
-    # Ładowanie modelu NN (wagi + stan ekstraktora gzip) oraz raportów backtest/auto-tuner z MongoDB
-    try:
-        from app.services.prediction.ml_storage import load_ml_artifacts_from_db
-        await load_ml_artifacts_from_db(app.database)
-    except Exception as e:
-        print(f"Uwaga: Nie udało się załadować artefaktów ML z MongoDB: {e}")
-
+    # Słowniki statyczne (lista miejscowości / skoczni budowana jest leniwie w /stats/form-data,
+    # a artefakty ML ładowane są leniwie przy pierwszym wywołaniu endpointów /prediction/*)
     app.state.dicts = load_dictionaries()
-
-    # NOWOŚĆ: Agregacja w MongoDB do zbudowania hill_dictionary
-    try:
-        # $group zgrupujebnam unikalne kombinacje tych 4 pól z kolekcji sessions
-        cursor = app.database["sessions"].aggregate([
-            {
-                "$group": {
-                    "_id": {
-                        "name": "$event_place",
-                        "hill_country": "$event_country",
-                        "hill_size": "$hillSize",
-                        "hill_type": "$hillType"
-                    }
-                }
-            }
-        ])
-
-        hills = []
-        async for doc in cursor:
-            h = doc["_id"]
-            if h.get("name"):
-                hills.append(h)
-
-        # Sortowanie alfabetyczne po nazwie miejscowości
-        hills.sort(key=lambda x: x["name"])
-        app.state.dicts["hills"] = hills
-        print(f"Załadowano {len(hills)} unikalnych konfiguracji skoczni z MongoDB do RAM.")
-
-    except Exception as e:
-        print(f"Błąd podczas budowania słownika skoczni z MongoDB: {e}")
-        app.state.dicts["hills"] = []
-
-    print("Wszystkie słowniki aplikacyjne zostały pomyślnie załadowane do RAM.")
+    print("Podstawowe słowniki aplikacyjne zostały załadowane do RAM (ML i miejscowości: tryb lazy).")
 
     bootstrap_pricing_task = None
     if settings.ENVIRONMENT.lower() not in {"test", "testing"}:
@@ -270,7 +230,6 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(athletes_router)
 app.include_router(stats_router)
-app.include_router(pdf_router, prefix="/api/v1")
 app.include_router(hills_router)
 app.include_router(prediction_router)
 app.include_router(esm_router)

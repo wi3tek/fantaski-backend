@@ -10,13 +10,7 @@ import pymupdf
 from app.infrastructure.cache import get_cached_value, set_cached_value
 from app.services.scrapers.http_client import safe_get
 from app.services.scrapers.sync_coordinator import run_in_scraper_executor
-
-
-def _norm_ascii(text: str) -> str:
-    s = str(text or "").strip().upper()
-    s = s.replace("Ł", "L").replace("Ø", "O").replace("ß", "SS").replace("Æ", "AE")
-    decomposed = unicodedata.normalize("NFKD", s)
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+from app.services.text_utils import normalize_ascii_upper as _norm_ascii
 
 
 def _extract_and_match_start_list_sync(pdf_bytes: bytes, active_athletes: List[Dict[str, Any]]) -> List[int]:

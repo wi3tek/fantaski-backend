@@ -10,9 +10,6 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from pymongo import UpdateOne, ReplaceOne, DeleteOne
 
-import httpx
-import pdfplumber
-
 from app import config
 from app.infrastructure.cache import clear_cache
 from app.infrastructure.limiter import limiter
@@ -264,16 +261,38 @@ async def get_season_missing_sessions(request: Request, season: str):
     - Brakujące w bazie lub oznaczone błędem 429 do wznowienia
     """
     db = request.app.database
-    cursor = db["sessions"].find({
-        "season": season,
-        "$or": [
-            {"results_data.results": {"$in": [None, []]}},
-            {"results_data": None},
-            {"results_data.results": {"$exists": False}},
-            {"is_cancelled": True},
-            {"results_data.is_cancelled": True}
-        ]
-    }).sort([("date", 1), ("_id", 1)])
+    missing_projection = {
+        "_id": 1,
+        "codex": 1,
+        "raceId": 1,
+        "date": 1,
+        "time": 1,
+        "event_place": 1,
+        "event_country": 1,
+        "hillSize": 1,
+        "hill_size_unit": 1,
+        "title": 1,
+        "category_code": 1,
+        "raceUrl": 1,
+        "is_cancelled": 1,
+        "scrape_status": 1,
+        "scrape_error": 1,
+        "results_data.is_cancelled": 1,
+        "results_data.results": {"$slice": 1},
+    }
+    cursor = db["sessions"].find(
+        {
+            "season": season,
+            "$or": [
+                {"results_data.results": {"$in": [None, []]}},
+                {"results_data": None},
+                {"results_data.results": {"$exists": False}},
+                {"is_cancelled": True},
+                {"results_data.is_cancelled": True}
+            ]
+        },
+        missing_projection,
+    ).sort([("date", 1), ("_id", 1)])
 
     missing_list = []
     cancelled_list = []
@@ -922,12 +941,22 @@ async def refresh_results(request: Request, payload: RefreshRequest):
 async def get_pending_session_reviews(request: Request):
     db = request.app.database
     # Sortujemy od najnowszych dat, aby świeżo pobrane sesje były na górze listy
-    reviews = await db["sessions_review"].find().sort([("date", -1), ("_id", -1)]).to_list(500)
+    # Wykluczamy ciężkie pole weather (ignorowane przez diff w panelu admina)
+    reviews = await db["sessions_review"].find({}, {"weather": 0}).sort([("date", -1), ("_id", -1)]).to_list(500)
+
+    codex_ids = [r["_id"] for r in reviews if r.get("_id") is not None]
+    originals_by_id = {}
+    if codex_ids:
+        orig_docs = await db["sessions"].find(
+            {"_id": {"$in": codex_ids}},
+            {"weather": 0},
+        ).to_list(length=len(codex_ids))
+        originals_by_id = {d["_id"]: d for d in orig_docs}
 
     enriched_reviews = []
     for review in reviews:
         codex = review["_id"]
-        original = await db["sessions"].find_one({"_id": codex})
+        original = originals_by_id.get(codex)
         enriched_reviews.append({
             "codex": codex,
             "new_data": review,
@@ -1265,20 +1294,6 @@ async def get_refresh_trainings_status(request: Request):
     return local_status
 
 
-@router.get("/worker-status")
-@limiter.limit("60/minute")
-async def get_external_worker_status(request: Request):
-    """Zwraca ostatni zapisany status zewnętrznego workera GitHub Actions z MongoDB."""
-    ext_status = await read_worker_training_status(request.app.database)
-    return ext_status or {
-        "is_running": False,
-        "stage": "idle",
-        "percent_complete": 0.0,
-        "current_item": None,
-        "last_message": "Brak zarejestrowanych uruchomień zewnętrznego workera.",
-    }
-
-
 @router.post("/refresh-trainings/start")
 @limiter.limit("30/minute")
 async def start_refresh_trainings(
@@ -1375,92 +1390,6 @@ async def check_single_training(req: CheckerRequest, request: Request):
     db = request.app.database
     result = await process_single_pdf_debug(db, req.url, req.codex, req.race_id)
     return result
-
-
-# Model zapytania
-class PdfplumberRequest(BaseModel):
-    url: str
-
-
-# Funkcja synchroniczna do parsowania (pdfplumber mocno obciąża procesor)
-def analyze_pdf_with_pdfplumber(pdf_bytes: bytes):
-    results = []
-    # pdfplumber otwiera strumień bajtów bezpośrednio z pamięci RAM
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for page_num, page in enumerate(pdf.pages):
-            page_data = {
-                "page": page_num + 1,
-                "status": "",
-                "tables_found": 0,
-                "extracted_rows": []
-            }
-
-            # Próbujemy wyciągnąć tabele
-            tables = page.extract_tables()
-
-            if len(tables) > 0:
-                page_data["status"] = "ZNALEZIONO TABELE"
-                page_data["tables_found"] = len(tables)
-                # Spłaszczamy tabele do jednej listy wierszy dla łatwiejszego podglądu
-                for table in tables:
-                    for row in table:
-                        page_data["extracted_rows"].append(row)
-            else:
-                page_data["status"] = "BRAK TABEL (pdfplumber widzi to tylko jako zwykły tekst)"
-
-            results.append(page_data)
-
-    return results
-
-
-@router.post("/test-pdfplumber")
-async def test_pdfplumber_endpoint(req: PdfplumberRequest):
-    """
-    Endpoint debugujący. Pobiera PDF z podanego publicznego URL i sprawdza,
-    jak pdfplumber widzi w nim tabele.
-    """
-    from urllib.parse import urlparse
-    import ipaddress
-    import socket
-
-    parsed = urlparse((req.url or "").strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return {"success": False, "error": "Dozwolone są wyłącznie publiczne adresy HTTP/HTTPS."}
-
-    try:
-        resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
-        if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_link_local or resolved_ip.is_reserved:
-            return {"success": False, "error": "Niedozwolony adres docelowy."}
-    except Exception:
-        return {"success": False, "error": "Nie można zweryfikować nazwy hosta."}
-
-    try:
-        # 1. Pobieramy plik z URL
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-            response = await client.get(req.url, headers=config.DEFAULT_HEADERS)
-            response.raise_for_status()
-
-            # Sprawdzamy czy to faktycznie PDF
-            if b"%PDF" not in response.content[:10]:
-                return {"error": "Pobrany plik nie jest prawidłowym dokumentem PDF."}
-
-            pdf_bytes = response.content
-
-        # 2. Odpalamy pdfplumber w osobnym wątku (żeby nie zablokować FastAPI)
-        analysis_result = await asyncio.to_thread(analyze_pdf_with_pdfplumber, pdf_bytes)
-
-        return {
-            "success": True,
-            "url": req.url,
-            "pages_analyzed": len(analysis_result),
-            "results": analysis_result
-        }
-
-    except Exception:
-        return {
-            "success": False,
-            "error": "Nie udało się pobrać lub przeanalizować wskazanego dokumentu PDF."
-        }
 
 
 # =====================================================================

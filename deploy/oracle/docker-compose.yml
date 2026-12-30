@@ -1,0 +1,125 @@
+# ==============================================================================
+# FantaSKI Backend — Oracle Cloud Always Free (ARM64 Ampere A1)
+# ==============================================================================
+# Usage:
+#   1) API only (e.g. behind Cloudflare Tunnel / external proxy):
+#        docker compose up -d --build
+#   2) API + Caddy (automatic HTTPS for DuckDNS / custom domain):
+#        docker compose --profile caddy up -d --build
+#   3) API + Caddy + local MongoDB (optional, see README.md before enabling):
+#        docker compose --profile caddy --profile mongo up -d --build
+#
+# NOTE ON WORKERS vs SCHEDULER:
+#   - Recommended (2 workers, zero duplicate loops):
+#       UVICORN_WORKERS=2
+#       ENABLE_IN_PROCESS_SCHEDULER=false   (keep GitHub Actions sync-worker.yml active)
+#   - Self-contained 24/7 in-process scheduler (no GitHub Actions jitter):
+#       UVICORN_WORKERS=1
+#       ENABLE_IN_PROCESS_SCHEDULER=true
+# ==============================================================================
+
+services:
+  api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: fantaski-backend:local
+    container_name: fantaski-api
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_ENV: production
+      ENVIRONMENT: production
+      PORT: "8000"
+      # Override in .env: set UVICORN_WORKERS=1 if ENABLE_IN_PROCESS_SCHEDULER=true
+      UVICORN_WORKERS: "${UVICORN_WORKERS:-2}"
+      ENABLE_IN_PROCESS_SCHEDULER: "${ENABLE_IN_PROCESS_SCHEDULER:-false}"
+      RUN_INDEX_SYNC_ON_STARTUP: "${RUN_INDEX_SYNC_ON_STARTUP:-false}"
+      ALLOW_IN_PROCESS_PDF_PARSING: "${ALLOW_IN_PROCESS_PDF_PARSING:-true}"
+    # Exposed on localhost only by default so traffic goes through Caddy/Cloudflare Tunnel.
+    # For direct testing without a reverse proxy, change to "8000:8000" temporarily.
+    ports:
+      - "${API_BIND_ADDR:-127.0.0.1}:8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - fantaski_net
+
+  # Optional: Caddy reverse proxy with automatic HTTPS (Let's Encrypt)
+  # Enable with: docker compose --profile caddy up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: fantaski-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_DOMAIN: "${API_DOMAIN:-api.example.com}"
+      ACME_EMAIL: "${ACME_EMAIL:-admin@example.com}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - fantaski_net
+
+  # Optional: Local MongoDB (only if migrating away from MongoDB Atlas)
+  # Enable with: docker compose --profile mongo up -d
+  # IMPORTANT: configure automated offsite backups before using in production!
+  mongo:
+    image: mongo:7.0
+    container_name: fantaski-mongo
+    profiles: ["mongo"]
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: "${MONGO_ROOT_USER:-fantaski}"
+      MONGO_INITDB_ROOT_PASSWORD: "${MONGO_ROOT_PASSWORD:-change_me_strong_password}"
+      MONGO_INITDB_DATABASE: "${MONGO_DB_NAME:-FIS_DATA_DB_PROD}"
+    # Bound to internal Docker network only — never expose 27017 publicly.
+    volumes:
+      - mongo_data:/data/db
+    command: ["--wiredTigerCacheSizeGB", "1.0"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - fantaski_net
+
+volumes:
+  caddy_data:
+  caddy_config:
+  mongo_data:
+
+networks:
+  fantaski_net:
+    driver: bridge

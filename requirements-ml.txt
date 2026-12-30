@@ -1,0 +1,5 @@
+# Lightweight CPU wheel index for PyTorch (used only for ML training / backtesting / auto-tuning)
+# Install alongside requirements.txt: pip install -r requirements.txt -r requirements-ml.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch>=2.2.0

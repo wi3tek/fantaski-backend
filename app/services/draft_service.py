@@ -8,6 +8,11 @@ from bson import ObjectId
 
 from app.infrastructure.cache import get_cached_value, set_cached_value
 from app.services.auth_service import Role, is_pro_role
+from app.services.competition_metadata import (
+    PLANICA_7_VENUES,
+    RAW_AIR_VENUES,
+    TCS_VENUES,
+)
 from app.services.prediction.calendar_service import parse_date_range_end, parse_date_range_start
 from app.services.scrapers.scraper import fetch_fis_calendar
 from app.services.scrapers.sync_coordinator import run_in_scraper_executor
@@ -25,10 +30,6 @@ ALLOWED_DRAFT_CATEGORIES = {
     "COC",
     "FC",
 }
-
-TCS_VENUES = {"oberstdorf", "garmisch-partenkirchen", "garmisch partenkirchen", "innsbruck", "bischofshofen"}
-RAW_AIR_VENUES = {"oslo", "lillehammer", "trondheim", "vikersund"}
-PLANICA_7_VENUES = {"planica"}
 
 DEFAULT_PICKS_PER_PLAYER = 6
 MIN_PICKS_PER_PLAYER = 3

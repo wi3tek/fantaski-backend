@@ -1,6 +1,5 @@
 import httpx
 import urllib.parse
-import unicodedata
 import re
 import logging
 import math
@@ -8,6 +7,8 @@ import uuid
 from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 import asyncio
+from app.config import DEFAULT_HEADERS
+from app.services.text_utils import normalize_tokens_text
 from pymongo import UpdateOne
 from app import config
 from app.infrastructure.cache import clear_cache
@@ -126,18 +127,8 @@ async def _resolve_competition_context(
 
     return context_session_id, competitions_since_prev
 
-DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
-}
-
-POLISH_MAP = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
-
 def normalize_text(text: str) -> str:
-    text = text.translate(POLISH_MAP)
-    nfkd = unicodedata.normalize("NFKD", text)
-    ascii_text = nfkd.encode("ASCII", "ignore").decode("utf-8")
-    clean = re.sub(r"[^a-zA-Z0-9\s-]", " ", ascii_text)
-    return clean.strip().lower()
+    return normalize_tokens_text(text, keep_hyphen=True)
 
 def extract_significant_tokens(text: str) -> list[str]:
     tokens = re.split(r"[\s-]+", normalize_text(text))

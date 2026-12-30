@@ -8,15 +8,15 @@ from typing import List, Dict
 import os
 from datetime import datetime
 from app.services.scrapers.http_client import safe_get
+from app.config import DEFAULT_HEADERS as BASE_DEFAULT_HEADERS
 
 # --- Konfiguracja ---
 BASE_URL = "https://www.fis-ski.com"
 AJAX_BASE = "https://data.fis-ski.com/fis_athletes/ajax/athletessearchfunctions/load_athleteslist.html"
 DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    **BASE_DEFAULT_HEADERS,
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.fis-ski.com"
+    "Referer": "https://www.fis-ski.com",
 }
 DEFAULT_LIMIT = 1000
 

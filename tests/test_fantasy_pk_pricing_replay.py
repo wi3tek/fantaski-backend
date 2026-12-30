@@ -23,7 +23,6 @@ os.environ.setdefault("APP_ENV", "test")
 from app.controller.athletes_controller import (
     find_athlete,
     get_athlete_engine_price_history,
-    get_athlete_pk_price_history,
     get_athlete_price_history,
 )
 from app.controller.fantasy_pk_controller import (
@@ -620,10 +619,6 @@ class TestCrossTierPricingAndReplay2027(unittest.IsolatedAsyncioTestCase):
         }
         req = _make_request(db)
 
-        pk_hist_1001 = await get_athlete_pk_price_history(1001, req, season=None, user=regular_user)
-        self.assertTrue(pk_hist_1001["has_pk_history"])
-        self.assertEqual(len(pk_hist_1001["points"]), 3)
-
         # Przed osiągnięciem progu 3 startów w danym cyklu i sezonie profil nie pokazuje ceny tego cyklu
         engine_1001_below = await get_athlete_engine_price_history(1001, req, season=None, user=regular_user)
         self.assertFalse(engine_1001_below["has_history"])
@@ -697,8 +692,6 @@ class TestCrossTierPricingAndReplay2027(unittest.IsolatedAsyncioTestCase):
         engine_retired = await get_athlete_engine_price_history(2001, req, season=None, user=regular_user)
         self.assertFalse(engine_retired["has_history"])
         self.assertEqual(engine_retired["available_tiers"], [])
-        pk_retired = await get_athlete_pk_price_history(2001, req, season=None, user=regular_user)
-        self.assertFalse(pk_retired["has_pk_history"])
 
         engine_no_hist = await get_athlete_engine_price_history(2003, req, season=None, user=regular_user)
         self.assertFalse(engine_no_hist["has_history"])

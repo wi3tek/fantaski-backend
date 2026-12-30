@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     # In-process scheduler & dynamic session-window settings
     # (ustaw ENABLE_IN_PROCESS_SCHEDULER=false przy zewnętrznym workerze GitHub Actions)
     ENABLE_IN_PROCESS_SCHEDULER: bool = True
+    # Synchronizacja indeksów MongoDB przy starcie API (w production domyślnie false — uruchamiane skryptem/deployem)
+    RUN_INDEX_SYNC_ON_STARTUP: bool = default_env != "production"
     # Na produkcji (Render 512 MB RAM) ciężkie parsowanie PDF (PyMuPDF find_tables) powinno działać w workerze GitHub Actions
     ALLOW_IN_PROCESS_PDF_PARSING: bool = default_env != "production"
     # Auto-Season Calendar Sync (bezobsługowe przejście na kolejne sezony: 2028, 2029, ...)

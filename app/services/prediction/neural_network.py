@@ -1,14 +1,16 @@
-import json
-import math
-import logging
 import datetime
+import importlib.util
+import io
+import json
+import logging
+import math
+import pickle
+import sys
+import zipfile
 from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional, Callable
 
 import numpy as np
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
 
 from app.services.prediction.feature_extractor import (
     SkiFeatureExtractor,
@@ -32,9 +34,197 @@ logger = logging.getLogger(__name__)
 
 MODEL_DIR = Path(__file__).resolve().parent.parent.parent / "model_weights"
 MODEL_PATH = MODEL_DIR / "ski_jumping_nn.pt"
+WEIGHTS_JSON_PATH = MODEL_DIR / "ski_jumping_nn_weights.json"
 META_PATH = MODEL_DIR / "model_meta.json"
 FEATURE_EXTRACTOR_PATH = MODEL_DIR / "feature_extractor_state.json"
 BACKTEST_PATH = MODEL_DIR / "backtest_results.json"
+
+REQUIRED_STATE_DICT_KEYS = (
+    "backbone.0.weight",
+    "backbone.0.bias",
+    "backbone.1.weight",
+    "backbone.1.bias",
+    "backbone.4.weight",
+    "backbone.4.bias",
+    "backbone.5.weight",
+    "backbone.5.bias",
+    "head.weight",
+    "head.bias",
+)
+
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_ERF_VECTORIZED = np.frompyfunc(math.erf, 1, 1)
+
+
+class TorchUnavailableError(ImportError):
+    """Podnoszony przy próbie użycia treningu/backtestu/auto-tunera bez zainstalowanego PyTorch."""
+
+
+def is_torch_available() -> bool:
+    """Sprawdza dostępność pakietu torch bez importowania go do pamięci."""
+    if "torch" in sys.modules:
+        return sys.modules["torch"] is not None
+    try:
+        return importlib.util.find_spec("torch") is not None
+    except Exception:
+        return False
+
+
+def _require_torch():
+    if "torch" in sys.modules and sys.modules["torch"] is None:
+        raise TorchUnavailableError(
+            "PyTorch (torch) nie jest zainstalowany w lekkim środowisku produkcyjnym. "
+            "Trening, backtest i auto-tuning wymagają instalacji requirements-ml.txt."
+        )
+    try:
+        import torch
+        import torch.nn as nn
+        return torch, nn
+    except ImportError as exc:
+        raise TorchUnavailableError(
+            "PyTorch (torch) nie jest zainstalowany w lekkim środowisku produkcyjnym. "
+            "Trening, backtest i auto-tuning wymagają instalacji requirements-ml.txt."
+        ) from exc
+
+
+def _gelu_np(x: np.ndarray) -> np.ndarray:
+    x64 = np.asarray(x, dtype=np.float64)
+    erf_vals = _ERF_VECTORIZED(x64 * _INV_SQRT2).astype(np.float64)
+    return (x64 * 0.5 * (1.0 + erf_vals)).astype(np.float32)
+
+
+def _layer_norm_np(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray,
+    eps: float = 1e-5,
+) -> np.ndarray:
+    mean = x.mean(axis=-1, keepdims=True)
+    var = x.var(axis=-1, keepdims=True)
+    normed = (x - mean) / np.sqrt(var + eps)
+    return (normed * weight + bias).astype(np.float32, copy=False)
+
+
+def _sigmoid_np(z: np.ndarray) -> np.ndarray:
+    z64 = np.clip(np.asarray(z, dtype=np.float64), -88.0, 88.0)
+    return (1.0 / (1.0 + np.exp(-z64))).astype(np.float32)
+
+
+class NumpySkiJumpingNN:
+    """
+    Czysto-NumPy inferencja dla dwugłowicowej sieci SkiJumpingNN (18 -> 64 -> 32 -> 2).
+    Odwzorowuje warstwy Linear + LayerNorm + GELU + sigmoid dokładnie tak jak PyTorch eval(),
+    bez importowania torch w procesie produkcyjnym API.
+    """
+
+    def __init__(self, weights: Dict[str, Any]):
+        parsed: Dict[str, np.ndarray] = {}
+        for key in REQUIRED_STATE_DICT_KEYS:
+            if key not in weights:
+                raise ValueError(f"Brak wymaganego tensora wag '{key}' w state_dict.")
+            parsed[key] = np.ascontiguousarray(np.asarray(weights[key], dtype=np.float32))
+        self.weights = parsed
+
+    def eval(self) -> "NumpySkiJumpingNN":
+        return self
+
+    def forward(self, x: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[np.newaxis, :]
+        w = self.weights
+        h = arr @ w["backbone.0.weight"].T + w["backbone.0.bias"]
+        h = _layer_norm_np(h, w["backbone.1.weight"], w["backbone.1.bias"])
+        h = _gelu_np(h)
+        h = h @ w["backbone.4.weight"].T + w["backbone.4.bias"]
+        h = _layer_norm_np(h, w["backbone.5.weight"], w["backbone.5.bias"])
+        h = _gelu_np(h)
+        raw = h @ w["head.weight"].T + w["head.bias"]
+        quality = _sigmoid_np(raw[:, 0:1])
+        dist_ratio = raw[:, 1:2]
+        return np.concatenate([quality, dist_ratio], axis=1)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        return self.forward(x)
+
+    def to_weights_dict(self) -> Dict[str, Any]:
+        return {k: v.tolist() for k, v in self.weights.items()}
+
+    @classmethod
+    def from_weights_dict(cls, data: Dict[str, Any]) -> "NumpySkiJumpingNN":
+        return cls(data)
+
+    @classmethod
+    def from_torch_state_dict(cls, state_dict: Dict[str, Any]) -> "NumpySkiJumpingNN":
+        arrays: Dict[str, np.ndarray] = {}
+        for k, v in state_dict.items():
+            if hasattr(v, "detach"):
+                arrays[k] = v.detach().cpu().numpy()
+            else:
+                arrays[k] = np.asarray(v, dtype=np.float32)
+        return cls(arrays)
+
+
+class _PtStorageMarker:
+    def __init__(self, key: str, dtype: Any, numel: int):
+        self.key = key
+        self.dtype = dtype
+        self.numel = numel
+
+
+def load_state_dict_from_pt_bytes(pt_bytes: bytes) -> Dict[str, np.ndarray]:
+    """
+    Odczytuje wagi z pliku PyTorch .pt (ZIP + pickle state_dict) w czystym Pythonie/NumPy,
+    bez potrzeby instalowania lub importowania pakietu torch.
+    """
+    from collections import OrderedDict
+
+    dtype_map = {
+        "FloatStorage": np.float32,
+        "DoubleStorage": np.float64,
+        "HalfStorage": np.float16,
+        "IntStorage": np.int32,
+        "LongStorage": np.int64,
+    }
+
+    with zipfile.ZipFile(io.BytesIO(pt_bytes), "r") as zf:
+        names = zf.namelist()
+        pkl_name = next((n for n in names if n.endswith("/data.pkl") or n == "data.pkl"), None)
+        if pkl_name is None:
+            raise ValueError("Nieobsługiwany format archiwum .pt (brak data.pkl).")
+        prefix = pkl_name[: -len("data.pkl")]
+        pkl_data = zf.read(pkl_name)
+
+        class _RestrictedPtUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str):
+                if (module, name) == ("collections", "OrderedDict"):
+                    return OrderedDict
+                if (module, name) in {
+                    ("torch._utils", "_rebuild_tensor_v2"),
+                    ("torch._utils", "_rebuild_tensor"),
+                }:
+                    def _rebuild_tensor(storage, storage_offset, size, stride, *args, **kwargs):
+                        raw = zf.read(f"{prefix}data/{storage.key}")
+                        arr = np.frombuffer(raw, dtype=storage.dtype)
+                        total = 1
+                        for s in size:
+                            total *= int(s)
+                        sliced = arr[int(storage_offset): int(storage_offset) + total]
+                        return np.array(sliced, dtype=np.float32).reshape(tuple(int(s) for s in size)).copy()
+                    return _rebuild_tensor
+                if module == "torch" and name in dtype_map:
+                    return dtype_map[name]
+                raise pickle.UnpicklingError(f"Niedozwolony symbol w .pt: {module}.{name}")
+
+            def persistent_load(self, pid):
+                if isinstance(pid, tuple) and len(pid) >= 5 and pid[0] == "storage":
+                    return _PtStorageMarker(str(pid[2]), pid[1], int(pid[4]))
+                raise pickle.UnpicklingError(f"Nieobsługiwany persistent_id w .pt: {pid}")
+
+        loaded = _RestrictedPtUnpickler(io.BytesIO(pkl_data)).load()
+        if not isinstance(loaded, dict):
+            raise ValueError("Plik .pt nie zawiera słownika state_dict.")
+        return {str(k): np.asarray(v, dtype=np.float32) for k, v in loaded.items()}
 
 
 def calculate_fis_jump_points(dist: float, hs: float, ht: str = "LARGE", headwind: float = 0.0) -> float:
@@ -67,36 +257,67 @@ def calculate_fis_jump_points(dist: float, hs: float, ht: str = "LARGE", headwin
     return dist_pts + style_pts + wind_pts
 
 
-class SkiJumpingNN(nn.Module):
-    """
-    Dwugłowicowa sieć neuronowa do prognozowania wyników konkursów skoków narciarskich.
-    Wejście: 18 czystych cech (w tym bieżący weekend 0-4 dni, szybko wygasające treningi, doświadczenie do dnia t).
-    Wyjście:
-      - col 0: pred_quality w (0, 1) — znormalizowana jakość konkursowa (ranking + punkty relatywne)
-      - col 1: pred_dist_ratio — stosunek długości skoku do rozmiaru skoczni HS
-    100% Permutation-Invariant (niezależna od kolejności listy startowej).
-    """
+_TORCH_NN_CLASS: Optional[type] = None
 
-    def __init__(self, input_dim: int = INPUT_FEATURES_DIM, dropout: float = 0.12):
-        super().__init__()
-        self.backbone = nn.Sequential(
-            nn.Linear(input_dim, 64),
-            nn.LayerNorm(64),
-            nn.GELU(),
-            nn.Dropout(dropout),
 
-            nn.Linear(64, 32),
-            nn.LayerNorm(32),
-            nn.GELU(),
-        )
-        self.head = nn.Linear(32, 2)
+def _get_torch_nn_class():
+    """Leniwie definiuje klasę PyTorch SkiJumpingNN wyłącznie przy aktywnym torch (trening/backtest)."""
+    global _TORCH_NN_CLASS
+    if _TORCH_NN_CLASS is not None:
+        return _TORCH_NN_CLASS
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.backbone(x)
-        raw = self.head(h)
-        quality = torch.sigmoid(raw[:, 0:1])
-        dist_ratio = raw[:, 1:2]
-        return torch.cat([quality, dist_ratio], dim=1)
+    _, nn = _require_torch()
+
+    class SkiJumpingNN(nn.Module):
+        """
+        Dwugłowicowa sieć neuronowa do prognozowania wyników konkursów skoków narciarskich.
+        Wejście: 18 czystych cech (w tym bieżący weekend 0-4 dni, szybko wygasające treningi, doświadczenie do dnia t).
+        Wyjście:
+          - col 0: pred_quality w (0, 1) — znormalizowana jakość konkursowa (ranking + punkty relatywne)
+          - col 1: pred_dist_ratio — stosunek długości skoku do rozmiaru skoczni HS
+        100% Permutation-Invariant (niezależna od kolejności listy startowej).
+        """
+
+        def __init__(self, input_dim: int = INPUT_FEATURES_DIM, dropout: float = 0.12):
+            super().__init__()
+            self.backbone = nn.Sequential(
+                nn.Linear(input_dim, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+                nn.Dropout(dropout),
+
+                nn.Linear(64, 32),
+                nn.LayerNorm(32),
+                nn.GELU(),
+            )
+            self.head = nn.Linear(32, 2)
+
+        def forward(self, x):
+            h = self.backbone(x)
+            raw = self.head(h)
+            quality = self._sigmoid(raw[:, 0:1])
+            dist_ratio = raw[:, 1:2]
+            return self._cat_cols(quality, dist_ratio)
+
+        @staticmethod
+        def _sigmoid(t):
+            torch, _ = _require_torch()
+            return torch.sigmoid(t)
+
+        @staticmethod
+        def _cat_cols(a, b):
+            torch, _ = _require_torch()
+            return torch.cat([a, b], dim=1)
+
+    _TORCH_NN_CLASS = SkiJumpingNN
+    globals()["SkiJumpingNN"] = SkiJumpingNN
+    return SkiJumpingNN
+
+
+def __getattr__(name: str):
+    if name == "SkiJumpingNN":
+        return _get_torch_nn_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def build_training_dataset(
@@ -213,12 +434,19 @@ def fit_ski_jumping_nn(
     loss_quality_weight: float = 0.75,
     seed: int = 42,
     epoch_cb: Optional[Callable[[int, float, float], None]] = None,
-) -> Tuple[SkiJumpingNN, float, int, float]:
+) -> Tuple[Any, float, int, float]:
     """
     Trenuje model SkiJumpingNN z chronologicznym podziałem Train (starsze 85%) / Val (najnowsze 15%),
     ważoną funkcją straty (loss_quality_weight * jakość + (1 - loss_quality_weight) * dystans).
     Używa wektorowego krojenia tensorów dla maksymalnej szybkości na CPU.
     """
+    torch, nn = _require_torch()
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
+    SkiJumpingNNCls = _get_torch_nn_class()
+
     torch.manual_seed(seed)
     np.random.seed(seed)
 
@@ -241,7 +469,7 @@ def fit_ski_jumping_nn(
     w_val = torch.tensor(w_arr[train_size:], dtype=torch.float32)
     val_w_sum = float(w_val.sum().clamp(min=1e-6).item())
 
-    model = SkiJumpingNN(input_dim=INPUT_FEATURES_DIM, dropout=dropout)
+    model = SkiJumpingNNCls(input_dim=INPUT_FEATURES_DIM, dropout=dropout)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
     loss_fn = nn.SmoothL1Loss(reduction="none", beta=0.08)
@@ -295,7 +523,7 @@ def fit_ski_jumping_nn(
 
 class PredictionModelManager:
     def __init__(self):
-        self.model: Optional[SkiJumpingNN] = None
+        self.model: Optional[Any] = None
         self.feature_extractor: SkiFeatureExtractor = SkiFeatureExtractor()
         self.metadata: Dict[str, Any] = {}
         self.is_trained: bool = False
@@ -341,9 +569,10 @@ class PredictionModelManager:
         }
 
     def load_model(self) -> bool:
-        """Ładuje wytrenowaną sieć neuronową i stan ekstraktora z dysku (z kontrolą kompatybilności cech)."""
+        """Ładuje wytrenowaną sieć neuronową (w czystym NumPy) i stan ekstraktora z dysku."""
         try:
-            if MODEL_PATH.exists() and META_PATH.exists():
+            has_weights = WEIGHTS_JSON_PATH.exists() or MODEL_PATH.exists()
+            if has_weights and META_PATH.exists():
                 with open(META_PATH, "r", encoding="utf-8") as f:
                     meta = json.load(f)
 
@@ -354,9 +583,18 @@ class PredictionModelManager:
                     self.is_trained = False
                     return False
 
-                saved_dropout = float((meta.get("hyperparams") or {}).get("dropout", 0.12))
-                model = SkiJumpingNN(input_dim=INPUT_FEATURES_DIM, dropout=saved_dropout)
-                model.load_state_dict(torch.load(MODEL_PATH, map_location=torch.device("cpu"), weights_only=True))
+                if WEIGHTS_JSON_PATH.exists():
+                    with open(WEIGHTS_JSON_PATH, "r", encoding="utf-8") as f:
+                        model = NumpySkiJumpingNN.from_weights_dict(json.load(f))
+                else:
+                    pt_bytes = MODEL_PATH.read_bytes()
+                    try:
+                        model = NumpySkiJumpingNN(load_state_dict_from_pt_bytes(pt_bytes))
+                    except Exception:
+                        torch, _ = _require_torch()
+                        state = torch.load(io.BytesIO(pt_bytes), map_location=torch.device("cpu"), weights_only=True)
+                        model = NumpySkiJumpingNN.from_torch_state_dict(state)
+
                 model.eval()
                 self.model = model
                 self.metadata = meta
@@ -366,7 +604,7 @@ class PredictionModelManager:
                         self.feature_extractor.from_dict(json.load(f))
 
                 self.is_trained = True
-                logger.info(f"Załadowano model SkiJumpingNN {INPUT_FEATURES_DIM} cech (wytrenowany: {self.metadata.get('trained_at')})")
+                logger.info(f"Załadowano model SkiJumpingNN (NumPy, {INPUT_FEATURES_DIM} cech, wytrenowany: {self.metadata.get('trained_at')})")
                 return True
         except Exception as e:
             logger.warning(f"Nie udało się załadować zapisanego modelu: {e}")
@@ -398,6 +636,8 @@ class PredictionModelManager:
             self.training_started_at = datetime.datetime.now()
 
         try:
+            torch, _ = _require_torch()
+
             def _extract_progress(idx_s: int, total_s: int):
                 self.training_progress_pct = 10.0 + (idx_s / total_s) * 25.0
                 self.training_message = f"Ekstrakcja {INPUT_FEATURES_DIM} cech ({idx_s}/{total_s} sesji)..."
@@ -428,7 +668,7 @@ class PredictionModelManager:
                 self.training_progress_pct = 35.0 + (ep / self.total_epochs) * 60.0
                 self.training_message = f"Epoka {ep}/{self.total_epochs} — strata train: {tr_loss:.4f}, val: {va_loss:.4f}"
 
-            model, best_val_loss, best_epoch, best_dist_mse = fit_ski_jumping_nn(
+            torch_model, best_val_loss, best_epoch, best_dist_mse = fit_ski_jumping_nn(
                 X_arr,
                 y_arr,
                 w_arr,
@@ -439,10 +679,13 @@ class PredictionModelManager:
                 loss_quality_weight=float(hp["loss_quality_weight"]),
                 epoch_cb=_epoch_progress,
             )
-            self.model = model
+            numpy_model = NumpySkiJumpingNN.from_torch_state_dict(torch_model.state_dict())
+            self.model = numpy_model
 
             MODEL_DIR.mkdir(parents=True, exist_ok=True)
-            torch.save(self.model.state_dict(), MODEL_PATH)
+            torch.save(torch_model.state_dict(), MODEL_PATH)
+            with open(WEIGHTS_JSON_PATH, "w", encoding="utf-8") as f:
+                json.dump(numpy_model.to_weights_dict(), f)
 
             mae_dist = float(math.sqrt(max(0.0, best_dist_mse)) * 135.0)
             num_samples = int(len(X_arr))
@@ -497,7 +740,7 @@ class PredictionModelManager:
         target_time: Optional[str] = None,
         target_race_id: Optional[str] = None,
         target_session_id: Optional[str] = None,
-        model_override: Optional[SkiJumpingNN] = None,
+        model_override: Optional[Any] = None,
         fe_override: Optional[SkiFeatureExtractor] = None,
         hyperparams: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
@@ -563,10 +806,16 @@ class PredictionModelManager:
         if not valid_athletes:
             return []
 
-        X_tensor = torch.tensor(np.array(feature_matrix), dtype=torch.float32)
-
-        with torch.no_grad():
-            preds = active_model(X_tensor).numpy()
+        feature_arr = np.array(feature_matrix, dtype=np.float32)
+        if isinstance(active_model, NumpySkiJumpingNN):
+            preds = active_model(feature_arr)
+        elif hasattr(active_model, "state_dict"):
+            preds = NumpySkiJumpingNN.from_torch_state_dict(active_model.state_dict())(feature_arr)
+        else:
+            torch, _ = _require_torch()
+            X_tensor = torch.tensor(feature_arr, dtype=torch.float32)
+            with torch.no_grad():
+                preds = active_model(X_tensor).numpy()
 
         results = []
         base_points_list = []
