@@ -709,8 +709,8 @@ def _extract_fis_schedule_info(
             if row_gender in {"M", "W"} and row_gender != gender_up:
                 continue
 
-        date_div = row.find(attrs={"data-date": True}) or row.select_one("div.timezone-date")
-        time_div = row.find(attrs={"data-time": True}) or row.select_one("div.timezone-time")
+        date_div = row.find(attrs={"data-date": True}) or row.select_one(".timezone-date")
+        time_div = row.find(attrs={"data-time": True}) or row.select_one(".timezone-time")
         pl_date: Optional[str] = None
         pl_time: Optional[str] = None
 
@@ -744,7 +744,7 @@ def _extract_fis_schedule_info(
                 trial_hits.append((pl_date or str(fallback_date or "")[:10], pl_time))
                 continue
 
-        if "training" in low or cat_txt in {"TRA", "TRN"}:
+        if "training" in low or "official training" in low or re.search(r"\bo\.t\.", low) or cat_txt in {"TRA", "TRN"}:
             if not any(skip in low for skip in ("start list", ".pdf", "media stats")) or "training" in low:
                 codex_el = row.select_one("[data-ga-codex]")
                 tr_codex = _normalize_codex(codex_el.get("data-ga-codex")) if codex_el else None
@@ -762,20 +762,23 @@ def _extract_fis_schedule_info(
             if not fallback_date or not pl_date or pl_date == str(fallback_date)[:10]:
                 main_hits.append((pl_date or str(fallback_date or "")[:10], pl_time))
 
+    fb_date_str = str(fallback_date or "")[:10]
     if main_hits:
         main_hits.sort(key=lambda item: (item[0], item[1]))
         out["main_date"] = main_hits[0][0]
         out["main_time"] = main_hits[0][1]
     if training_hits:
-        training_hits.sort(key=lambda item: (item[0], item[1]))
-        out["training_date"] = training_hits[0][0]
-        out["training_time"] = training_hits[0][1]
-        if training_hits[0][2]:
-            out["training_codex"] = training_hits[0][2]
+        same_day_tr = [h for h in training_hits if fb_date_str and h[0] == fb_date_str]
+        chosen_tr = sorted(same_day_tr or training_hits, key=lambda item: (item[0], item[1]))[0]
+        out["training_date"] = chosen_tr[0]
+        out["training_time"] = chosen_tr[1]
+        if chosen_tr[2]:
+            out["training_codex"] = chosen_tr[2]
     if trial_hits:
-        trial_hits.sort(key=lambda item: (item[0], item[1]))
-        out["trial_date"] = trial_hits[0][0]
-        out["trial_time"] = trial_hits[0][1]
+        same_day_tri = [h for h in trial_hits if fb_date_str and h[0] == fb_date_str]
+        chosen_tri = sorted(same_day_tri or trial_hits, key=lambda item: (item[0], item[1]))[0]
+        out["trial_date"] = chosen_tri[0]
+        out["trial_time"] = chosen_tri[1]
 
     return out
 
@@ -807,6 +810,14 @@ async def _get_fis_event_schedule_info(
     clean_ev = str(event_id or "").strip()
     clean_season = str(season or "").strip()
     stype_up = str(session_type or "").strip().upper()
+    if not clean_ev and clean_url:
+        m_ev = re.search(r"[?&]eventid=(\d+)", clean_url, re.IGNORECASE)
+        if m_ev:
+            clean_ev = m_ev.group(1)
+    if not clean_season and clean_url:
+        m_se = re.search(r"[?&]seasoncode=(\d+)", clean_url, re.IGNORECASE)
+        if m_se:
+            clean_season = m_se.group(1)
     if not clean_url and not clean_ev:
         return {}
 
@@ -874,6 +885,7 @@ async def _get_fis_trial_schedule_info(
 async def _enrich_summary_with_fis_schedule(
     summary: Optional[Dict[str, Any]],
     doc: Optional[Dict[str, Any]],
+    db=None,
 ) -> Optional[Dict[str, Any]]:
     if not summary or not doc:
         return summary
@@ -895,10 +907,92 @@ async def _enrich_summary_with_fis_schedule(
     except ValueError:
         return summary
 
+    race_url = str(doc.get("raceUrl") or summary.get("race_url") or "").strip() or None
+    event_id = str(doc.get("event_id") or summary.get("event_id") or "").strip() or None
+    season = str(doc.get("season") or summary.get("season") or "").strip() or None
+    event_place = str(doc.get("event_place") or summary.get("event_place") or "").strip() or None
+
+    # Fallback z bazy: sesje TRAINING/TRIAL zapisane już dla tego samego weekendu + dziedziczenie event_id/raceUrl
+    if db is not None and (need_training or need_trial or (not event_id and not race_url)):
+        try:
+            sibling_or: List[Dict[str, Any]] = []
+            if event_id:
+                sibling_or.append({"event_id": event_id})
+            if event_place and d_str:
+                try:
+                    base_d = datetime.date.fromisoformat(d_str)
+                    sibling_or.append(
+                        {
+                            "event_place": event_place,
+                            "date": {
+                                "$gte": (base_d - datetime.timedelta(days=3)).isoformat(),
+                                "$lte": (base_d + datetime.timedelta(days=3)).isoformat(),
+                            },
+                        }
+                    )
+                except ValueError:
+                    pass
+            if sibling_or:
+                siblings = await db["sessions"].find(
+                    {"$or": sibling_or},
+                    {
+                        "event_id": 1,
+                        "raceUrl": 1,
+                        "season": 1,
+                        "session_type": 1,
+                        "date": 1,
+                        "time": 1,
+                        "gender": 1,
+                        "title": 1,
+                    },
+                ).to_list(length=40)
+                target_gender = str(doc.get("gender") or "M").strip().upper()
+                tr_times: List[Tuple[str, str]] = []
+                tri_times: List[Tuple[str, str]] = []
+                for sib in siblings:
+                    if not event_id and sib.get("event_id"):
+                        event_id = str(sib["event_id"]).strip() or None
+                    if not race_url and sib.get("raceUrl"):
+                        race_url = str(sib["raceUrl"]).strip() or None
+                    if not season and sib.get("season"):
+                        season = str(sib["season"]).strip() or None
+
+                    sib_gender = str(sib.get("gender") or "M").strip().upper()
+                    if sib_gender in {"M", "W"} and target_gender in {"M", "W"} and sib_gender != target_gender:
+                        continue
+                    sib_time = str(sib.get("time") or "").strip()
+                    sib_date = str(sib.get("date") or "")[:10]
+                    if not sib_time or not re.match(r"^\d{1,2}:\d{2}$", sib_time):
+                        continue
+                    sib_type = _normalize_session_type(sib)
+                    if sib_type in _TRAINING_SESSION_TYPES:
+                        tr_times.append((sib_date, sib_time))
+                    elif sib_type == "TRIAL":
+                        tri_times.append((sib_date, sib_time))
+
+                if need_training and tr_times:
+                    same_day_tr = [t for t in tr_times if d_str and t[0] == d_str]
+                    chosen = sorted(same_day_tr or tr_times)[0]
+                    summary["training_date"] = chosen[0] or d_str or None
+                    summary["training_time"] = chosen[1]
+                    need_training = False
+
+                if need_trial and tri_times:
+                    same_day_tri = [t for t in tri_times if d_str and t[0] == d_str]
+                    chosen = sorted(same_day_tri or tri_times)[0]
+                    summary["trial_date"] = chosen[0] or d_str or None
+                    summary["trial_time"] = chosen[1]
+                    need_trial = False
+        except Exception as exc:
+            logger.debug("DB sibling schedule lookup error: %s", type(exc).__name__)
+
+    if not (need_main_time or need_training or need_trial):
+        return summary
+
     sched = await _get_fis_event_schedule_info(
-        doc.get("raceUrl") or summary.get("race_url"),
-        event_id=doc.get("event_id") or summary.get("event_id"),
-        season=doc.get("season") or summary.get("season"),
+        race_url,
+        event_id=event_id,
+        season=season,
         session_type=stype,
         fallback_date=d_str or None,
         target_gender=str(doc.get("gender") or "M"),
@@ -2905,7 +2999,7 @@ async def get_live_results_snapshot(
         )
         empty["available_sessions"] = available_sessions
         summary = await _resolve_session_display_summary(db, ref_doc)
-        summary = await _enrich_summary_with_fis_schedule(summary, ref_doc)
+        summary = await _enrich_summary_with_fis_schedule(summary, ref_doc, db=db)
         empty["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(empty, selected_session)
         empty["can_finish"] = can_fin
@@ -2920,7 +3014,7 @@ async def get_live_results_snapshot(
         summary = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
         )
-        summary = await _enrich_summary_with_fis_schedule(summary, selected_session)
+        summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
         out["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
         out["can_finish"] = can_fin
@@ -2938,7 +3032,7 @@ async def get_live_results_snapshot(
             summary = await _resolve_session_display_summary(
                 db, selected_session, round_code=out.get("round_code")
             )
-            summary = await _enrich_summary_with_fis_schedule(summary, selected_session)
+            summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
             out["session_summary"] = summary
             can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
             out["can_finish"] = can_fin
@@ -2975,7 +3069,7 @@ async def get_live_results_snapshot(
         summary = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
         )
-        summary = await _enrich_summary_with_fis_schedule(summary, selected_session)
+        summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
         out["session_summary"] = summary
         can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
         out["can_finish"] = can_fin
@@ -3194,8 +3288,8 @@ async def get_live_status(db) -> Dict[str, Any]:
         _resolve_session_display_summary(db, next_session),
     )
 
-    next_summary = await _enrich_summary_with_fis_schedule(next_summary, next_session)
-    active_summary = await _enrich_summary_with_fis_schedule(active_summary, active_session)
+    next_summary = await _enrich_summary_with_fis_schedule(next_summary, next_session, db=db)
+    active_summary = await _enrich_summary_with_fis_schedule(active_summary, active_session, db=db)
 
     if next_summary is None and active_summary is None and db is not None:
         try:

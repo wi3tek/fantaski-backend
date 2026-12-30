@@ -51,6 +51,7 @@ from app.services.draft_service import (
     notify_season_started_for_session,
 )
 from app.services.season_utils import get_current_fis_season_code
+from app.services.competition_metadata import is_generic_tour_place
 from app.services.recent_form import fetch_recent_form_map, fetch_winter_cards_map
 from app.services.prediction.start_list_service import extract_ko_startlist_order_from_pdf
 from app.services.scrapers.http_client import safe_get
@@ -84,7 +85,8 @@ async def search(
     """Zaawansowane statystyki i porównywarka. Darmowe konto pozwala na porównanie max 2 skoczków i 10 ostatnich prób."""
     if not is_pro_role(user.get("role")):
         names_list = search_data.names or []
-        if len(names_list) > 2:
+        fis_list = search_data.fis_codes or []
+        if len(names_list) > 2 or len(fis_list) > 2:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Darmowe konto pozwala na jednoczesne porównanie maksymalnie 2 zawodników. Przejdź na pakiet PRO, aby analizować nielimitowaną liczbę skoczków."
@@ -102,14 +104,15 @@ async def get_standings(
     request_data: StandingsRequest,
     dictionaries: DictionaryService = Depends(get_dictionary_service),
 ):
-    """Klasyfikacja generalna i punktacja pucharowa (dostępna publicznie, cache 5 min)."""
-    cache_key = f"standings_{request_data.season}_{request_data.category}"
+    """Klasyfikacja generalna, TCS (noty punktowe) i punktacja pucharowa (dostępna publicznie, cache 5 min)."""
+    cat_norm = str(request_data.category or "WC").strip().upper()
+    cache_key = f"standings_{request_data.season}_{cat_norm}"
     cached = get_cached_value("medium", cache_key)
     if cached is not None:
         return cached
 
     db = request.app.database
-    result = await generate_standings_from_db(db, request_data.season, request_data.category, dictionaries)
+    result = await generate_standings_from_db(db, request_data.season, cat_norm, dictionaries)
     set_cached_value("medium", cache_key, result)
     return result
 
@@ -145,6 +148,19 @@ def _apply_effective_cancellation(doc: dict, has_results: bool) -> bool:
         return False
     doc["is_cancelled"] = bool(raw_canc and not has_results)
     return doc["is_cancelled"]
+
+
+def _is_empty_tournament_aggregate_session(session: dict, has_results: bool) -> bool:
+    """Zwraca True dla pustych rekordów agregatu turniejowego (np. 'FIS Four Hills Tournament')."""
+    if has_results:
+        return False
+    place_low = str(session.get("event_place") or "").strip().lower()
+    if is_generic_tour_place(place_low):
+        return True
+    country_up = str(session.get("event_country") or "").strip().upper()
+    if country_up == "FIS" and ("four hills" in place_low or "tournament" in place_low or not place_low):
+        return True
+    return False
 
 
 def _is_tcs_ko_session(session: dict) -> bool:
@@ -198,6 +214,18 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
 
     if filters.season and filters.season.strip():
         query["season"] = filters.season.strip()
+
+    # Wyklucz puste rekordy agregatu turniejowego (np. 'FIS Four Hills Tournament')
+    query["$nor"] = [
+        {
+            "results_data.results.0": {"$exists": False},
+            "event_place": {"$regex": "four hills|czterech skoczni|vierschanzentournee", "$options": "i"},
+        },
+        {
+            "results_data.results.0": {"$exists": False},
+            "event_country": "FIS",
+        },
+    ]
 
     projection = {
         "_id": 1,
@@ -293,6 +321,8 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         session["_id"] = str(session["_id"])
         res_preview = (session.get("results_data") or {}).get("results")
         has_results = bool(isinstance(res_preview, list) and len(res_preview) > 0)
+        if _is_empty_tournament_aggregate_session(session, has_results):
+            continue
         eff_canc = _apply_effective_cancellation(session, has_results)
         session["has_results"] = has_results
         session["awaiting_results"] = (not has_results) and (not eff_canc)

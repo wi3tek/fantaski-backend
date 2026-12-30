@@ -24,6 +24,8 @@ from app.services.prediction.retrain_state import clear_model_needs_retrain, get
 from app.services.prediction.start_list_service import (
     detect_qualified_fis_codes_from_qua,
 )
+from app.services.competition_metadata import is_generic_tour_place
+from app.services.season_utils import get_current_fis_season_code
 from app.services.prediction.pk_gem import (
     build_fc_gem_profile,
     fetch_fc_gem_stats_map,
@@ -119,27 +121,350 @@ async def get_hill_weather(
     return await _get_weather_cached_async(place, date, time)
 
 
+_EXCLUDED_STARTLIST_STATUSES = {"DNS", "NPS", "SCR"}
+
+
+def _is_team_session_doc(session_doc: Dict[str, Any]) -> bool:
+    comp_type = str(session_doc.get("type") or "").strip().upper()
+    title_low = str(session_doc.get("title") or "").strip().lower()
+    if comp_type in {"TEAM", "MIXED", "MIXED_TEAM", "SUPER_TEAM"}:
+        return True
+    return any(tok in title_low for tok in ("team", "mixed", "duet", "drużyn"))
+
+
+def _extract_codes_from_session_results(rows: Any) -> List[str]:
+    if not isinstance(rows, list):
+        return []
+    out: List[str] = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        status_up = str(row.get("status") or "").strip().upper()
+        if status_up in _EXCLUDED_STARTLIST_STATUSES:
+            continue
+        raw_fc = row.get("fis_code")
+        if raw_fc is None:
+            continue
+        fc_str = str(raw_fc).strip()
+        if not fc_str or fc_str in seen:
+            continue
+        seen.add(fc_str)
+        out.append(fc_str)
+    return out
+
+
+async def list_season_startlists_from_db(
+    db,
+    season: Optional[str] = None,
+    category: str = "WC",
+) -> Dict[str, Any]:
+    """
+    Zwraca rozegrane weekendy i konkursy z bieżącego sezonu (od najświeższego na górze)
+    wraz z liczbą dostępnych aktywnych skoczków dla pełnej stawki weekendu oraz konkursu.
+    """
+    target_season = str(season or "").strip() or get_current_fis_season_code()
+    target_cat = (category or "WC").upper().strip()
+
+    season_vals: List[Any] = [target_season]
+    if target_season.isdigit():
+        season_vals.append(int(target_season))
+
+    query: Dict[str, Any] = {
+        "season": {"$in": season_vals} if len(season_vals) > 1 else target_season,
+        "category_code": target_cat,
+        "session_type": {"$in": ["COMPETITION", "QUA", "QUALIFICATION", "TRAINING", "TRIAL"]},
+        "is_cancelled": {"$ne": True},
+        "results_data.is_cancelled": {"$ne": True},
+        "results_data.results.0": {"$exists": True},
+    }
+    projection = {
+        "_id": 1,
+        "event_id": 1,
+        "event_place": 1,
+        "event_country": 1,
+        "date": 1,
+        "time": 1,
+        "session_type": 1,
+        "type": 1,
+        "title": 1,
+        "hillSize": 1,
+        "hillType": 1,
+        "season": 1,
+        "category_code": 1,
+        "results_data.results.fis_code": 1,
+        "results_data.results.status": 1,
+    }
+
+    sessions = await db["sessions"].find(query, projection).sort([("date", -1), ("time", -1)]).to_list(length=500)
+    if not sessions:
+        return {"season": target_season, "category": target_cat, "weekends": []}
+
+    active_docs = await db["athletes"].find(
+        {"status": "Active", "isDisabled": {"$ne": True}},
+        {"_id": 0, "fis_code": 1},
+    ).to_list(length=3000)
+    active_codes = {str(a.get("fis_code")).strip() for a in active_docs if a.get("fis_code") is not None}
+
+    buckets: List[Dict[str, Any]] = []
+    by_event_id: Dict[str, Dict[str, Any]] = {}
+
+    for s in sessions:
+        place = str(s.get("event_place") or "").strip()
+        if is_generic_tour_place(place) or _is_team_session_doc(s):
+            continue
+
+        raw_codes = _extract_codes_from_session_results((s.get("results_data") or {}).get("results"))
+        valid_codes = [c for c in raw_codes if c in active_codes]
+        if not valid_codes:
+            continue
+
+        ev_id = str(s.get("event_id") or "").strip()
+        country = str(s.get("event_country") or "").strip()
+        s_date = str(s.get("date") or "").strip()[:10]
+        s_time = str(s.get("time") or "").strip()
+        s_type = str(s.get("session_type") or "").strip().upper()
+        sid = str(s.get("_id"))
+
+        target_bucket = None
+        if ev_id and ev_id in by_event_id:
+            target_bucket = by_event_id[ev_id]
+        else:
+            for b in buckets:
+                if b["place"].lower() != place.lower():
+                    continue
+                if not s_date or not b["min_date"]:
+                    target_bucket = b
+                    break
+                try:
+                    d1 = datetime.date.fromisoformat(s_date)
+                    d2 = datetime.date.fromisoformat(b["min_date"])
+                    if abs((d1 - d2).days) <= 5:
+                        target_bucket = b
+                        break
+                except ValueError:
+                    pass
+
+        if target_bucket is None:
+            key = f"ev_{ev_id}" if ev_id else f"pl_{place.lower()}_{s_date or len(buckets)}"
+            target_bucket = {
+                "weekend_key": key,
+                "event_id": ev_id,
+                "place": place,
+                "country": country,
+                "min_date": s_date,
+                "max_date": s_date,
+                "weekend_session_id": sid,
+                "_weekend_session_prio": -1,
+                "_weekend_codes": set(),
+                "competitions": [],
+            }
+            buckets.append(target_bucket)
+
+        if ev_id:
+            if not target_bucket["event_id"]:
+                target_bucket["event_id"] = ev_id
+            by_event_id.setdefault(ev_id, target_bucket)
+
+        if s_date:
+            if not target_bucket["min_date"] or s_date < target_bucket["min_date"]:
+                target_bucket["min_date"] = s_date
+            if not target_bucket["max_date"] or s_date > target_bucket["max_date"]:
+                target_bucket["max_date"] = s_date
+        if not target_bucket["country"] and country:
+            target_bucket["country"] = country
+
+        prio = 3 if s_type == "COMPETITION" else (2 if s_type in {"QUA", "QUALIFICATION"} else 1)
+        if prio > target_bucket["_weekend_session_prio"]:
+            target_bucket["_weekend_session_prio"] = prio
+            target_bucket["weekend_session_id"] = sid
+
+        target_bucket["_weekend_codes"].update(valid_codes)
+
+        if s_type == "COMPETITION":
+            target_bucket["competitions"].append({
+                "session_id": sid,
+                "date": s_date,
+                "time": s_time,
+                "title": str(s.get("title") or "Competition").strip(),
+                "hill_size": s.get("hillSize"),
+                "hill_type": str(s.get("hillType") or "").strip(),
+                "athletes_count": len(valid_codes),
+            })
+
+    weekends_out: List[Dict[str, Any]] = []
+    for b in buckets:
+        comps = sorted(
+            b["competitions"],
+            key=lambda c: (c.get("date") or "", c.get("time") or ""),
+            reverse=True,
+        )
+        weekends_out.append({
+            "weekend_key": b["weekend_key"],
+            "event_id": b["event_id"],
+            "place": b["place"],
+            "country": b["country"],
+            "min_date": b["min_date"],
+            "max_date": b["max_date"],
+            "weekend_session_id": b["weekend_session_id"],
+            "weekend_count": len(b["_weekend_codes"]),
+            "competitions": comps,
+        })
+
+    weekends_out.sort(
+        key=lambda w: (w.get("max_date") or "", w.get("min_date") or ""),
+        reverse=True,
+    )
+    return {
+        "season": target_season,
+        "category": target_cat,
+        "weekends": weekends_out,
+    }
+
+
+async def resolve_historical_startlist_codes(
+    db,
+    source_session_id: str,
+    source_mode: str,
+) -> tuple[List[str], str]:
+    """
+    Rozwiązuje kody FIS dla wybranej historycznej sesji konkursowej ('competition')
+    lub pełnej stawki weekendu ('weekend').
+    """
+    anchor = await db["sessions"].find_one({"_id": source_session_id})
+    if not anchor:
+        return [], ""
+
+    place = str(anchor.get("event_place") or "").strip()
+    s_date = str(anchor.get("date") or "").strip()[:10]
+    mode = (source_mode or "competition").strip().lower()
+
+    if mode == "competition":
+        codes = _extract_codes_from_session_results((anchor.get("results_data") or {}).get("results"))
+        if not codes:
+            return [], ""
+        title = str(anchor.get("title") or "").strip()
+        label = f"{place} {s_date}".strip()
+        if title:
+            label = f"{label} · {title}"
+        return codes, label
+
+    # Tryb 'weekend': zbierz wszystkich aktywnych startujących ze wszystkich sesji weekendu
+    anchor_cat = str(anchor.get("category_code") or "").strip().upper()
+    ev_id = str(anchor.get("event_id") or "").strip()
+
+    q: Dict[str, Any] = {
+        "session_type": {"$in": ["COMPETITION", "QUA", "QUALIFICATION", "TRAINING", "TRIAL"]},
+        "is_cancelled": {"$ne": True},
+        "results_data.is_cancelled": {"$ne": True},
+        "results_data.results.0": {"$exists": True},
+    }
+    if anchor_cat:
+        q["category_code"] = anchor_cat
+
+    if ev_id:
+        q["event_id"] = ev_id
+    elif place and s_date:
+        try:
+            dt = datetime.date.fromisoformat(s_date)
+            q["event_place"] = {"$regex": f"^{re.escape(place)}$", "$options": "i"}
+            q["date"] = {
+                "$gte": (dt - datetime.timedelta(days=4)).isoformat(),
+                "$lte": (dt + datetime.timedelta(days=4)).isoformat(),
+            }
+        except ValueError:
+            q["_id"] = source_session_id
+    else:
+        q["_id"] = source_session_id
+
+    weekend_sessions = await db["sessions"].find(
+        q,
+        {
+            "_id": 1,
+            "date": 1,
+            "time": 1,
+            "type": 1,
+            "title": 1,
+            "event_place": 1,
+            "results_data.results.fis_code": 1,
+            "results_data.results.status": 1,
+        },
+    ).sort([("date", -1), ("time", -1)]).to_list(length=30)
+
+    if not weekend_sessions:
+        weekend_sessions = [anchor]
+
+    merged: List[str] = []
+    seen = set()
+    dates: List[str] = []
+    for ws in weekend_sessions:
+        if _is_team_session_doc(ws):
+            continue
+        ws_date = str(ws.get("date") or "").strip()[:10]
+        if ws_date:
+            dates.append(ws_date)
+        for c in _extract_codes_from_session_results((ws.get("results_data") or {}).get("results")):
+            if c not in seen:
+                seen.add(c)
+                merged.append(c)
+
+    if not merged:
+        return [], ""
+
+    min_d = min(dates) if dates else s_date
+    max_d = max(dates) if dates else s_date
+    date_span = f"{min_d}–{max_d}" if (min_d and max_d and min_d != max_d) else (min_d or s_date)
+    label = f"{place} {date_span} (weekend)".strip()
+    return merged, label
+
+
+@router.get("/season-startlists")
+@limiter.limit("60/minute")
+async def get_season_startlists(
+    request: Request,
+    season: Optional[str] = Query(None, description="Sezon FIS (domyślnie aktualny)"),
+    category: str = Query("WC", description="Kategoria zawodów (WC, GP, COC, FC)"),
+):
+    """Zwraca listę rozegranych weekendów i konkursów z bieżącego sezonu (od najnowszego)."""
+    db = request.app.database
+    return await list_season_startlists_from_db(db, season=season, category=category)
+
+
 @router.get("/start-list")
 @limiter.limit("60/minute")
 async def get_official_start_list(
     request: Request,
-    hill_place: str = Query(..., description="Nazwa miejscowości skoczni"),
-    date: str = Query(..., description="Data konkursu w formacie YYYY-MM-DD"),
+    hill_place: Optional[str] = Query(None, description="Nazwa miejscowości skoczni"),
+    date: Optional[str] = Query(None, description="Data konkursu w formacie YYYY-MM-DD"),
     competition_type: str = Query("WC", description="Kategoria zawodów (WC, GP, COC, FC)"),
     hill_type: str = Query("LARGE", description="Typ skoczni (NORMAL, LARGE, FLYING)"),
+    source_session_id: Optional[str] = Query(None, description="ID wybranej sesji z bieżącego sezonu"),
+    source_mode: str = Query("auto", description="Tryb źródła: auto | competition | weekend"),
 ):
     """
-    Zwraca listę zakwalifikowanych zawodników na podstawie wyników kwalifikacji (QUA) z bazy
-    (TOP 50 lub TOP 40 na skoczni mamuciej). Gdy brak QUA w bazie, zwraca found=false.
+    Zwraca listę aktywnych zawodników dla prognozy:
+    - tryb 'auto': na podstawie wyników kwalifikacji QUA (TOP 50 lub TOP 40 na mamucie),
+    - tryb 'competition' / 'weekend': z wybranego historycznego konkursu lub weekendu bieżącego sezonu.
     """
     db = request.app.database
-    detected_codes, detected_src = await detect_qualified_fis_codes_from_qua(
-        db,
-        hill_place=hill_place,
-        target_date_str=date,
-        competition_type=(competition_type or "WC").upper().strip(),
-        hill_type=(hill_type or "LARGE").upper().strip(),
-    )
+    norm_mode = (source_mode or "auto").strip().lower()
+    detected_codes: List[Any] = []
+    detected_src = ""
+
+    if source_session_id and norm_mode in {"competition", "weekend"}:
+        detected_codes, detected_src = await resolve_historical_startlist_codes(
+            db,
+            source_session_id=source_session_id,
+            source_mode=norm_mode,
+        )
+    elif hill_place and date:
+        detected_codes, detected_src = await detect_qualified_fis_codes_from_qua(
+            db,
+            hill_place=hill_place,
+            target_date_str=date,
+            competition_type=(competition_type or "WC").upper().strip(),
+            hill_type=(hill_type or "LARGE").upper().strip(),
+        )
     if not detected_codes:
         return {
             "found": False,
@@ -160,6 +485,7 @@ async def get_official_start_list(
     raw_athletes = await db["athletes"].find(
         {
             "status": "Active",
+            "isDisabled": {"$ne": True},
             "$or": [
                 {"fis_code": {"$in": int_codes}},
                 {"fis_code": {"$in": str_codes}},

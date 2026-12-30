@@ -64,8 +64,17 @@ def _match_value(val: Any, cond: Any) -> bool:
             elif op == "$ne":
                 if val == expected:
                     return False
+            elif op == "$gte":
+                if val is None or not (val >= expected):
+                    return False
+            elif op == "$gt":
+                if val is None or not (val > expected):
+                    return False
             elif op == "$lte":
                 if val is None or not (val <= expected):
+                    return False
+            elif op == "$lt":
+                if val is None or not (val < expected):
                     return False
             elif op == "$exists":
                 # Handled at field level
@@ -203,6 +212,19 @@ class _FakeCollection:
         for op in ops:
             await self.update_one(op._filter, op._doc, upsert=bool(op._upsert))
 
+    async def distinct(self, field: str, query: Optional[Dict[str, Any]] = None) -> List[Any]:
+        seen: List[Any] = []
+        for d in self.docs:
+            if not _matches_query(d, query):
+                continue
+            val = _get_nested(d, field)
+            if val is not None and val not in seen:
+                seen.append(val)
+        return seen
+
+    async def delete_many(self, query: Optional[Dict[str, Any]] = None) -> None:
+        self.docs = [d for d in self.docs if not _matches_query(d, query)]
+
 
 class _FakeDB:
     def __init__(self):
@@ -274,11 +296,11 @@ class TestFantasyPkStage1(unittest.IsolatedAsyncioTestCase):
             state = await get_editing_window_state(db, season="2027")
 
         by_id = {g["_id"]: g for g in gws}
-        self.assertEqual(by_id["2027_stams_hist"]["status"], PK_GAMEWEEK_SCORED)
-        self.assertTrue(by_id["2027_stams_hist"]["historical_skipped"])
-        self.assertEqual(by_id["2027_engelberg_fut"]["status"], PK_GAMEWEEK_UPCOMING)
+        self.assertEqual(by_id["2027_HIST_1"]["status"], PK_GAMEWEEK_SCORED)
+        self.assertTrue(by_id["2027_HIST_1"]["historical_skipped"])
+        self.assertEqual(by_id["2027_FUT_1"]["status"], PK_GAMEWEEK_UPCOMING)
         self.assertFalse(state["is_locked"])
-        self.assertEqual(state["next_upcoming_gw"]["_id"], "2027_engelberg_fut")
+        self.assertEqual(state["next_upcoming_gw"]["_id"], "2027_FUT_1")
         self.assertIsNone(state["active_locked_gw"])
 
     async def test_cutoff_date_skips_incomplete_preseason_gameweek(self):
@@ -313,9 +335,9 @@ class TestFantasyPkStage1(unittest.IsolatedAsyncioTestCase):
             season_start_utc=cutoff_dt,
         )
         by_id = {g["_id"]: g for g in gws}
-        self.assertEqual(by_id["2027_preseason_ev"]["status"], PK_GAMEWEEK_SCORED)
-        self.assertTrue(by_id["2027_preseason_ev"]["historical_skipped"])
-        self.assertEqual(by_id["2027_winter_ev"]["status"], PK_GAMEWEEK_UPCOMING)
+        self.assertEqual(by_id["2027_PRE_1"]["status"], PK_GAMEWEEK_SCORED)
+        self.assertTrue(by_id["2027_PRE_1"]["historical_skipped"])
+        self.assertEqual(by_id["2027_FUT_2"]["status"], PK_GAMEWEEK_UPCOMING)
 
     async def test_past_gameweek_with_eligible_club_remains_locked(self):
         db = _FakeDB()
@@ -354,7 +376,7 @@ class TestFantasyPkStage1(unittest.IsolatedAsyncioTestCase):
             state = await get_editing_window_state(db, season="2027")
 
         self.assertTrue(state["is_locked"])
-        self.assertEqual(state["active_locked_gw"]["_id"], "2027_active_ev")
+        self.assertEqual(state["active_locked_gw"]["_id"], "2027_ACT_1")
         self.assertEqual(state["active_locked_gw"]["status"], PK_GAMEWEEK_LOCKED)
 
     async def test_score_gameweek_auto_updates_missing_prices_and_is_idempotent(self):
