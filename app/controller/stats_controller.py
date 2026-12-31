@@ -1748,11 +1748,12 @@ async def export_weekend_summary_excel(
 @limiter.limit("60/minute")
 async def get_live_status_endpoint(
     request: Request,
+    category: Optional[str] = Query(default=None),
     user: dict = Depends(get_current_user),
 ):
-    """Lekki status LIVE dla menu (cache 30 s, wyłącznie dla zalogowanych)."""
+    """Lekki status LIVE dla menu (cache 15 s, wyłącznie dla zalogowanych)."""
     db = request.app.database
-    return await get_live_status(db)
+    return await get_live_status(db, category=category)
 
 
 @router.get("/live-results")
@@ -1761,6 +1762,7 @@ async def get_live_results_endpoint(
     request: Request,
     session_id: Optional[str] = Query(default=None),
     codex_override: Optional[str] = Query(default=None),
+    category: str = Query(default="WC"),
     user: dict = Depends(get_current_user),
 ):
     """Zwraca znormalizowany snapshot wyników LIVE z prywatnego proxy (bez źródłowych URL-i)."""
@@ -1771,7 +1773,12 @@ async def get_live_results_endpoint(
                 detail="Parametr codex_override jest dostępny wyłącznie dla administratora.",
             )
     db = request.app.database
-    return await get_live_results_snapshot(db, session_id=session_id, codex_override=codex_override)
+    return await get_live_results_snapshot(
+        db,
+        session_id=session_id,
+        codex_override=codex_override,
+        category=category,
+    )
 
 
 @router.post("/live-results/finish")
@@ -1780,12 +1787,18 @@ async def finish_live_results_endpoint(
     request: Request,
     session_id: Optional[str] = Query(default=None),
     codex_override: Optional[str] = Query(default=None),
+    category: str = Query(default="WC"),
     _admin: dict = Depends(require_role(Role.ADMIN)),
 ):
     """Ręcznie kończy sesję LIVE, zapisuje wyniki jeśli ich jeszcze nie ma i przełącza LIVE na oczekiwanie na kolejną sesję."""
     db = request.app.database
     try:
-        return await finish_live_session_manually(db, session_id=session_id, codex_override=codex_override)
+        return await finish_live_session_manually(
+            db,
+            session_id=session_id,
+            codex_override=codex_override,
+            category=category,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 

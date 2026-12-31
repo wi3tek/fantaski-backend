@@ -1,6 +1,9 @@
 import asyncio
+import datetime
 import unittest
+from unittest.mock import AsyncMock, patch
 
+from app.services.scrapers import live_results_service
 from app.services.scrapers.live_results_service import (
     _confront_primary_and_fallback,
     _extract_fis_schedule_info,
@@ -14,6 +17,9 @@ from app.services.scrapers.live_results_service import (
     _resolve_live_save_target_doc,
     _resolve_session_display_summary,
     evaluate_live_finish_eligibility,
+    find_active_or_next_live_session,
+    get_live_results_snapshot,
+    get_live_status,
     is_live_session_complete,
 )
 
@@ -22,10 +28,30 @@ class _FakeCursor:
     def __init__(self, docs):
         self._docs = list(docs)
 
+    def sort(self, *args, **kwargs):
+        return self
+
+    def limit(self, n):
+        self._docs = self._docs[:n]
+        return self
+
+    def batch_size(self, n):
+        return self
+
     async def to_list(self, length=None):
         if length is None:
             return list(self._docs)
         return list(self._docs[:length])
+
+    def __aiter__(self):
+        self._iter = iter(self._docs)
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._iter)
+        except StopIteration:
+            raise StopAsyncIteration
 
 
 class _FakeCollection:
@@ -34,6 +60,9 @@ class _FakeCollection:
 
     def find(self, query=None, projection=None):
         return _FakeCursor(self._docs)
+
+    async def find_one(self, query=None, projection=None, sort=None):
+        return None
 
 
 class _FakeDb(dict):
@@ -544,6 +573,160 @@ class LiveResolverTests(unittest.TestCase):
         self.assertEqual(info.get("training_time"), "11:30")
         self.assertEqual(info.get("training_codex"), "329")
         self.assertEqual(info.get("main_time"), "14:00")
+
+    def test_wc_and_coc_queries_caches_channels_and_calendar_fallback_are_separated(self):
+        class _RecordingSessionsCollection:
+            def __init__(self, docs):
+                self._docs = list(docs)
+                self.queries = []
+
+            def find(self, query=None, projection=None):
+                self.queries.append(dict(query or {}))
+                return _FakeCursor(self._docs)
+
+            async def find_one(self, query=None, projection=None, sort=None):
+                return None
+
+        now_pl = datetime.datetime.now(live_results_service.WARSAW_TZ)
+        active_date = now_pl.strftime("%Y-%m-%d")
+        active_time = now_pl.strftime("%H:%M")
+
+        coc_session = {
+            "_id": "coc_1",
+            "event_id": "9001",
+            "event_place": "Engelberg",
+            "event_country": "SUI",
+            "category_code": "COC",
+            "title": "Men's Continental Cup",
+            "session_type": "COMPETITION",
+            "type": "IND",
+            "date": active_date,
+            "time": active_time,
+            "codex": "4501",
+        }
+        wc_session = {
+            "_id": "wc_1",
+            "event_id": "9002",
+            "event_place": "Oberstdorf",
+            "event_country": "GER",
+            "category_code": "WC",
+            "title": "Men's World Cup",
+            "session_type": "COMPETITION",
+            "type": "IND",
+            "date": (now_pl + datetime.timedelta(days=2)).strftime("%Y-%m-%d"),
+            "time": "16:30",
+            "codex": "4502",
+        }
+
+        sessions_col = _RecordingSessionsCollection([coc_session, wc_session])
+        db = _FakeDb({
+            "sessions": sessions_col,
+            "hills": _FakeCollection([]),
+            "athletes": _FakeCollection([]),
+            "system_events": _FakeCollection([]),
+        })
+
+        # 1. Separacja zapytań i wyników w find_active_or_next_live_session
+        wc_sel = asyncio.run(find_active_or_next_live_session(db, category="WC"))
+        coc_sel = asyncio.run(find_active_or_next_live_session(db, category="COC"))
+
+        self.assertIsNone(wc_sel["active_session"])
+        self.assertEqual(wc_sel["next_session"]["_id"], "wc_1")
+        self.assertEqual(coc_sel["active_session"]["_id"], "coc_1")
+        self.assertEqual(coc_sel["codex"], "4501")
+        self.assertEqual(sessions_col.queries[0].get("category_code"), {"$nin": ["COC", "FC"]})
+        self.assertEqual(sessions_col.queries[1].get("category_code"), "COC")
+
+        # 2. Separacja cache snapshotu i statusu oraz pole channels w get_live_status
+        live_results_service._LIVE_STATUS_CACHE.clear()
+        live_results_service._get_live_cache().clear()
+
+        async def _fake_fetch_uncached(db_arg, codex, session_doc):
+            cat = (session_doc or {}).get("category_code") or "WC"
+            return {
+                "enabled": True,
+                "state": "LIVE",
+                "codex": codex,
+                "event_place": (session_doc or {}).get("event_place"),
+                "round_code": "r1",
+                "status_label": f"{cat} Live",
+                "entries": [{"bib": 1, "name": f"JUMPER {cat}", "total_points": 120.5, "jumps": [{"round": 1, "distance": 130.0, "points": 120.5}]}],
+                "messages": [],
+                "raceinfo": {"team": False},
+                "source_used": "primary",
+                "has_session_jumps": True,
+            }
+
+        with (
+            patch.object(live_results_service.settings, "LIVE_ENABLED", True),
+            patch.object(live_results_service.settings, "LIVE_PRIMARY_URL_TEMPLATE", "https://example.invalid/{codex}"),
+            patch.object(live_results_service, "_fetch_live_snapshot_uncached", new=AsyncMock(side_effect=_fake_fetch_uncached)),
+        ):
+            nav_status = asyncio.run(get_live_status(db))
+            wc_status = asyncio.run(get_live_status(db, category="WC"))
+            coc_status = asyncio.run(get_live_status(db, category="COC"))
+
+            # Zbiorczy status nawigacji świeci, gdy choćby COC ma transmisję LIVE
+            self.assertEqual(nav_status["state"], "LIVE")
+            self.assertEqual(nav_status["pulse_level"], "strong")
+            self.assertEqual(nav_status["channels"]["WC"]["state"], "IDLE")
+            self.assertEqual(nav_status["channels"]["COC"]["state"], "LIVE")
+            self.assertEqual(nav_status["channels"]["COC"]["label"], "Engelberg")
+
+            # Indywidualne statusy per cykl są odseparowane
+            self.assertEqual(wc_status["state"], "IDLE")
+            self.assertIsNone(wc_status["active_session"])
+            self.assertEqual(wc_status["next_session"]["event_place"], "Oberstdorf")
+            self.assertEqual(coc_status["state"], "LIVE")
+            self.assertEqual(coc_status["active_session"]["event_place"], "Engelberg")
+
+            # Osobne klucze w _LIVE_STATUS_CACHE i _LIVE_CACHE
+            self.assertIn("status:ALL", live_results_service._LIVE_STATUS_CACHE)
+            self.assertIn("status:WC", live_results_service._LIVE_STATUS_CACHE)
+            self.assertIn("status:COC", live_results_service._LIVE_STATUS_CACHE)
+            self.assertIn("snap:COC:4501", live_results_service._get_live_cache())
+
+            # Współdzielenie tego samego codexu w dwóch kategoriach nie nadpisuje cache
+            snap_wc = asyncio.run(get_live_results_snapshot(db, codex_override="4501", category="WC"))
+            snap_coc = asyncio.run(get_live_results_snapshot(db, codex_override="4501", category="COC"))
+            self.assertEqual(snap_wc["category"], "WC")
+            self.assertEqual(snap_coc["category"], "COC")
+            self.assertIn("snap:WC:4501", live_results_service._get_live_cache())
+            self.assertIn("snap:COC:4501", live_results_service._get_live_cache())
+
+        # 3. Fallback kalendarzowy dla COC odpytuje target_category="COC"
+        live_results_service._LIVE_STATUS_CACHE.clear()
+        empty_db = _FakeDb({
+            "sessions": _RecordingSessionsCollection([]),
+            "hills": _FakeCollection([]),
+            "athletes": _FakeCollection([]),
+            "system_events": _FakeCollection([]),
+        })
+
+        async def _fake_calendar(db_arg, target_category="WC", gender="M", force_refresh=False):
+            return {
+                "found": True,
+                "place": "Klingenthal" if target_category == "COC" else "Bischofshofen",
+                "country_code": "GER" if target_category == "COC" else "AUT",
+                "competition_type": target_category,
+                "session_type": "COMPETITION",
+                "type": "IND",
+                "date": "2027-01-10",
+                "time": "14:00",
+                "season": "2027",
+                "event_id": "cal-1",
+            }
+
+        with (
+            patch.object(live_results_service.settings, "LIVE_ENABLED", True),
+            patch("app.services.prediction.calendar_service.get_next_upcoming_competition", new=AsyncMock(side_effect=_fake_calendar)) as cal_mock,
+        ):
+            coc_fallback_status = asyncio.run(get_live_status(empty_db, category="COC"))
+            self.assertEqual(coc_fallback_status["next_session"]["event_place"], "Klingenthal")
+            self.assertEqual(coc_fallback_status["next_session"]["category_code"], "COC")
+            called_categories = [call.kwargs.get("target_category") for call in cal_mock.call_args_list]
+            self.assertIn("COC", called_categories)
+            self.assertIn("WC", called_categories)
 
 
 if __name__ == "__main__":

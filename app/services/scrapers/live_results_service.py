@@ -33,14 +33,19 @@ from app.services.scrapers.schedule_window import WARSAW_TZ, parse_session_start
 
 logger = logging.getLogger(__name__)
 
-# Pamięć podręczna wyników LIVE (TTL z konfiguracji) i blokady single-flight per codex
+# Pamięć podręczna wyników LIVE (TTL z konfiguracji) i blokady single-flight per kategoria + codex
 _LIVE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 3)))
 _LIVE_CACHE_TTL_CONFIGURED: int = max(1, int(settings.LIVE_CACHE_TTL_SECONDS or 3))
-_LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=4, ttl=15)
+_LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=8, ttl=15)
 _R1_ENTRIES_CACHE: TTLCache = TTLCache(maxsize=64, ttl=6 * 3600)
 _ATHLETE_BY_FIS_CACHE: TTLCache = TTLCache(maxsize=2, ttl=6 * 3600)
 _FIS_SCHEDULE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=600)
 _CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
+
+_LIVE_SUPPORTED_CATEGORIES = ("WC", "COC")
+_WC_EXCLUDED_CATEGORIES = ("COC", "FC")
+_LIVE_STATE_PRIORITY = {"IDLE": 0, "STARTING_SOON": 1, "LIVE": 2}
+_LIVE_PULSE_PRIORITY = {"none": 0, "soft": 1, "strong": 2}
 
 
 _AUTO_FINALIZE_IN_FLIGHT: set = set()
@@ -129,6 +134,24 @@ def _get_live_cache() -> TTLCache:
         _LIVE_CACHE = TTLCache(maxsize=64, ttl=desired_ttl)
         _LIVE_CACHE_TTL_CONFIGURED = desired_ttl
     return _LIVE_CACHE
+
+
+def _normalize_live_category(category: Optional[str]) -> str:
+    raw = str(category or "WC").strip().upper()
+    if raw in {"COC", "PK", "CONTINENTAL"}:
+        return "COC"
+    return "WC"
+
+
+def _matches_live_category(doc: Dict[str, Any], norm_category: str) -> bool:
+    doc_cat = str(doc.get("category_code") or "").strip().upper()
+    if norm_category == "COC":
+        return doc_cat == "COC"
+    return doc_cat not in _WC_EXCLUDED_CATEGORIES
+
+
+def _snapshot_cache_key(category: str, codex: str) -> str:
+    return f"snap:{_normalize_live_category(category)}:{codex}"
 
 
 def _get_codex_lock(codex: str) -> asyncio.Lock:
@@ -947,9 +970,13 @@ async def _enrich_summary_with_fis_schedule(
                     },
                 ).to_list(length=40)
                 target_gender = str(doc.get("gender") or "M").strip().upper()
+                doc_cat = str(doc.get("category_code") or "").strip().upper()
                 tr_times: List[Tuple[str, str]] = []
                 tri_times: List[Tuple[str, str]] = []
                 for sib in siblings:
+                    sib_cat = str(sib.get("category_code") or "").strip().upper()
+                    if doc_cat and sib_cat and sib_cat != doc_cat:
+                        continue
                     if not event_id and sib.get("event_id"):
                         event_id = str(sib["event_id"]).strip() or None
                     if not race_url and sib.get("raceUrl"):
@@ -1012,13 +1039,15 @@ async def find_active_or_next_live_session(
     db,
     session_id: Optional[str] = None,
     codex_override: Optional[str] = None,
+    category: str = "WC",
 ) -> Dict[str, Any]:
     """
-    Dynamicznie wybiera aktywną lub najbliższą sesję LIVE z bazy:
+    Dynamicznie wybiera aktywną lub najbliższą sesję LIVE z bazy dla wskazanego cyklu ('WC' | 'COC'):
     - okno aktywne [start-60min, start+3h] w strefie Europe/Warsaw dla QUA / COMPETITION
     - okno miękkie [start-4h, start-60min) (soft_pre_session) lub dzień z TRAINING/TRIAL/QUA
     - next_session: najbliższa przyszła sesja QUA / COMPETITION na dziś lub najbliższe dni
     """
+    norm_cat = _normalize_live_category(category)
     now_pl = datetime.datetime.now(WARSAW_TZ)
     today_pl = now_pl.date()
     date_from = (today_pl - datetime.timedelta(days=1)).isoformat()
@@ -1032,8 +1061,13 @@ async def find_active_or_next_live_session(
     window_state = "none"
 
     if db is not None:
+        session_query: Dict[str, Any] = {"date": {"$gte": date_from, "$lte": date_to}}
+        if norm_cat == "COC":
+            session_query["category_code"] = "COC"
+        else:
+            session_query["category_code"] = {"$nin": list(_WC_EXCLUDED_CATEGORIES)}
         cursor = db["sessions"].find(
-            {"date": {"$gte": date_from, "$lte": date_to}},
+            session_query,
             _SESSION_PROJECTION,
         )
         candidates = await cursor.to_list(length=200)
@@ -1047,6 +1081,8 @@ async def find_active_or_next_live_session(
 
         for doc in candidates:
             if _is_session_cancelled(doc):
+                continue
+            if not _matches_live_category(doc, norm_cat):
                 continue
             stype = _normalize_session_type(doc)
             start_dt = parse_session_start_dt(doc)
@@ -1149,16 +1185,29 @@ async def find_active_or_next_live_session(
 
     if norm_override and selected_session is None and db is not None:
         codex_int = int(norm_override)
+        codex_variants: List[Any] = [norm_override, f"{codex_int:04d}", codex_int]
+        cat_filter = (
+            {"category_code": "COC"}
+            if norm_cat == "COC"
+            else {"category_code": {"$nin": list(_WC_EXCLUDED_CATEGORIES)}}
+        )
         selected_session = await db["sessions"].find_one(
-            {"codex": {"$in": [norm_override, f"{codex_int:04d}", codex_int]}},
+            {"codex": {"$in": codex_variants}, **cat_filter},
             _SESSION_PROJECTION,
             sort=[("date", -1), ("time", -1)],
         )
+        if selected_session is None:
+            selected_session = await db["sessions"].find_one(
+                {"codex": {"$in": codex_variants}},
+                _SESSION_PROJECTION,
+                sort=[("date", -1), ("time", -1)],
+            )
 
     final_codex = norm_override or (_normalize_codex(selected_session.get("codex")) if selected_session else None)
     active_alternatives = [item[5] for item in active_hits] if "active_hits" in locals() and active_hits else []
 
     return {
+        "category": norm_cat,
         "active_session": active_session,
         "active_alternatives": active_alternatives,
         "next_session": next_session,
@@ -2914,18 +2963,20 @@ async def _get_or_fetch_cached_snapshot(
     db,
     codex: str,
     session_doc: Optional[Dict[str, Any]],
+    category: str = "WC",
 ) -> Dict[str, Any]:
     cache = _get_live_cache()
-    cached = cache.get(codex)
+    cache_key = _snapshot_cache_key(category, codex)
+    cached = cache.get(cache_key)
     if cached is not None:
         return cached
-    lock = _get_codex_lock(codex)
+    lock = _get_codex_lock(cache_key)
     async with lock:
-        cached = cache.get(codex)
+        cached = cache.get(cache_key)
         if cached is not None:
             return cached
         snap = await _fetch_live_snapshot_uncached(db, codex, session_doc)
-        cache[codex] = snap
+        cache[cache_key] = snap
         return snap
 
 
@@ -2933,13 +2984,16 @@ async def get_live_results_snapshot(
     db,
     session_id: Optional[str] = None,
     codex_override: Optional[str] = None,
+    category: str = "WC",
 ) -> Dict[str, Any]:
     """
     Zwraca znormalizowany snapshot wyników LIVE z prywatnego proxy (primary JSON -> fallback XML/HTML).
-    Nigdy nie zwraca źródłowych URL-i. Chroni źródło przez TTLCache + single-flight asyncio.Lock per codex.
+    Nigdy nie zwraca źródłowych URL-i. Chroni źródło przez TTLCache + single-flight asyncio.Lock per kategoria + codex.
     """
+    norm_cat = _normalize_live_category(category)
     if not settings.LIVE_ENABLED:
         empty_disabled = _empty_snapshot(enabled=False, state="IDLE", source_used="none")
+        empty_disabled["category"] = norm_cat
         empty_disabled["can_finish"] = False
         empty_disabled["finish_block_reason"] = "Moduł LIVE jest wyłączony."
         return empty_disabled
@@ -2948,6 +3002,7 @@ async def get_live_results_snapshot(
         db=db,
         session_id=session_id,
         codex_override=codex_override,
+        category=norm_cat,
     )
     selected_session = selection.get("selected_session")
     codex = selection.get("codex")
@@ -2960,7 +3015,7 @@ async def get_live_results_snapshot(
             else None
         )
         if probe_candidate and probe_codex:
-            probe_snap = await _get_or_fetch_cached_snapshot(db, probe_codex, probe_candidate)
+            probe_snap = await _get_or_fetch_cached_snapshot(db, probe_codex, probe_candidate, category=norm_cat)
             if _is_probe_worthy_snapshot(probe_snap):
                 selected_session = probe_candidate
                 codex = probe_codex
@@ -2997,6 +3052,7 @@ async def get_live_results_snapshot(
             state="IDLE",
             source_used="none",
         )
+        empty["category"] = norm_cat
         empty["available_sessions"] = available_sessions
         summary = await _resolve_session_display_summary(db, ref_doc)
         summary = await _enrich_summary_with_fis_schedule(summary, ref_doc, db=db)
@@ -3007,9 +3063,11 @@ async def get_live_results_snapshot(
         return empty
 
     cache = _get_live_cache()
-    cached = cache.get(codex)
+    snap_cache_key = _snapshot_cache_key(norm_cat, codex)
+    cached = cache.get(snap_cache_key)
     if cached is not None:
         out = _attach_session_context(cached, selected_session, codex)
+        out["category"] = norm_cat
         out["available_sessions"] = available_sessions
         summary = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
@@ -3023,11 +3081,12 @@ async def get_live_results_snapshot(
             await _maybe_auto_finalize_completed_live_session(db, selected_session, out, codex_override=codex_override)
         return out
 
-    lock = _get_codex_lock(codex)
+    lock = _get_codex_lock(snap_cache_key)
     async with lock:
-        cached = cache.get(codex)
+        cached = cache.get(snap_cache_key)
         if cached is not None:
             out = _attach_session_context(cached, selected_session, codex)
+            out["category"] = norm_cat
             out["available_sessions"] = available_sessions
             summary = await _resolve_session_display_summary(
                 db, selected_session, round_code=out.get("round_code")
@@ -3041,7 +3100,7 @@ async def get_live_results_snapshot(
                 await _maybe_auto_finalize_completed_live_session(db, selected_session, out, codex_override=codex_override)
             return out
         snapshot = await _fetch_live_snapshot_uncached(db, codex, selected_session)
-        cache[codex] = snapshot
+        cache[snap_cache_key] = snapshot
 
         # Jeśli domyślnie wybrany dokument (np. duplikat z innym codexem) nie zwrócił listy startowej,
         # sprawdź alternatywne aktywne sesje z tego samego okna czasowego.
@@ -3050,10 +3109,11 @@ async def get_live_results_snapshot(
                 alt_codex = _normalize_codex(alt_doc.get("codex"))
                 if not alt_codex or alt_codex == codex:
                     continue
-                alt_cached = cache.get(alt_codex)
+                alt_cache_key = _snapshot_cache_key(norm_cat, alt_codex)
+                alt_cached = cache.get(alt_cache_key)
                 if alt_cached is None:
                     alt_cached = await _fetch_live_snapshot_uncached(db, alt_codex, alt_doc)
-                    cache[alt_codex] = alt_cached
+                    cache[alt_cache_key] = alt_cached
                 if (alt_cached.get("entries") or []) or (
                     snapshot.get("source_used") == "none" and alt_cached.get("source_used") != "none"
                 ):
@@ -3065,6 +3125,7 @@ async def get_live_results_snapshot(
 
         out = copy.deepcopy(snapshot)
         out = _attach_session_context(out, selected_session, codex)
+        out["category"] = norm_cat
         out["available_sessions"] = available_sessions
         summary = await _resolve_session_display_summary(
             db, selected_session, round_code=out.get("round_code")
@@ -3204,41 +3265,32 @@ async def _compute_data_version(db, latest_results_meta: Dict[str, Optional[str]
     return hashlib.sha1(raw_sig.encode("utf-8")).hexdigest()[:16]
 
 
-async def get_live_status(db) -> Dict[str, Any]:
-    """
-    Lekki check dla menu nawigacji (cache 15 s) z dwustopniową logiką pulsowania:
-    - "strong": źródło LIVE potwierdza aktywną, niezakończoną rundę (state == "LIVE" i NIE FINISHED)
-                LUB sesja QUA/COMPETITION w oknie [start-60min, start+3h] (bez oficjalnych wyników)
-    - "soft": wyłącznie zakończony trening (t1/t2 finished/official), 60–180 min przed startem lub dzień treningowy
-    - "none": poza oknem lub sesja ma już oficjalne wyniki
-    Dodatkowo zwraca opcjonalne pola latest_results_at / latest_results_session_id / latest_results_label
-    dla wskaźnika „Nowe wyniki” w menu frontendu oraz deterministyczny znacznik data_version.
-    """
-    cached = _LIVE_STATUS_CACHE.get("status")
-    if cached is not None:
-        return copy.deepcopy(cached)
+async def _compute_single_category_live_status(db, norm_cat: str) -> Dict[str, Any]:
+    """Oblicza i cache'uje status LIVE dla pojedynczego cyklu ('WC' albo 'COC')."""
+    ch_cache_key = f"ch:{norm_cat}"
+    cached_ch = _LIVE_STATUS_CACHE.get(ch_cache_key)
+    if cached_ch is not None:
+        return copy.deepcopy(cached_ch)
 
-    selection = await find_active_or_next_live_session(db=db)
+    selection = await find_active_or_next_live_session(db=db, category=norm_cat)
     active_session = selection.get("active_session")
     next_session = selection.get("next_session")
     training_probe_session = selection.get("training_probe_session")
     soft_pre_session = selection.get("soft_pre_session")
     window_state = selection.get("window_state") or "none"
-    latest_results_meta = await _get_latest_results_meta(db)
-    data_version = await _compute_data_version(db, latest_results_meta)
 
     if not settings.LIVE_ENABLED:
-        payload = {
+        next_summary = await _resolve_session_display_summary(db, next_session)
+        ch_payload = {
             "enabled": False,
             "state": "IDLE",
             "pulse_level": "none",
             "active_session": None,
-            "next_session": await _resolve_session_display_summary(db, next_session),
-            "data_version": data_version,
-            **latest_results_meta,
+            "next_session": next_summary,
+            "label": (next_summary or {}).get("event_place") or None,
         }
-        _LIVE_STATUS_CACHE["status"] = payload
-        return copy.deepcopy(payload)
+        _LIVE_STATUS_CACHE[ch_cache_key] = ch_payload
+        return copy.deepcopy(ch_payload)
 
     round_code: Optional[str] = None
     confirmed_active = False
@@ -3249,7 +3301,12 @@ async def get_live_status(db) -> Dict[str, Any]:
         probe_codex = _normalize_codex(probe_session.get("codex"))
         if settings.LIVE_PRIMARY_URL_TEMPLATE or settings.LIVE_FALLBACK_STATUS_URL_TEMPLATE or settings.LIVE_FALLBACK_URL_TEMPLATE:
             probe_sid = str(probe_session.get("_id")) if probe_session.get("_id") else None
-            probe_snapshot = await get_live_results_snapshot(db, session_id=probe_sid, codex_override=probe_codex)
+            probe_snapshot = await get_live_results_snapshot(
+                db,
+                session_id=probe_sid,
+                codex_override=probe_codex,
+                category=norm_cat,
+            )
             round_code = probe_snapshot.get("round_code")
             confirmed_active = _is_source_confirmed_active(probe_snapshot)
 
@@ -3296,7 +3353,7 @@ async def get_live_status(db) -> Dict[str, Any]:
             from app.services.prediction.calendar_service import get_next_upcoming_competition
 
             fallback_comp = await get_next_upcoming_competition(
-                db, target_category="WC", gender="M", force_refresh=False
+                db, target_category=norm_cat, gender="M", force_refresh=False
             )
             if fallback_comp and fallback_comp.get("found"):
                 next_summary = {
@@ -3304,7 +3361,7 @@ async def get_live_status(db) -> Dict[str, Any]:
                     "event_id": str(fallback_comp.get("event_id") or ""),
                     "event_place": fallback_comp.get("place") or "",
                     "event_country": str(fallback_comp.get("country_code") or fallback_comp.get("country") or "").upper(),
-                    "category_code": str(fallback_comp.get("competition_type") or "WC").upper(),
+                    "category_code": str(fallback_comp.get("competition_type") or norm_cat).upper(),
                     "title": fallback_comp.get("session_title") or "",
                     "session_type": str(fallback_comp.get("session_type") or "COMPETITION").upper(),
                     "type": str(fallback_comp.get("type") or "IND").upper(),
@@ -3321,16 +3378,97 @@ async def get_live_status(db) -> Dict[str, Any]:
         except Exception:
             pass
 
-    payload = {
+    channel_label = (active_summary or {}).get("event_place") or (next_summary or {}).get("event_place") or None
+    ch_payload = {
         "enabled": True,
         "state": state,
         "pulse_level": pulse_level,
         "active_session": active_summary,
         "next_session": next_summary,
+        "label": channel_label,
+    }
+    _LIVE_STATUS_CACHE[ch_cache_key] = ch_payload
+    return copy.deepcopy(ch_payload)
+
+
+async def get_live_status(db, category: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Lekki check dla menu nawigacji (cache 15 s per kategoria) z dwustopniową logiką pulsowania:
+    - "strong": źródło LIVE potwierdza aktywną, niezakończoną rundę (state == "LIVE" i NIE FINISHED)
+                LUB sesja QUA/COMPETITION w oknie [start-60min, start+3h] (bez oficjalnych wyników)
+    - "soft": wyłącznie zakończony trening (t1/t2 finished/official), 60–180 min przed startem lub dzień treningowy
+    - "none": poza oknem lub sesja ma już oficjalne wyniki
+    Zwraca też lekkie pole `channels: { WC, COC }` oraz zbiorczy status dla nawigacji (gdy category is None).
+    """
+    explicit_cat = _normalize_live_category(category) if category is not None and str(category).strip() != "" else None
+    target_cat = explicit_cat or "WC"
+    cache_key = f"status:{explicit_cat or 'ALL'}"
+    cached = _LIVE_STATUS_CACHE.get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
+    (wc_ch, coc_ch), latest_results_meta = await asyncio.gather(
+        asyncio.gather(
+            _compute_single_category_live_status(db, "WC"),
+            _compute_single_category_live_status(db, "COC"),
+        ),
+        _get_latest_results_meta(db),
+    )
+    data_version = await _compute_data_version(db, latest_results_meta)
+
+    channels = {
+        "WC": {
+            "state": wc_ch["state"],
+            "pulse_level": wc_ch["pulse_level"],
+            "label": wc_ch["label"],
+        },
+        "COC": {
+            "state": coc_ch["state"],
+            "pulse_level": coc_ch["pulse_level"],
+            "label": coc_ch["label"],
+        },
+    }
+
+    selected_ch = coc_ch if target_cat == "COC" else wc_ch
+    nav_state = max(
+        (wc_ch["state"], coc_ch["state"]),
+        key=lambda s: _LIVE_STATE_PRIORITY.get(s, 0),
+    )
+    nav_pulse_level = max(
+        (wc_ch["pulse_level"], coc_ch["pulse_level"]),
+        key=lambda p: _LIVE_PULSE_PRIORITY.get(p, 0),
+    )
+
+    if not settings.LIVE_ENABLED:
+        payload = {
+            "enabled": False,
+            "category": target_cat,
+            "state": "IDLE",
+            "pulse_level": "none",
+            "active_session": None,
+            "next_session": selected_ch["next_session"],
+            "channels": channels,
+            "data_version": data_version,
+            **latest_results_meta,
+        }
+        _LIVE_STATUS_CACHE[cache_key] = payload
+        return copy.deepcopy(payload)
+
+    top_state = nav_state if explicit_cat is None else selected_ch["state"]
+    top_pulse = nav_pulse_level if explicit_cat is None else selected_ch["pulse_level"]
+
+    payload = {
+        "enabled": True,
+        "category": target_cat,
+        "state": top_state,
+        "pulse_level": top_pulse,
+        "active_session": selected_ch["active_session"],
+        "next_session": selected_ch["next_session"],
+        "channels": channels,
         "data_version": data_version,
         **latest_results_meta,
     }
-    _LIVE_STATUS_CACHE["status"] = payload
+    _LIVE_STATUS_CACHE[cache_key] = payload
     return copy.deepcopy(payload)
 
 
@@ -3734,6 +3872,7 @@ async def finish_live_session_manually(
     db,
     session_id: Optional[str] = None,
     codex_override: Optional[str] = None,
+    category: str = "WC",
 ) -> Dict[str, Any]:
     """
     Ręczne zakończenie bieżącej sesji LIVE przez administratora:
@@ -3742,10 +3881,12 @@ async def finish_live_session_manually(
     - Zawsze oznacza `live_finished_at`, dzięki czemu widok LIVE natychmiast przechodzi w tryb
       oczekiwania na następną sesję z kalendarza FIS.
     """
+    norm_cat = _normalize_live_category(category)
     selection = await find_active_or_next_live_session(
         db=db,
         session_id=session_id,
         codex_override=codex_override,
+        category=norm_cat,
     )
     selected_session = selection.get("selected_session")
     if not selected_session or not selected_session.get("_id"):
@@ -3759,6 +3900,7 @@ async def finish_live_session_manually(
         db=db,
         session_id=str(base_id),
         codex_override=codex_override,
+        category=norm_cat,
     )
     resolved_target, is_redirected = await _resolve_live_save_target_doc(
         db, base_doc, snapshot.get("round_code")
