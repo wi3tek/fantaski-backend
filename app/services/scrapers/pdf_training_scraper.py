@@ -1180,6 +1180,7 @@ class PDFTrainingJobManager:
                         hill_data = parsed["hill_data"]
                         start_time = parsed["start_time"]
                         date_str = parsed["date_str"]
+                        num_rounds = int(parsed.get("num_rounds") or 1)
                         del parsed
                         parsed = None
 
@@ -1296,6 +1297,11 @@ class PDFTrainingJobManager:
                                 "success": True,
                                 "target": target,
                                 "review_delete_id": review_delete_id,
+                                "superseded_live_ids": (
+                                    [f"{race_id}_{codex}_TRAINING_{r_idx}" for r_idx in range(1, num_rounds + 1)]
+                                    if (target == "direct" and base_suffix == "TRAINING" and not file_idx and num_rounds >= 2)
+                                    else []
+                                ),
                                 "bulk_op": ReplaceOne({"_id": new_session_id}, new_session_doc, upsert=True),
                                 "report": {"codex": codex, "type": doc_type, "athletes_parsed": len(enriched_athletes), "engine": used_engine},
                                 "pdf_url": pdf_url,
@@ -1347,6 +1353,7 @@ class PDFTrainingJobManager:
                     chunk_review_ops = []
                     chunk_direct_ops = []
                     chunk_review_delete_ids = []
+                    chunk_superseded_live_ids = []
                     chunk_processed_urls_by_parent: Dict[Any, List[str]] = {}
 
                     for fut in asyncio.as_completed(chunk_tasks):
@@ -1376,6 +1383,8 @@ class PDFTrainingJobManager:
                                 chunk_direct_ops.append(res["bulk_op"])
                                 if res.get("review_delete_id"):
                                     chunk_review_delete_ids.append(res["review_delete_id"])
+                                if res.get("superseded_live_ids"):
+                                    chunk_superseded_live_ids.extend(res["superseded_live_ids"])
                             else:
                                 self.saved_to_review += 1
                                 chunk_review_ops.append(res["bulk_op"])
@@ -1398,6 +1407,12 @@ class PDFTrainingJobManager:
                     # Natychmiastowy zapis po każdej porcji (chroni postęp przy zatrzymaniu)
                     if chunk_direct_ops:
                         await db["sessions"].bulk_write(chunk_direct_ops)
+                        if chunk_superseded_live_ids:
+                            await db["sessions"].delete_many({
+                                "_id": {"$in": chunk_superseded_live_ids},
+                                "results_source": "LIVE",
+                                "results_status": "PROVISIONAL",
+                            })
                         clear_cache("short")
                         clear_cache("medium")
                     if chunk_review_delete_ids:

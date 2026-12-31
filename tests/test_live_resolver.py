@@ -996,6 +996,59 @@ class LiveResolverTests(unittest.TestCase):
         self.assertEqual(enriched["entries"][0]["jumps"][1]["speed"], 92.5)
         self.assertEqual(enriched["entries"][0]["jumps"][1]["judge_scores"], [18.0, 18.5, 18.5, 19.0, 18.5])
 
+    def test_clears_stale_next_jumper_detects_finished_and_orders_live_training_before_qua(self):
+        qua_doc = {
+            "_id": "7914_0331",
+            "event_id": "7914",
+            "raceId": "7914",
+            "codex": "0331",
+            "event_place": "Garmisch-Partenkirchen",
+            "session_type": "QUA",
+            "type": "IND",
+            "date": "2026-12-31",
+            "time": "16:30",
+        }
+        payload = {
+            "data": {
+                "status": {"round": "t2", "label": "Training 2"},
+                "current": {"bib": 61, "name": "BAYER Ben", "distance": 126.0, "points": 59.5},
+                "next": {"bib": 61, "name": "BAYER Ben"},
+                "startlist": {
+                    "jumpers": [
+                        {"bib": 15, "name": "PREVC Domen", "nsa": "SLO"},
+                        {"bib": 61, "name": "BAYER Ben", "nsa": "GER"},
+                        {"bib": 5, "name": "KOBAYASHI Ryoyu", "nsa": "JPN"},
+                    ]
+                },
+                "results": [
+                    {"rank": 1, "bib": 15, "name": "PREVC Domen", "nsa": "SLO", "distance": 142.0, "total": 94.1},
+                    {"rank": 2, "bib": 61, "name": "BAYER Ben", "nsa": "GER", "distance": 126.0, "total": 59.5},
+                    {"bib": None, "name": "KOBAYASHI Ryoyu", "nsa": "JPN", "status": "DNS"},
+                ],
+            }
+        }
+        # Popraw bib dla KOBAYASHI aby mapował się 1:1 ze startlisty
+        payload["data"]["results"][2]["bib"] = 5
+        parsed = _parse_primary_json(payload, "0331", {}, {}, qua_doc)
+        self.assertIsNotNone(parsed)
+        self.assertIsNone(parsed["next_jumper"])
+        self.assertEqual(parsed["state"], "FINISHED")
+        ok, err = evaluate_live_finish_eligibility(parsed, qua_doc)
+        self.assertTrue(ok, msg=err)
+
+        # Nawet jeśli snapshot miałby zostawiony nieaktualny next_jumper mimo kompletu wyników, admin może zakończyć sesję
+        forced_stale = dict(parsed, state="LIVE", next_jumper={"bib": 61, "name": "BAYER Ben"})
+        ok2, err2 = evaluate_live_finish_eligibility(forced_stale, qua_doc)
+        self.assertTrue(ok2, msg=err2)
+
+        # Zapis Treningu 2 przed Treningiem 1 ustawia godzinę wcześniej niż Kwalifikacje (16:30)
+        db = _FakeDb({"sessions": _FakeCollection([qua_doc])})
+        target_t2, redirected = asyncio.run(_resolve_live_save_target_doc(db, qua_doc, "t2"))
+        self.assertTrue(redirected)
+        self.assertEqual(target_t2["_id"], "7914_0331_TRAINING_2")
+        self.assertEqual(target_t2["session_type"], "TRAINING")
+        self.assertLess(target_t2["time"], "16:30")
+
 
 if __name__ == "__main__":
     unittest.main()

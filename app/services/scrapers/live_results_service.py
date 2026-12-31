@@ -1966,6 +1966,12 @@ def _parse_primary_json(
                 "country": first_scheduled.get("country"),
                 "price": first_scheduled.get("price"),
             })
+    elif has_session_jumps and entries:
+        next_jumper = _resolve_pending_next_jumper(
+            entries=entries,
+            current_next=next_jumper,
+            current_jumper=current_jumper,
+        )
 
     raw_to_beat = _first_of(data, "to_beat", "tobeat", "toBeat")
     to_beat = _to_float(raw_to_beat.get("distance") if isinstance(raw_to_beat, dict) else raw_to_beat)
@@ -1988,6 +1994,21 @@ def _parse_primary_json(
     )
     if not has_session_jumps and state == "LIVE":
         state = "STARTING_SOON"
+
+    if (
+        state == "LIVE"
+        and has_session_jumps
+        and next_jumper is None
+        and not _is_jumper_on_bar(current_jumper)
+        and _are_all_active_entries_done(
+            entries=entries,
+            startlist_count=len(startlist_jumpers),
+            is_competition=is_competition,
+            round_code=round_code,
+        )
+    ):
+        state = "FINISHED"
+        current_jumper = None
 
     if state == "FINISHED" and next_jumper is None and not _is_jumper_on_bar(current_jumper):
         for entry in entries:
@@ -2781,20 +2802,24 @@ async def _fetch_fallback_snapshot(
 
         await asyncio.gather(_get_status(), _get_html())
 
-    # Jeśli nie skonfigurowano fallbacku albo nie zwrócił tabeli HTML (np. szkielet JS), użyj bezpośrednich fragmentów FIS PDA
-    if not html_text or ("<tr" not in html_text.lower() and "<li" not in html_text.lower()):
-        if settings.LIVE_ENABLED:
-            fis_status, fis_html = await _fetch_fis_pda_direct_fragments(client, codex, sector_lower="jp")
-            if fis_html or fis_status.get("round_code") or fis_status.get("status_label"):
-                if not status_info.get("round_code") and fis_status.get("round_code"):
-                    status_info["round_code"] = fis_status["round_code"]
-                if fis_status.get("status_label"):
-                    status_info["status_label"] = fis_status["status_label"]
-                for m in fis_status.get("messages") or []:
-                    if m not in status_info["messages"]:
-                        status_info["messages"].append(m)
-                if fis_html:
-                    html_text = fis_html
+    # Jeśli fallback HTML nie miał jawnego status_label ani round_code (np. zwrócił samą tabelę bez komunikatu zakończenia),
+    # dociągnij lekkie fragmenty FIS PDA (live.xml, msg-pda.htm, judgetotal), żeby nie zgubić 'completed' i not sędziów.
+    needs_fis_html = not html_text or ("<tr" not in html_text.lower() and "<li" not in html_text.lower())
+    needs_fis_status = not status_info.get("status_label") or not status_info.get("round_code")
+    if settings.LIVE_ENABLED and (needs_fis_html or needs_fis_status):
+        fis_status, fis_html = await _fetch_fis_pda_direct_fragments(client, codex, sector_lower="jp")
+        if fis_html or fis_status.get("round_code") or fis_status.get("status_label") or fis_status.get("_judges_html"):
+            if not status_info.get("round_code") and fis_status.get("round_code"):
+                status_info["round_code"] = fis_status["round_code"]
+            if fis_status.get("status_label"):
+                status_info["status_label"] = fis_status["status_label"]
+            for m in fis_status.get("messages") or []:
+                if m not in status_info["messages"]:
+                    status_info["messages"].append(m)
+            if fis_status.get("_judges_html") and not status_info.get("_judges_html"):
+                status_info["_judges_html"] = fis_status["_judges_html"]
+            if fis_html and (needs_fis_html or "col_subpoints" in fis_html.lower()):
+                html_text = fis_html
 
     if not html_text and not status_info.get("round_code") and not status_info.get("status_label") and not status_info.get("messages"):
         return None
@@ -2846,6 +2871,19 @@ async def _fetch_fallback_snapshot(
     )
     if not has_session_jumps and state == "LIVE":
         state = "STARTING_SOON"
+
+    if (
+        state == "LIVE"
+        and has_session_jumps
+        and len(entries) >= 5
+        and _are_all_active_entries_done(
+            entries=entries,
+            startlist_count=len(entries),
+            is_competition=is_competition,
+            round_code=round_code,
+        )
+    ):
+        state = "FINISHED"
 
     if state == "FINISHED":
         for entry in entries:
@@ -3199,6 +3237,19 @@ def _enrich_snapshot_from_fallback(
     ):
         out["has_session_jumps"] = True
 
+    if out.get("has_session_jumps") and out.get("entries"):
+        out["next_jumper"] = _resolve_pending_next_jumper(
+            entries=out["entries"],
+            current_next=out.get("next_jumper"),
+            current_jumper=out.get("current_jumper"),
+        )
+        if fallback.get("state") == "FINISHED":
+            out["state"] = "FINISHED"
+            out["current_jumper"] = None
+            out["next_jumper"] = None
+            if fallback.get("status_label") and not out.get("status_label"):
+                out["status_label"] = fallback["status_label"]
+
     return out
 
 
@@ -3372,9 +3423,6 @@ def evaluate_live_finish_eligibility(
             if snapshot.get("next_jumper") is not None:
                 return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
             return True, None
-
-    if snapshot.get("next_jumper") is not None:
-        return False, "Nie można zakończyć sesji przed zakończeniem wszystkich skoków zawodników z listy."
 
     for entry in active_entries:
         if not _is_entry_completed(entry):
@@ -3975,6 +4023,75 @@ def _is_entry_completed(entry: Dict[str, Any]) -> bool:
     return False
 
 
+def _resolve_pending_next_jumper(
+    entries: List[Dict[str, Any]],
+    current_next: Optional[Dict[str, Any]],
+    current_jumper: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Zwraca faktycznie oczekującego zawodnika z listy. Jeśli `next_jumper` ze źródła
+    jest nieaktualny (bo ten skoczek już oddał skok albo ma DNS/DSQ/DNF), wybiera
+    kolejnego nieukończonego zawodnika z listy lub zwraca `None`, gdy wszyscy skończyli.
+    """
+    active = [e for e in entries if isinstance(e, dict) and not e.get("eliminated")]
+    incomplete = [e for e in active if not _is_entry_completed(e)]
+    if not incomplete:
+        return None
+
+    cur_on_bar = current_jumper if _is_jumper_on_bar(current_jumper) else None
+    cur_keys = _entry_identity_keys(cur_on_bar) if cur_on_bar else (None, None, "")
+
+    if isinstance(current_next, dict) and current_next:
+        nfc, nbb, nnm = _entry_identity_keys(current_next)
+        matched_entry: Optional[Dict[str, Any]] = None
+        for e in active:
+            efc, ebb, enm = _entry_identity_keys(e)
+            if (nfc and efc == nfc) or (nbb is not None and ebb == nbb) or (nnm and enm == nnm):
+                matched_entry = e
+                break
+        if matched_entry is None or not _is_entry_completed(matched_entry):
+            return current_next
+
+    for cand in incomplete:
+        cfc, cbb, cnm = _entry_identity_keys(cand)
+        if cur_on_bar and (
+            (cfc and cur_keys[0] and cfc == cur_keys[0])
+            or (cbb is not None and cur_keys[1] is not None and cbb == cur_keys[1])
+            or (cnm and cur_keys[2] and cnm == cur_keys[2])
+        ):
+            continue
+        return _sanitize_for_output({
+            "bib": cand.get("bib"),
+            "fis_code": cand.get("fis_code"),
+            "name": cand.get("name"),
+            "country": cand.get("country"),
+            "price": cand.get("price"),
+        })
+    return None
+
+
+def _are_all_active_entries_done(
+    entries: List[Dict[str, Any]],
+    startlist_count: int,
+    is_competition: bool,
+    round_code: Optional[str],
+) -> bool:
+    rc_low = str(round_code or "").strip().lower()
+    if is_competition and rc_low in {"r1", "1"}:
+        return False
+    active = [e for e in entries if isinstance(e, dict) and not e.get("eliminated")]
+    if not active or len(entries) < max(1, startlist_count):
+        return False
+    if not all(_is_entry_completed(e) for e in active):
+        return False
+    if is_competition and rc_low in {"r2", "2"}:
+        for e in active:
+            st = str(e.get("status") or "").strip().upper()
+            if st not in _UNSCORED_FINAL_STATUSES and len(e.get("jumps") or []) < 2:
+                return False
+    return True
+
+
 def _has_explicit_completion_message(messages: Any) -> bool:
     if not isinstance(messages, list):
         return False
@@ -4182,7 +4299,8 @@ async def _resolve_live_save_target_doc(
         return base_session_doc, False
 
     race_id = str(base_session_doc.get("raceId") or "").strip()
-    codex = _normalize_codex(base_session_doc.get("codex")) or ""
+    raw_codex = str(base_session_doc.get("codex") or "").strip()
+    codex = raw_codex or _normalize_codex(base_session_doc.get("codex")) or ""
     if race_id and codex:
         target_id = f"{race_id}_{codex}_{suffix}"
     else:
@@ -4194,6 +4312,25 @@ async def _resolve_live_save_target_doc(
             return existing, True
 
     place = str(base_session_doc.get("event_place") or "").strip()
+    derived_date = (
+        (base_session_doc.get("training_date") if target_type == "TRAINING" else base_session_doc.get("trial_date"))
+        or base_session_doc.get("date")
+    )
+    derived_time = (
+        (base_session_doc.get("training_time") if target_type == "TRAINING" else base_session_doc.get("trial_time"))
+        or None
+    )
+    if not derived_time:
+        base_time_str = str(base_session_doc.get("time") or "").strip()
+        m_hhmm = re.match(r"^(\d{1,2}):(\d{2})$", base_time_str)
+        if m_hhmm:
+            base_mins = int(m_hhmm.group(1)) * 60 + int(m_hhmm.group(2))
+            offset_mins = 60 if target_type == "TRIAL" else (120 if suffix != "TRAINING" else 180)
+            adj_mins = max(8 * 60, base_mins - offset_mins)
+            derived_time = f"{adj_mins // 60:02d}:{adj_mins % 60:02d}"
+        else:
+            derived_time = "11:00" if target_type == "TRAINING" else "14:00"
+
     target_doc: Dict[str, Any] = {
         "_id": target_id,
         "event_id": base_session_doc.get("event_id"),
@@ -4207,8 +4344,8 @@ async def _resolve_live_save_target_doc(
         "session_type": target_type,
         "type": base_session_doc.get("type") or "IND",
         "gender": base_session_doc.get("gender"),
-        "date": base_session_doc.get("date"),
-        "time": base_session_doc.get("time"),
+        "date": derived_date,
+        "time": derived_time,
         "hillSize": base_session_doc.get("hillSize"),
         "hill_size_unit": base_session_doc.get("hill_size_unit"),
         "hillType": base_session_doc.get("hillType"),
