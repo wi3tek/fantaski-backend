@@ -7,10 +7,12 @@ from app.services.scrapers import live_results_service
 from app.services.scrapers.live_results_service import (
     _confront_primary_and_fallback,
     _extract_fis_schedule_info,
+    _extract_hosts_from_server_list,
     _extract_status_label_from_html,
     _extract_trial_time_from_fis_html,
     _is_competition_context,
     _is_probe_worthy_snapshot,
+    _merge_fis_judgetotal,
     _merge_r1_and_r2_entries,
     _parse_fallback_html_results,
     _parse_fallback_status_xml,
@@ -830,6 +832,169 @@ class LiveResolverTests(unittest.TestCase):
             res = asyncio.run(get_live_results_snapshot(db, category="WC"))
             self.assertEqual(res["state"], "IDLE")
             self.assertGreaterEqual(persist_mock.await_count, 1)
+
+    def test_extracts_bare_hosts_from_server_list_and_parses_fis_pda_subpoints(self):
+        hosts = _extract_hosts_from_server_list({"servers": [["live.fis.novius.net", 20000, 0], ["https://o2.novius.net", 6000, 0]]})
+        self.assertEqual(hosts, ["https://live.fis.novius.net", "https://o2.novius.net"])
+
+        # Rzeczywista struktura FIS PDA 99 z col_subpoints dla treningu (bez not sędziów)
+        tr_html = """
+        <ul class="jp">
+          <li class="tableheader">
+            <div class="col_rank">Rk</div>
+            <div class="col_quali"></div>
+            <div class="col_bib">Bib</div>
+            <div class="col_name">Name</div>
+            <div class="col_nsa">NSA</div>
+            <div class="col_subpoints currentround1">Speed</div>
+            <div class="col_subpoints currentround1">Wind</div>
+            <div class="col_subpoints currentround1">Wind<br/>Comp</div>
+            <div class="col_subpoints currentround1">Gate</div>
+            <div class="col_subpoints currentround1">Gate<br/>Comp</div>
+            <div class="col_subpoints distance_points currentround1">D.Pts</div>
+            <div class="col_subpoints col_rounddistance">Dist</div>
+            <div class="col_points">Total<br/>Pts</div>
+            <div class="col_pointsdiff">Diff</div>
+          </li>
+          <li class="SLO 7091">
+            <div class="col_rank">1</div>
+            <div class="col_quali"></div>
+            <div class="col_bib">15</div>
+            <div class="col_name col_athlete" data-fiscode="7091">PREVC Domen</div>
+            <div class="col_nsa">SLO</div>
+            <div class="col_subpoints currentround1">89.8</div>
+            <div class="col_subpoints currentround1">0.03</div>
+            <div class="col_subpoints currentround1">-0.3</div>
+            <div class="col_subpoints currentround1">13</div>
+            <div class="col_subpoints currentround1">3.8</div>
+            <div class="col_subpoints distance_points currentround1">90.6</div>
+            <div class="col_subpoints col_rounddistance">142.0</div>
+            <div class="col_points">94.1</div>
+            <div class="col_pointsdiff"></div>
+          </li>
+        </ul>
+        """
+        entries = _parse_fallback_html_results(tr_html, {}, {}, False, False, "t2")
+        self.assertEqual(len(entries), 1)
+        j = entries[0]["jumps"][0]
+        self.assertEqual(j["speed"], 89.8)
+        self.assertEqual(j["wind"], 0.03)
+        self.assertEqual(j["wind_comp"], -0.3)
+        self.assertEqual(j["gate"], 13)
+        self.assertEqual(j["gate_comp"], 3.8)
+        self.assertEqual(j["distance_points"], 90.6)
+        self.assertEqual(j["distance"], 142.0)
+        self.assertEqual(j["points"], 94.1)
+
+    def test_parses_2round_pda_merges_judgetotal_and_enriches_primary(self):
+        comp_html = """
+        <ul class="jp">
+          <li class="tableheader">
+            <div class="col_rank">Rk</div>
+            <div class="col_previous_rank">PR</div>
+            <div class="col_bib">Bib</div>
+            <div class="col_name">Name</div>
+            <div class="col_nsa">NSA</div>
+            <div class="col_multiplelines round1 currentround2">Round 1 Dist Pts Rk</div>
+            <div class="col_subpoints currentround2">Speed</div>
+            <div class="col_subpoints currentround2">Wind</div>
+            <div class="col_subpoints currentround2">Wind Comp</div>
+            <div class="col_subpoints currentround2">Gate</div>
+            <div class="col_subpoints currentround2">Gate Comp</div>
+            <div class="col_subpoints currentround2">J.Pts</div>
+            <div class="col_subpoints distance_points currentround2">D.Pts</div>
+            <div class="col_subpoints col_rounddistance">Dist</div>
+            <div class="col_subpoints col_roundpoints">Rd Pts</div>
+            <div class="col_points">Total Pts</div>
+            <div class="col_pointsdiff">Diff</div>
+          </li>
+          <li class="SLO 8132">
+            <div class="col_rank">1</div>
+            <div class="col_previous_rank">2</div>
+            <div class="col_bib">3</div>
+            <div class="col_name col_athlete" data-fiscode="8132">PREVC Nika</div>
+            <div class="col_nsa">SLO</div>
+            <div class="round1 currentround2"><div class="col_subpoints">134.0</div><div class="col_subpoints">153.7</div><div class="col_rank_rd">1</div></div>
+            <div class="col_subpoints currentround2">92.5</div>
+            <div class="col_subpoints currentround2">-0.52</div>
+            <div class="col_subpoints currentround2">8.4</div>
+            <div class="col_subpoints currentround2">25</div>
+            <div class="col_subpoints currentround2">4.0</div>
+            <div class="col_subpoints currentround2">55.5</div>
+            <div class="col_subpoints distance_points currentround2">80.7</div>
+            <div class="col_subpoints col_rounddistance">131.5</div>
+            <div class="col_subpoints col_roundpoints">148.6</div>
+            <div class="col_points">302.3</div>
+            <div class="col_pointsdiff"></div>
+          </li>
+        </ul>
+        """
+        entries = _parse_fallback_html_results(comp_html, {}, {}, True, False, "r2")
+        judges_html = """
+        <ul class="jp">
+          <li class="SLO 8132">
+            <div class="col_rank">1</div>
+            <div class="col_multiplelines judges">
+              <div class="line1">
+                <div class="col_bib">3</div>
+                <div class="col_name" data-fiscode="8132">PREVC Nika</div>
+                <div class="col_nsa">SLO</div>
+              </div>
+              <div class="line2">
+                <div class="col_bib judges">1</div>
+                <div class="col_judgepoints">18.0</div>
+                <div class="col_judgepoints discard">18.5</div>
+                <div class="col_judgepoints">18.0</div>
+                <div class="col_judgepoints">18.5</div>
+                <div class="col_judgepoints discard">18.0</div>
+                <div class="col_points judges">54.5</div>
+              </div>
+              <div class="line3">
+                <div class="col_bib judges">2</div>
+                <div class="col_judgepoints discard">18.0</div>
+                <div class="col_judgepoints">18.5</div>
+                <div class="col_judgepoints">18.5</div>
+                <div class="col_judgepoints discard">19.0</div>
+                <div class="col_judgepoints">18.5</div>
+                <div class="col_points judges">55.5</div>
+              </div>
+            </div>
+          </li>
+        </ul>
+        """
+        _merge_fis_judgetotal(entries, judges_html, {}, {})
+        self.assertEqual(len(entries[0]["jumps"]), 2)
+        self.assertEqual(entries[0]["jumps"][0]["distance"], 134.0)
+        self.assertEqual(entries[0]["jumps"][0]["judge_scores"], [18.0, 18.5, 18.0, 18.5, 18.0])
+        self.assertEqual(entries[0]["jumps"][0]["judge_points"], 54.5)
+        self.assertEqual(entries[0]["jumps"][1]["distance"], 131.5)
+        self.assertEqual(entries[0]["jumps"][1]["judge_scores"], [18.0, 18.5, 18.5, 19.0, 18.5])
+        self.assertEqual(entries[0]["jumps"][1]["speed"], 92.5)
+
+        # Wzbogacenie niepełnych skoków primary o dane z fallbacku FIS
+        partial_primary = {
+            "state": "LIVE",
+            "round_code": "r2",
+            "has_session_jumps": True,
+            "entries": [
+                {
+                    "rank": 1,
+                    "bib": 3,
+                    "fis_code": "8132",
+                    "name": "PREVC Nika",
+                    "country": "SLO",
+                    "total_points": 302.3,
+                    "jumps": [{"round": 1, "points": 153.7}, {"round": 2, "points": 148.6}],
+                }
+            ],
+        }
+        enriched = _confront_primary_and_fallback(
+            partial_primary,
+            {"state": "LIVE", "round_code": "r2", "has_session_jumps": True, "entries": entries},
+        )
+        self.assertEqual(enriched["entries"][0]["jumps"][1]["distance"], 131.5)
+        self.assertEqual(enriched["entries"][0]["jumps"][1]["speed"], 92.5)
+        self.assertEqual(enriched["entries"][0]["jumps"][1]["judge_scores"], [18.0, 18.5, 18.5, 19.0, 18.5])
 
 
 if __name__ == "__main__":

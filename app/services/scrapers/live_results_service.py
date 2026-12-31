@@ -2152,6 +2152,164 @@ def _extract_status_label_from_html(html_text: str) -> Optional[str]:
     return None
 
 
+def _detect_pda_li_columns(header_li: Any) -> Optional[List[str]]:
+    """Mapuje kolumny FIS PDA z <li class="tableheader"> na ustandaryzowane role."""
+    divs = [d for d in header_li.find_all("div", recursive=False)]
+    if not divs:
+        return None
+    roles: List[str] = []
+    for div in divs:
+        classes = set(div.get("class") or [])
+        txt = re.sub(r"\s+", " ", div.get_text(" ", strip=True)).strip().lower()
+        if "col_rank" in classes or txt in {"rk", "rk.", "rank"}:
+            roles.append("rank")
+        elif "col_previous_rank" in classes or txt == "pr":
+            roles.append("prev_rank")
+        elif "col_quali" in classes:
+            roles.append("quali")
+        elif "col_bib" in classes or txt == "bib":
+            roles.append("bib")
+        elif "col_name" in classes or txt in {"name", "athlete"}:
+            roles.append("name")
+        elif "col_nsa" in classes or txt in {"nsa", "nat", "country"}:
+            roles.append("nsa")
+        elif "round1" in classes or "round 1" in txt:
+            roles.append("round1")
+        elif "distance_points" in classes or txt in {"d.pts", "dist pts", "dpts"}:
+            roles.append("distance_points")
+        elif "col_rounddistance" in classes or txt in {"dist", "dist.", "distance"}:
+            roles.append("dist")
+        elif "col_roundpoints" in classes or txt in {"rd pts", "rd. pts", "round pts"}:
+            roles.append("rd_points")
+        elif "col_pointsdiff" in classes or txt == "diff":
+            roles.append("diff")
+        elif "col_points" in classes or "total" in txt:
+            roles.append("total_points")
+        elif "speed" in txt:
+            roles.append("speed")
+        elif "wind" in txt and "comp" in txt:
+            roles.append("wind_comp")
+        elif txt == "wind":
+            roles.append("wind")
+        elif "gate" in txt and "comp" in txt:
+            roles.append("gate_comp")
+        elif txt == "gate":
+            roles.append("gate")
+        elif txt in {"j.pts", "jud pts", "jpts"}:
+            roles.append("judge_points")
+        else:
+            roles.append("")
+    return roles if any(r in {"dist", "speed", "wind", "distance_points", "total_points"} for r in roles) else None
+
+
+def _parse_fis_judgetotal_html(html_text: str) -> List[Dict[str, Any]]:
+    """Parsuje fragment results-pda-judgetotal.htm (5 not sędziów i suma na serię)."""
+    if not html_text or "<li" not in html_text.lower():
+        return []
+    soup = BeautifulSoup(html_text, "html.parser")
+    parsed: List[Dict[str, Any]] = []
+    for li in soup.select("ul.jp > li, li"):
+        classes = set(li.get("class") or [])
+        if "tableheader" in classes:
+            continue
+        name_el = li.select_one("div.col_name")
+        bib_el = li.select_one("div.line1 div.col_bib, div.col_bib")
+        nsa_el = li.select_one("div.line1 div.col_nsa, div.col_nsa")
+        if not name_el:
+            continue
+        name = re.sub(r"\s+", " ", name_el.get_text(" ", strip=True))
+        if not name or name.lower() in {"name", "athlete", "competitor"}:
+            continue
+        fis_code = li.get("data-fiscode") or name_el.get("data-fiscode") or li.get("data-id") or name_el.get("data-id")
+        fis_code = str(fis_code).strip() if fis_code else None
+        bib = _to_int(bib_el.get_text(" ", strip=True) if bib_el else None)
+        country_raw = nsa_el.get_text(" ", strip=True).upper() if nsa_el else ""
+        m_nsa = re.search(r"\b([A-Z]{3})\b", country_raw)
+        country = m_nsa.group(1) if m_nsa else country_raw[:3]
+
+        rounds_data: Dict[int, Dict[str, Any]] = {}
+        line_divs = li.select("div.col_multiplelines.judges > div")
+        for idx, ldiv in enumerate(line_divs):
+            l_classes = set(ldiv.get("class") or [])
+            if "line1" in l_classes:
+                continue
+            rd_el = ldiv.select_one("div.col_bib.judges")
+            rd_num = _to_int(rd_el.get_text(" ", strip=True) if rd_el else None) or idx
+            mark_els = ldiv.select("div.col_judgepoints")
+            marks = [_to_float(m.get_text(" ", strip=True)) for m in mark_els[:5]]
+            jpts_el = ldiv.select_one("div.col_points.judges")
+            jpts = _to_float(jpts_el.get_text(" ", strip=True) if jpts_el else None)
+            if any(m is not None for m in marks) or jpts is not None:
+                rounds_data[rd_num] = {
+                    "judge_scores": marks if any(m is not None for m in marks) else [],
+                    "judge_points": jpts,
+                }
+        if rounds_data:
+            parsed.append({
+                "fis_code": fis_code,
+                "bib": bib,
+                "name": name,
+                "country": country,
+                "rounds": rounds_data,
+            })
+    return parsed
+
+
+def _merge_fis_judgetotal(
+    entries: List[Dict[str, Any]],
+    judges_html: str,
+    by_fis: Dict[str, Dict[str, Any]],
+    by_name_country: Dict[Tuple[str, str], Dict[str, Any]],
+) -> None:
+    """Dopisuje oceny sędziów (judge_scores / judge_points) z results-pda-judgetotal.htm do skoków."""
+    judge_rows = _parse_fis_judgetotal_html(judges_html)
+    if not judge_rows or not entries:
+        return
+
+    entry_by_fis: Dict[str, Dict[str, Any]] = {}
+    entry_by_bib: Dict[int, Dict[str, Any]] = {}
+    entry_by_name: Dict[str, Dict[str, Any]] = {}
+    for e in entries:
+        fc, bb, nm = _entry_identity_keys(e)
+        if fc:
+            entry_by_fis[fc] = e
+        if bb is not None:
+            entry_by_bib[bb] = e
+        if nm:
+            entry_by_name[nm] = e
+
+    for jr in judge_rows:
+        fc = jr.get("fis_code")
+        bb = jr.get("bib")
+        nm = re.sub(r"\s+", " ", str(jr.get("name") or "").strip().lower())
+        if not fc and (nm or jr.get("country")):
+            ath = _match_athlete(None, jr.get("name") or "", jr.get("country") or "", by_fis, by_name_country)
+            if ath and ath.get("fis_code"):
+                fc = str(ath["fis_code"]).strip()
+        target = (
+            (entry_by_fis.get(fc) if fc else None)
+            or (entry_by_bib.get(bb) if bb is not None else None)
+            or (entry_by_name.get(nm) if nm else None)
+        )
+        if not target:
+            continue
+        jumps = target.get("jumps")
+        if not isinstance(jumps, list) or not jumps:
+            continue
+        for rd_num, rdata in (jr.get("rounds") or {}).items():
+            j_idx = rd_num - 1
+            target_jump = None
+            if 0 <= j_idx < len(jumps):
+                target_jump = jumps[j_idx]
+            elif len(jumps) == 1 and rd_num == 1:
+                target_jump = jumps[0]
+            if isinstance(target_jump, dict):
+                if rdata.get("judge_scores") and not target_jump.get("judge_scores"):
+                    target_jump["judge_scores"] = rdata["judge_scores"]
+                if rdata.get("judge_points") is not None and target_jump.get("judge_points") is None:
+                    target_jump["judge_points"] = rdata["judge_points"]
+
+
 def _parse_fallback_html_results(
     html_text: str,
     by_fis: Dict[str, Dict[str, Any]],
@@ -2163,15 +2321,30 @@ def _parse_fallback_html_results(
     if not html_text:
         return []
     soup = BeautifulSoup(html_text, "html.parser")
-    rows = soup.select("li")
+    rows = soup.select("ul.jp > li, li")
     entries: List[Dict[str, Any]] = []
     default_round = round_code or 1
+    li_col_roles: Optional[List[str]] = None
 
     for row_idx, li in enumerate(rows, start=1):
-        rank_el = li.select_one("div.col_rank")
-        bib_el = li.select_one("div.col_bib")
-        name_el = li.select_one("div.col_name")
-        nsa_el = li.select_one("div.col_nsa")
+        li_classes = set(li.get("class") or [])
+        if "tableheader" in li_classes:
+            detected_roles = _detect_pda_li_columns(li)
+            if detected_roles:
+                li_col_roles = detected_roles
+            continue
+
+        direct_divs = [d for d in li.find_all("div", recursive=False)]
+        role_divs: Dict[str, Any] = {}
+        if li_col_roles and len(direct_divs) >= 5:
+            for c_idx, role_name in enumerate(li_col_roles):
+                if role_name and c_idx < len(direct_divs) and role_name not in role_divs:
+                    role_divs[role_name] = direct_divs[c_idx]
+
+        rank_el = role_divs.get("rank") or li.select_one("div.col_rank")
+        bib_el = role_divs.get("bib") or li.select_one("div.col_bib")
+        name_el = role_divs.get("name") or li.select_one("div.col_name")
+        nsa_el = role_divs.get("nsa") or li.select_one("div.col_nsa")
         if not name_el and not rank_el:
             continue
 
@@ -2200,15 +2373,18 @@ def _parse_fallback_html_results(
             if not country and ath.get("country"):
                 country = ath["country"]
 
-        dist_el = li.select_one("div.col_dist, div.col_distance")
-        dpts_el = li.select_one("div.col_dpts, div.col_dist_pts")
-        pts_el = li.select_one("div.col_total, div.col_points, div.col_pts")
-        speed_el = li.select_one("div.col_speed")
-        wind_el = li.select_one("div.col_wind")
-        wcomp_el = li.select_one("div.col_wcomp, div.col_wind_comp")
-        gate_el = li.select_one("div.col_gate")
-        gcomp_el = li.select_one("div.col_gcomp, div.col_gate_comp")
+        dist_el = role_divs.get("dist") or li.select_one("div.col_rounddistance, div.col_dist, div.col_distance")
+        dpts_el = role_divs.get("distance_points") or li.select_one("div.distance_points, div.col_dpts, div.col_dist_pts")
+        rd_pts_el = role_divs.get("rd_points") or li.select_one("div.col_roundpoints")
+        pts_el = role_divs.get("total_points") or li.select_one("div.col_total, div.col_points, div.col_pts")
+        speed_el = role_divs.get("speed") or li.select_one("div.col_speed")
+        wind_el = role_divs.get("wind") or li.select_one("div.col_wind")
+        wcomp_el = role_divs.get("wind_comp") or li.select_one("div.col_wcomp, div.col_wind_comp")
+        gate_el = role_divs.get("gate") or li.select_one("div.col_gate")
+        gcomp_el = role_divs.get("gate_comp") or li.select_one("div.col_gcomp, div.col_gate_comp")
+        jpts_el = role_divs.get("judge_points") or li.select_one("div.col_jpts, div.col_judgepoints")
         status_el = li.select_one("div.col_status")
+        round1_el = role_divs.get("round1") or li.select_one("div.round1")
 
         pts_raw_txt = pts_el.get_text(" ", strip=True) if pts_el else ""
         rank_raw_txt = rank_el.get_text(" ", strip=True) if rank_el else ""
@@ -2224,23 +2400,54 @@ def _parse_fallback_html_results(
 
         dist_val = _to_float(dist_raw_txt) if not detected_text_status else None
         dpts_val = _to_float(dpts_el.get_text(" ", strip=True) if dpts_el else None)
+        rd_pts_val = _to_float(rd_pts_el.get_text(" ", strip=True) if rd_pts_el else None)
         pts_val = _to_float(pts_raw_txt) if not detected_text_status else None
         speed_val = _to_float(speed_el.get_text(" ", strip=True) if speed_el else None)
         wind_val = _to_float(wind_el.get_text(" ", strip=True) if wind_el else None)
         wcomp_val = _to_float(wcomp_el.get_text(" ", strip=True) if wcomp_el else None)
         gate_val = _extract_gate(gate_el.get_text(" ", strip=True) if gate_el else None)
         gcomp_val = _to_float(gcomp_el.get_text(" ", strip=True) if gcomp_el else None)
+        jpts_val = _to_float(jpts_el.get_text(" ", strip=True) if jpts_el else None)
 
         jumps: List[Dict[str, Any]] = []
-        if not detected_text_status and any(
-            v is not None for v in (dist_val, dpts_val, pts_val, speed_val, wind_val, wcomp_val, gate_val, gcomp_val)
-        ):
+        has_r1_column = round1_el is not None
+        if not detected_text_status and round1_el is not None:
+            r1_subs = round1_el.select("div.col_subpoints")
+            r1_rk_el = round1_el.select_one("div.col_rank_rd")
+            r1_dist = _to_float(r1_subs[0].get_text(" ", strip=True)) if len(r1_subs) >= 1 else None
+            r1_pts = _to_float(r1_subs[1].get_text(" ", strip=True)) if len(r1_subs) >= 2 else None
+            r1_rk = _to_int(r1_rk_el.get_text(" ", strip=True) if r1_rk_el else None)
+            if any(v is not None for v in (r1_dist, r1_pts)):
+                jumps.append({
+                    "round": 1,
+                    "distance": r1_dist,
+                    "distance_points": None,
+                    "points": r1_pts,
+                    "judge_points": None,
+                    "judge_scores": [],
+                    "rank": r1_rk,
+                    "speed": None,
+                    "wind": None,
+                    "wind_comp": None,
+                    "gate": None,
+                    "gate_comp": None,
+                })
+
+        current_jump_round = 2 if has_r1_column else default_round
+        current_jump_pts = rd_pts_val if has_r1_column else (rd_pts_val if rd_pts_val is not None else pts_val)
+        has_current_jump_data = (
+            any(v is not None for v in (dist_val, dpts_val, rd_pts_val, speed_val, wind_val, wcomp_val, gate_val, gcomp_val, jpts_val))
+            or (not has_r1_column and pts_val is not None)
+        )
+        if not detected_text_status and has_current_jump_data:
             jumps.append({
-                "round": default_round,
+                "round": current_jump_round,
                 "distance": dist_val,
                 "distance_points": dpts_val,
-                "points": pts_val,
-                "rank": rank,
+                "points": current_jump_pts,
+                "judge_points": jpts_val,
+                "judge_scores": [],
+                "rank": rank if not has_r1_column else None,
                 "speed": speed_val,
                 "wind": wind_val,
                 "wind_comp": wcomp_val,
@@ -2250,7 +2457,7 @@ def _parse_fallback_html_results(
 
         status_val = detected_text_status or _normalize_entry_status(
             status_raw_txt,
-            has_score=(pts_val is not None or dist_val is not None),
+            has_score=(pts_val is not None or dist_val is not None or bool(jumps)),
         )
         comp_pts = _compute_competition_points(rank, is_competition, is_team, None)
 
@@ -2402,11 +2609,21 @@ async def _fetch_primary_snapshot(
 def _extract_hosts_from_server_list(payload: Any) -> List[str]:
     hosts: List[str] = []
 
+    def _add_host(raw_val: str) -> None:
+        val = raw_val.strip().rstrip("/")
+        if not val or any(ch.isspace() for ch in val):
+            return
+        if not val.startswith(("https://", "http://")):
+            if "." in val and re.fullmatch(r"[A-Za-z0-9.-]+(?::\d+)?", val):
+                val = f"https://{val}"
+            else:
+                return
+        if val not in hosts:
+            hosts.append(val)
+
     def _walk(node: Any) -> None:
         if isinstance(node, str):
-            val = node.strip().rstrip("/")
-            if val.startswith(("https://", "http://")) and val not in hosts:
-                hosts.append(val)
+            _add_host(node)
         elif isinstance(node, dict):
             for key in ("url", "host", "server", "baseUrl", "base_url", "src"):
                 v = node.get(key)
@@ -2480,15 +2697,16 @@ async def _fetch_fis_pda_direct_fragments(
             except Exception:
                 return ""
 
-        live_xml, round_hdr, msg_htm, results_htm = await asyncio.gather(
+        live_xml, round_hdr, msg_htm, results_htm, judges_htm = await asyncio.gather(
             _safe_text("live.xml"),
             _safe_text("round-header.htm"),
             _safe_text("msg-pda.htm"),
             _safe_text("results-pda-99.htm"),
+            _safe_text("results-pda-judgetotal.htm"),
         )
-        if not results_htm or "<tr" not in results_htm.lower():
+        if not results_htm or ("<tr" not in results_htm.lower() and "<li" not in results_htm.lower()):
             startlist_htm = await _safe_text("startlist-pda.htm")
-            if startlist_htm and "<tr" in startlist_htm.lower():
+            if startlist_htm and ("<tr" in startlist_htm.lower() or "<li" in startlist_htm.lower()):
                 results_htm = startlist_htm
 
         if live_xml:
@@ -2503,6 +2721,8 @@ async def _fetch_fis_pda_direct_fragments(
                     status_info["status_label"] = _extract_status_label_from_html(msg_htm) or msg_clean[:100]
                 if msg_clean not in status_info["messages"]:
                     status_info["messages"].append(msg_clean)
+        if judges_htm and "<li" in judges_htm.lower():
+            status_info["_judges_html"] = judges_htm
 
         if results_htm or status_info.get("round_code") or status_info.get("status_label"):
             return status_info, results_htm
@@ -2591,6 +2811,8 @@ async def _fetch_fallback_snapshot(
     status_label = status_info.get("status_label") or _extract_status_label_from_html(html_text)
     is_competition = _is_competition_context(session_doc, round_code, raceinfo)
 
+    judges_html = str(status_info.pop("_judges_html", "") or "")
+
     entries = _parse_fallback_html_results(
         html_text=html_text,
         by_fis=by_fis,
@@ -2599,6 +2821,8 @@ async def _fetch_fallback_snapshot(
         is_team=is_team,
         round_code=round_code,
     )
+    if judges_html and entries:
+        _merge_fis_judgetotal(entries, judges_html, by_fis, by_name_country)
     if not entries and not status_info.get("round_code") and not status_info.get("status_label") and not status_info.get("messages"):
         return None
 
@@ -2860,7 +3084,7 @@ def _confront_primary_and_fallback(
             merged["round_code"] = fallback["round_code"]
         if not merged.get("status_label") and fallback.get("status_label"):
             merged["status_label"] = fallback["status_label"]
-        return merged
+        return _enrich_snapshot_from_fallback(merged, fallback)
 
     if fallback.get("state") == "FINISHED" and primary.get("state") != "FINISHED":
         p_rc = str(primary.get("round_code") or "").strip().lower()
@@ -2884,9 +3108,98 @@ def _confront_primary_and_fallback(
                 and not str(entry.get("status") or "").strip()
             ):
                 entry["status"] = "DNS"
-        return merged
+        return _enrich_snapshot_from_fallback(merged, fallback)
 
-    return primary
+    return _enrich_snapshot_from_fallback(primary, fallback)
+
+
+def _enrich_snapshot_from_fallback(
+    primary: Dict[str, Any],
+    fallback: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Uzupełnia brakującą telemetrię / dystanse / noty w primary danymi z fallbacku dla tej samej rundy."""
+    p_entries = primary.get("entries") or []
+    f_entries = fallback.get("entries") or []
+    if not p_entries or not f_entries:
+        return primary
+
+    p_rc = str(primary.get("round_code") or "").strip().lower()
+    f_rc = str(fallback.get("round_code") or "").strip().lower()
+    if p_rc and f_rc and p_rc != f_rc:
+        return primary
+
+    f_by_fis: Dict[str, Dict[str, Any]] = {}
+    f_by_bib: Dict[int, Dict[str, Any]] = {}
+    f_by_name: Dict[str, Dict[str, Any]] = {}
+    for fe in f_entries:
+        if not isinstance(fe, dict):
+            continue
+        fc, bb, nm = _entry_identity_keys(fe)
+        if fc:
+            f_by_fis[fc] = fe
+        if bb is not None:
+            f_by_bib[bb] = fe
+        if nm:
+            f_by_name[nm] = fe
+
+    out = copy.deepcopy(primary)
+    jump_fields = (
+        "distance",
+        "distance_points",
+        "points",
+        "judge_points",
+        "speed",
+        "wind",
+        "wind_comp",
+        "gate",
+        "gate_comp",
+        "rank",
+    )
+    for pe in out.get("entries") or []:
+        if not isinstance(pe, dict):
+            continue
+        fc, bb, nm = _entry_identity_keys(pe)
+        fe = (
+            (f_by_fis.get(fc) if fc else None)
+            or (f_by_bib.get(bb) if bb is not None else None)
+            or (f_by_name.get(nm) if nm else None)
+        )
+        if not fe:
+            continue
+        f_jumps = fe.get("jumps") if isinstance(fe.get("jumps"), list) else []
+        if not f_jumps:
+            continue
+        p_jumps = pe.get("jumps") if isinstance(pe.get("jumps"), list) else []
+        if not p_jumps:
+            pe["jumps"] = copy.deepcopy(f_jumps)
+            continue
+        for idx, fj in enumerate(f_jumps):
+            if not isinstance(fj, dict):
+                continue
+            if idx < len(p_jumps) and isinstance(p_jumps[idx], dict):
+                pj = p_jumps[idx]
+                for key in jump_fields:
+                    if pj.get(key) is None and fj.get(key) is not None:
+                        pj[key] = fj[key]
+                if not pj.get("judge_scores") and fj.get("judge_scores"):
+                    pj["judge_scores"] = copy.deepcopy(fj["judge_scores"])
+            elif idx >= len(p_jumps):
+                p_jumps.append(copy.deepcopy(fj))
+
+    if any(
+        isinstance(e, dict)
+        and (
+            e.get("total_points") is not None
+            or any(
+                isinstance(j, dict) and (j.get("distance") is not None or j.get("points") is not None)
+                for j in (e.get("jumps") or [])
+            )
+        )
+        for e in (out.get("entries") or [])
+    ):
+        out["has_session_jumps"] = True
+
+    return out
 
 
 async def _fetch_live_snapshot_uncached(db, codex: str, session_doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
