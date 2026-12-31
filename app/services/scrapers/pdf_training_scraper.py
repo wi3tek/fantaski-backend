@@ -31,6 +31,8 @@ from app.services.scrapers.sync_coordinator import run_in_scraper_executor
 if hasattr(pymupdf, "no_recommend_layout") and callable(pymupdf.no_recommend_layout):
     pymupdf.no_recommend_layout()
 
+LIVE_PRELIM_COLLECTION = "live_prelim_sessions"
+
 
 # ==========================================
 # FUNKCJE POMOCNICZE: SKOCZNIA I TEKST
@@ -997,6 +999,7 @@ class PDFTrainingJobManager:
 
             sessions_projection = {
                 "_id": 1,
+                "event_id": 1,
                 "raceId": 1,
                 "codex": 1,
                 "event_place": 1,
@@ -1217,6 +1220,7 @@ class PDFTrainingJobManager:
                             session_title = f"{doc_type} - {session.get('event_place', '')}"
                             new_session_doc = {
                                 "_id": new_session_id,
+                                "event_id": session.get("event_id"),
                                 "codex": codex,
                                 "raceId": race_id,
                                 "title": session_title,
@@ -1231,6 +1235,8 @@ class PDFTrainingJobManager:
                                 "hill_size_unit": effective_unit,
                                 "hillType": effective_type,
                                 "k_point": k_point,
+                                "results_status": "OFFICIAL",
+                                "results_source": "FIS_PDF",
                                 "results_data": {"results": enriched_athletes},
                             }
 
@@ -1255,20 +1261,35 @@ class PDFTrainingJobManager:
                                 except Exception as e:
                                     print(f"⚠️ Nie udało się zaktualizować wersji skoczni: {e}")
 
+                            canonical_prelim_id = f"{race_id}_{codex}_{base_suffix}"
+                            prelim_cleanup = {
+                                "ids": list(dict.fromkeys([new_session_id, canonical_prelim_id])),
+                                "race_id": str(race_id),
+                                "codex": str(codex),
+                                "session_type": session_type_str,
+                                "legacy_session_ids": (
+                                    [f"{race_id}_{codex}_{base_suffix}_{r_idx}" for r_idx in range(1, max(num_rounds, 4) + 1)]
+                                    if (base_suffix == "TRAINING" and not file_idx)
+                                    else []
+                                ),
+                            }
+
                             new_checksum = generate_full_checksum(new_session_doc)
                             new_session_doc["checksum"] = new_checksum
                             existing_session = await db["sessions"].find_one({"_id": new_session_id})
 
                             old_checksum = None
                             if existing_session:
+                                existing_is_live = str(existing_session.get("results_source") or "").strip().upper() == "LIVE"
                                 old_checksum = existing_session.get("checksum") or generate_full_checksum(existing_session)
-                                if old_checksum == new_checksum:
+                                if not existing_is_live and old_checksum == new_checksum:
                                     return {
                                         "success": False,
                                         "ignored": True,
                                         "reason": "UNCHANGED",
                                         "pdf_url": pdf_url,
                                         "parent_id": parent_id,
+                                        "live_prelim_cleanup": prelim_cleanup,
                                     }
                                 new_session_doc["previous_checksum"] = old_checksum
                                 new_session_doc["original_checksum"] = old_checksum
@@ -1297,11 +1318,7 @@ class PDFTrainingJobManager:
                                 "success": True,
                                 "target": target,
                                 "review_delete_id": review_delete_id,
-                                "superseded_live_ids": (
-                                    [f"{race_id}_{codex}_TRAINING_{r_idx}" for r_idx in range(1, num_rounds + 1)]
-                                    if (target == "direct" and base_suffix == "TRAINING" and not file_idx and num_rounds >= 2)
-                                    else []
-                                ),
+                                "live_prelim_cleanup": prelim_cleanup if target == "direct" else None,
                                 "bulk_op": ReplaceOne({"_id": new_session_id}, new_session_doc, upsert=True),
                                 "report": {"codex": codex, "type": doc_type, "athletes_parsed": len(enriched_athletes), "engine": used_engine},
                                 "pdf_url": pdf_url,
@@ -1353,7 +1370,7 @@ class PDFTrainingJobManager:
                     chunk_review_ops = []
                     chunk_direct_ops = []
                     chunk_review_delete_ids = []
-                    chunk_superseded_live_ids = []
+                    chunk_live_prelim_cleanups: List[Dict[str, Any]] = []
                     chunk_processed_urls_by_parent: Dict[Any, List[str]] = {}
 
                     for fut in asyncio.as_completed(chunk_tasks):
@@ -1383,8 +1400,8 @@ class PDFTrainingJobManager:
                                 chunk_direct_ops.append(res["bulk_op"])
                                 if res.get("review_delete_id"):
                                     chunk_review_delete_ids.append(res["review_delete_id"])
-                                if res.get("superseded_live_ids"):
-                                    chunk_superseded_live_ids.extend(res["superseded_live_ids"])
+                                if res.get("live_prelim_cleanup"):
+                                    chunk_live_prelim_cleanups.append(res["live_prelim_cleanup"])
                             else:
                                 self.saved_to_review += 1
                                 chunk_review_ops.append(res["bulk_op"])
@@ -1396,6 +1413,8 @@ class PDFTrainingJobManager:
                                 self.unchanged_files += 1
                                 if pid and res_pdf_url:
                                     chunk_processed_urls_by_parent.setdefault(pid, []).append(res_pdf_url)
+                                if res.get("live_prelim_cleanup"):
+                                    chunk_live_prelim_cleanups.append(res["live_prelim_cleanup"])
                             elif res.get("reason") == "EMPTY":
                                 self.empty_files += 1
                                 if pid:
@@ -1407,14 +1426,27 @@ class PDFTrainingJobManager:
                     # Natychmiastowy zapis po każdej porcji (chroni postęp przy zatrzymaniu)
                     if chunk_direct_ops:
                         await db["sessions"].bulk_write(chunk_direct_ops)
-                        if chunk_superseded_live_ids:
-                            await db["sessions"].delete_many({
-                                "_id": {"$in": chunk_superseded_live_ids},
-                                "results_source": "LIVE",
-                                "results_status": "PROVISIONAL",
-                            })
                         clear_cache("short")
                         clear_cache("medium")
+                    if chunk_live_prelim_cleanups:
+                        prelim_or: List[Dict[str, Any]] = []
+                        legacy_live_ids: List[str] = []
+                        for cl in chunk_live_prelim_cleanups:
+                            cl_ids = [cid for cid in (cl.get("ids") or []) if cid]
+                            if cl_ids:
+                                prelim_or.append({"_id": {"$in": cl_ids}})
+                            cl_race = str(cl.get("race_id") or "").strip()
+                            cl_type = str(cl.get("session_type") or "").strip().upper()
+                            if cl_race and cl_race != "UNKNOWN" and cl_type:
+                                prelim_or.append({"raceId": cl_race, "session_type": cl_type})
+                            legacy_live_ids.extend(cl.get("legacy_session_ids") or [])
+                        if prelim_or:
+                            await db[LIVE_PRELIM_COLLECTION].delete_many({"$or": prelim_or})
+                        if legacy_live_ids:
+                            await db["sessions"].delete_many({
+                                "_id": {"$in": list(dict.fromkeys(legacy_live_ids))},
+                                "results_source": "LIVE",
+                            })
                     if chunk_review_delete_ids:
                         await db["sessions_review"].delete_many({"_id": {"$in": chunk_review_delete_ids}})
                     if chunk_review_ops:

@@ -65,6 +65,8 @@ _PRIMARY_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
 _FALLBACK_TIMEOUT = httpx.Timeout(connect=4.0, read=7.0, write=4.0, pool=4.0)
 _FIS_SCHEDULE_TIMEOUT = httpx.Timeout(connect=2.5, read=4.5, write=2.5, pool=2.5)
 
+LIVE_PRELIM_COLLECTION = "live_prelim_sessions"
+
 _ACTIVE_SESSION_TYPES = {"QUA", "QUALIFICATION", "COMPETITION"}
 _TRAINING_SESSION_TYPES = {"TRAINING", "TRIAL"}
 _TRAINING_ROUND_CODES = {"t1", "t2", "t3", "t4", "tr", "trial"}
@@ -119,6 +121,8 @@ _SESSION_PROJECTION = {
     "live_finished_at": 1,
     "results_status": 1,
     "documents": 1,
+    "trainings_processed": 1,
+    "processed_training_urls": 1,
     "raceUrl": 1,
     "results_data.is_cancelled": 1,
     "results_data.results": {"$slice": 1},
@@ -721,6 +725,19 @@ def _extract_fis_schedule_info(
     trial_hits: List[Tuple[str, str]] = []
     main_hits: List[Tuple[str, str]] = []
 
+    _attachment_skip_tokens = (
+        "start list",
+        ".pdf",
+        "media stats",
+        "results training",
+        "training results",
+        "results trial",
+        "trial results",
+        "extended start list",
+        "kb)",
+        "mb)",
+    )
+
     for row in soup.select("div.table-row, tr, li, div.g-row, div.program-row"):
         row_text = re.sub(r"\s+", " ", row.get_text(" ", strip=True))
         if not row_text or len(row_text) > 320:
@@ -735,6 +752,13 @@ def _extract_fis_schedule_info(
 
         date_div = row.find(attrs={"data-date": True}) or row.select_one(".timezone-date")
         time_div = row.find(attrs={"data-time": True}) or row.select_one(".timezone-time")
+        is_attachment_row = (
+            (not date_div and not time_div and bool(row.select_one("a[data-ga-download], .drop-btn__item")))
+            or any(skip in low for skip in _attachment_skip_tokens)
+        )
+        if is_attachment_row and not (date_div or time_div):
+            continue
+
         pl_date: Optional[str] = None
         pl_time: Optional[str] = None
 
@@ -746,9 +770,7 @@ def _extract_fis_schedule_info(
                 pl_time = f"{hh_i:02d}:{mm_i:02d}"
 
         if not pl_time:
-            if any(skip in low for skip in ("start list", "pdf", ".pdf", "media stats")) and not any(
-                tok in low for tok in ("round", "training", "qualification", "competition")
-            ):
+            if is_attachment_row:
                 continue
             m_time = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", row_text)
             if m_time:
@@ -764,12 +786,12 @@ def _extract_fis_schedule_info(
         cat_txt = re.sub(r"\s+", " ", cat_el.get_text(" ", strip=True)).upper() if cat_el else ""
 
         if "trial" in low or cat_txt in {"TRI", "TRL"}:
-            if not any(skip in low for skip in ("start list", ".pdf", "media stats")) or "round" in low:
+            if not is_attachment_row:
                 trial_hits.append((pl_date or str(fallback_date or "")[:10], pl_time))
                 continue
 
         if "training" in low or "official training" in low or re.search(r"\bo\.t\.", low) or cat_txt in {"TRA", "TRN"}:
-            if not any(skip in low for skip in ("start list", ".pdf", "media stats")) or "training" in low:
+            if not is_attachment_row:
                 codex_el = row.select_one("[data-ga-codex]")
                 tr_codex = _normalize_codex(codex_el.get("data-ga-codex")) if codex_el else None
                 training_hits.append((pl_date or str(fallback_date or "")[:10], pl_time, tr_codex))
@@ -906,6 +928,28 @@ async def _get_fis_trial_schedule_info(
     return None
 
 
+def _has_session_prelim_results_pdf(
+    doc: Optional[Dict[str, Any]],
+    prelim_type: str,
+) -> bool:
+    """Sprawdza, czy dokument sesji ma już załączony oficjalny PDF z wynikami treningu lub serii próbnej."""
+    if not isinstance(doc, dict):
+        return False
+    pt_up = str(prelim_type or "").strip().upper()
+    keyword = "trial" if pt_up == "TRIAL" else "training"
+    for item in doc.get("documents") or []:
+        if not isinstance(item, dict):
+            continue
+        if not str(item.get("url") or "").strip():
+            continue
+        dtype = str(item.get("type") or item.get("name") or "").strip().lower()
+        if not dtype or "start list" in dtype:
+            continue
+        if keyword in dtype:
+            return True
+    return False
+
+
 async def _enrich_summary_with_fis_schedule(
     summary: Optional[Dict[str, Any]],
     doc: Optional[Dict[str, Any]],
@@ -917,10 +961,28 @@ async def _enrich_summary_with_fis_schedule(
     if stype not in _ACTIVE_SESSION_TYPES:
         return summary
 
+    is_qua_type = stype in {"QUA", "QUALIFICATION"}
+    is_comp_type = stype == "COMPETITION"
+
+    # Twarda blokada: jeśli sesja ma już załącznik PDF z wynikami treningu/próbnej, ta faza jest zakończona
+    tr_done_by_doc = is_qua_type and _has_session_prelim_results_pdf(doc, "TRAINING")
+    tri_done_by_doc = is_comp_type and _has_session_prelim_results_pdf(doc, "TRIAL")
+    if tr_done_by_doc:
+        summary["training_time"] = None
+        summary["training_date"] = None
+        summary["training_codex"] = None
+    if tri_done_by_doc:
+        summary["trial_time"] = None
+        summary["trial_date"] = None
+
     need_main_time = not str(summary.get("time") or "").strip()
-    need_training = stype in {"QUA", "QUALIFICATION"} and not summary.get("training_time")
-    need_trial = stype == "COMPETITION" and not summary.get("trial_time")
-    if not (need_main_time or need_training or need_trial):
+    need_training = is_qua_type and not tr_done_by_doc and not summary.get("training_time")
+    need_trial = is_comp_type and not tri_done_by_doc and not summary.get("trial_time")
+    check_existing_prelim_done = bool(
+        (is_qua_type and not tr_done_by_doc and summary.get("training_time"))
+        or (is_comp_type and not tri_done_by_doc and summary.get("trial_time"))
+    )
+    if not (need_main_time or need_training or need_trial or check_existing_prelim_done):
         return summary
 
     d_str = str(summary.get("date") or "")[:10]
@@ -935,13 +997,16 @@ async def _enrich_summary_with_fis_schedule(
     event_id = str(doc.get("event_id") or summary.get("event_id") or "").strip() or None
     season = str(doc.get("season") or summary.get("season") or "").strip() or None
     event_place = str(doc.get("event_place") or summary.get("event_place") or "").strip() or None
+    doc_race_id = str(doc.get("raceId") or "").strip() or None
 
-    # Fallback z bazy: sesje TRAINING/TRIAL zapisane już dla tego samego weekendu + dziedziczenie event_id/raceUrl
-    if db is not None and (need_training or need_trial or (not event_id and not race_url)):
+    # Fallback z bazy: sprawdź sesje TRAINING/TRIAL zarówno w `sessions` (PDF), jak i w `live_prelim_sessions` (LIVE)
+    if db is not None and (need_training or need_trial or check_existing_prelim_done or (not event_id and not race_url)):
         try:
             sibling_or: List[Dict[str, Any]] = []
             if event_id:
                 sibling_or.append({"event_id": event_id})
+            if doc_race_id:
+                sibling_or.append({"raceId": doc_race_id})
             if event_place and d_str:
                 try:
                     base_d = datetime.date.fromisoformat(d_str)
@@ -957,30 +1022,36 @@ async def _enrich_summary_with_fis_schedule(
                 except ValueError:
                     pass
             if sibling_or:
-                siblings = await db["sessions"].find(
-                    {"$or": sibling_or},
-                    {
-                        "event_id": 1,
-                        "raceUrl": 1,
-                        "season": 1,
-                        "session_type": 1,
-                        "date": 1,
-                        "time": 1,
-                        "gender": 1,
-                        "title": 1,
-                        "live_finished_at": 1,
-                        "results_status": 1,
-                        "results_source": 1,
-                        "results_data.results": {"$slice": 1},
-                    },
-                ).to_list(length=40)
+                sib_proj = {
+                    "event_id": 1,
+                    "raceId": 1,
+                    "raceUrl": 1,
+                    "season": 1,
+                    "category_code": 1,
+                    "session_type": 1,
+                    "date": 1,
+                    "time": 1,
+                    "gender": 1,
+                    "title": 1,
+                    "live_finished_at": 1,
+                    "results_status": 1,
+                    "results_source": 1,
+                    "results_data.results": {"$slice": 1},
+                }
+                siblings = await db["sessions"].find({"$or": sibling_or}, sib_proj).to_list(length=40)
+                try:
+                    prelim_siblings = await db[LIVE_PRELIM_COLLECTION].find({"$or": sibling_or}, sib_proj).to_list(length=20)
+                except Exception:
+                    prelim_siblings = []
+
                 target_gender = str(doc.get("gender") or "M").strip().upper()
                 doc_cat = str(doc.get("category_code") or "").strip().upper()
                 tr_times: List[Tuple[str, str]] = []
                 tri_times: List[Tuple[str, str]] = []
-                has_completed_tr_today = False
-                has_completed_tri_today = False
-                for sib in siblings:
+                has_completed_tr_today = tr_done_by_doc
+                has_completed_tri_today = tri_done_by_doc
+
+                for sib in list(siblings or []) + list(prelim_siblings or []):
                     sib_cat = str(sib.get("category_code") or "").strip().upper()
                     if doc_cat and sib_cat and sib_cat != doc_cat:
                         continue
@@ -996,15 +1067,20 @@ async def _enrich_summary_with_fis_schedule(
                         continue
                     sib_date = str(sib.get("date") or "")[:10]
                     sib_type = _normalize_session_type(sib)
+                    sib_race_id = str(sib.get("raceId") or "").strip()
                     sib_res = (sib.get("results_data") or {}).get("results")
                     sib_finished = (
                         bool(sib.get("live_finished_at"))
                         or str(sib.get("results_status") or "").strip().upper() in {"OFFICIAL", "PROVISIONAL"}
                         or (isinstance(sib_res, list) and len(sib_res) > 0)
                     )
+                    same_target_day_or_race = bool(
+                        (d_str and sib_date == d_str)
+                        or (doc_race_id and sib_race_id and sib_race_id == doc_race_id)
+                    )
                     if sib_finished:
-                        if d_str and sib_date == d_str:
-                            if sib_type in _TRAINING_SESSION_TYPES:
+                        if same_target_day_or_race:
+                            if sib_type == "TRAINING":
                                 has_completed_tr_today = True
                             elif sib_type == "TRIAL":
                                 has_completed_tri_today = True
@@ -1013,30 +1089,54 @@ async def _enrich_summary_with_fis_schedule(
                     sib_time = str(sib.get("time") or "").strip()
                     if not sib_time or not re.match(r"^\d{1,2}:\d{2}$", sib_time):
                         continue
-                    if sib_type in _TRAINING_SESSION_TYPES:
+                    if sib_type == "TRAINING":
                         tr_times.append((sib_date, sib_time))
                     elif sib_type == "TRIAL":
                         tri_times.append((sib_date, sib_time))
 
-                if need_training and tr_times:
+                if has_completed_tr_today:
+                    summary["training_time"] = None
+                    summary["training_date"] = None
+                    summary["training_codex"] = None
+                    need_training = False
+                elif need_training and tr_times:
                     same_day_tr = [t for t in tr_times if d_str and t[0] == d_str]
                     chosen = sorted(same_day_tr or tr_times)[0]
                     summary["training_date"] = chosen[0] or d_str or None
                     summary["training_time"] = chosen[1]
                     need_training = False
-                elif has_completed_tr_today:
-                    need_training = False
 
-                if need_trial and tri_times:
+                if has_completed_tri_today:
+                    summary["trial_time"] = None
+                    summary["trial_date"] = None
+                    need_trial = False
+                elif need_trial and tri_times:
                     same_day_tri = [t for t in tri_times if d_str and t[0] == d_str]
                     chosen = sorted(same_day_tri or tri_times)[0]
                     summary["trial_date"] = chosen[0] or d_str or None
                     summary["trial_time"] = chosen[1]
                     need_trial = False
-                elif has_completed_tri_today:
-                    need_trial = False
         except Exception as exc:
             logger.debug("DB sibling schedule lookup error: %s", type(exc).__name__)
+
+    now_pl = datetime.datetime.now(WARSAW_TZ)
+    if summary.get("training_time"):
+        tr_dt_existing = parse_session_start_dt({
+            "date": str(summary.get("training_date") or d_str or "")[:10],
+            "time": summary["training_time"],
+        })
+        if tr_dt_existing is not None and tr_dt_existing < now_pl - datetime.timedelta(minutes=15):
+            summary["training_time"] = None
+            summary["training_date"] = None
+            summary["training_codex"] = None
+    if summary.get("trial_time"):
+        tri_dt_existing = parse_session_start_dt({
+            "date": str(summary.get("trial_date") or d_str or "")[:10],
+            "time": summary["trial_time"],
+        })
+        if tri_dt_existing is not None and tri_dt_existing < now_pl - datetime.timedelta(minutes=15):
+            summary["trial_time"] = None
+            summary["trial_date"] = None
 
     if not (need_main_time or need_training or need_trial):
         return summary
@@ -1051,7 +1151,6 @@ async def _enrich_summary_with_fis_schedule(
     )
     if sched.get("main_time") and not str(summary.get("time") or "").strip():
         summary["time"] = sched["main_time"]
-    now_pl = datetime.datetime.now(WARSAW_TZ)
     if need_training and sched.get("training_time") and not summary.get("training_time"):
         tr_d = str(sched.get("training_date") or d_str or "")[:10]
         tr_dt = parse_session_start_dt({"date": tr_d, "time": sched["training_time"]})
@@ -1210,6 +1309,13 @@ async def find_active_or_next_live_session(
             clean_sid = str(session_id).strip()
             if clean_sid:
                 selected_session = await db["sessions"].find_one({"_id": clean_sid}, _SESSION_PROJECTION)
+                if selected_session is None:
+                    try:
+                        selected_session = await db[LIVE_PRELIM_COLLECTION].find_one(
+                            {"_id": clean_sid}, _SESSION_PROJECTION
+                        )
+                    except Exception:
+                        selected_session = None
 
     norm_override = _normalize_codex(codex_override)
     if selected_session is None:
@@ -3775,12 +3881,13 @@ async def get_live_results_snapshot(
         if probe_candidate and probe_codex:
             probe_snap = await _get_or_fetch_cached_snapshot(db, probe_codex, probe_candidate, category=norm_cat)
             probe_rc_low = str(probe_snap.get("round_code") or "").strip().lower()
-            if _is_source_finished(probe_snap) and probe_rc_low in _TRAINING_ROUND_CODES:
+            probe_is_finished_prelim = _is_source_finished(probe_snap) and probe_rc_low in _TRAINING_ROUND_CODES
+            if probe_is_finished_prelim:
                 await _maybe_auto_finalize_completed_live_session(db, probe_candidate, probe_snap)
             if _is_probe_worthy_snapshot(probe_snap):
                 selected_session = probe_candidate
                 codex = probe_codex
-            else:
+            elif not probe_is_finished_prelim:
                 sched_info = await _get_fis_event_schedule_info(
                     probe_candidate.get("raceUrl"),
                     event_id=probe_candidate.get("event_id"),
@@ -3984,6 +4091,48 @@ async def _get_latest_results_meta(db) -> Dict[str, Optional[str]]:
             .limit(15)
         )
         docs = await cursor.to_list(length=15)
+        try:
+            prelim_docs = await (
+                db[LIVE_PRELIM_COLLECTION]
+                .find(
+                    {
+                        "session_type": {"$in": ["TRAINING", "TRIAL"]},
+                        "results_data.results.0": {"$exists": True},
+                    },
+                    {
+                        "_id": 1,
+                        "raceId": 1,
+                        "event_place": 1,
+                        "title": 1,
+                        "session_type": 1,
+                        "date": 1,
+                        "results_first_seen_at": 1,
+                        "last_checked": 1,
+                    },
+                )
+                .sort([("date", -1)])
+                .limit(5)
+                .to_list(length=5)
+            )
+        except Exception:
+            prelim_docs = []
+        if prelim_docs:
+            official_ids = {str(d.get("_id") or "") for d in docs}
+            official_place_dates = {
+                (str(d.get("event_place") or "").strip().lower(), str(d.get("date") or "")[:10], _normalize_session_type(d))
+                for d in docs
+                if _normalize_session_type(d) in {"TRAINING", "TRIAL"}
+            }
+            for pd in prelim_docs:
+                pid = str(pd.get("_id") or "")
+                p_key = (
+                    str(pd.get("event_place") or "").strip().lower(),
+                    str(pd.get("date") or "")[:10],
+                    _normalize_session_type(pd),
+                )
+                if pid in official_ids or p_key in official_place_dates:
+                    continue
+                docs.append(pd)
     except Exception as exc:
         logger.warning("Nie udało się pobrać latest_results_meta: %s", type(exc).__name__)
         return empty
@@ -4522,49 +4671,338 @@ def _convert_live_entries_to_session_results(
     return results
 
 
+def _normalize_prelim_round_label(raw_round: Any, session_type: str, fallback_index: int = 1) -> str:
+    st_up = str(session_type or "").strip().upper()
+    if st_up == "TRIAL":
+        return "Trial"
+    text = str(raw_round if raw_round is not None else "").strip().lower()
+    m = re.match(r"^(?:t|training\s*|r|round\s*)?([1-9])$", text)
+    if m:
+        return f"T{m.group(1)}"
+    return f"T{fallback_index}"
+
+
+def _prelim_round_sort_key(label: str) -> Tuple[int, str]:
+    low = str(label or "").strip().lower()
+    if low in {"trial", "tr"}:
+        return (0, low)
+    m = re.match(r"^t(\d+)$", low)
+    if m:
+        return (int(m.group(1)), low)
+    return (99, low)
+
+
+def _prelim_row_key(row: Dict[str, Any]) -> Tuple[str, ...]:
+    fc = str(row.get("fis_code") or "").strip()
+    if fc:
+        return ("fis", str(int(fc)) if fc.isdigit() else fc.upper())
+    nm = _normalize_name_key(row.get("name") or "")
+    ct = str(row.get("country") or "").strip().upper()
+    if nm:
+        return ("nc", nm, ct)
+    bib = _to_int(row.get("bib"))
+    return ("bib", str(bib if bib is not None else ""))
+
+
+def _merge_prelim_round_results(
+    existing_results: List[Dict[str, Any]],
+    new_results: List[Dict[str, Any]],
+    *,
+    session_type: str,
+    round_code: Optional[str],
+) -> List[Dict[str, Any]]:
+    """
+    Scala wyniki kolejnych serii treningowych (np. T1 + T2) w jeden wspólny dokument
+    w kolekcji `live_prelim_sessions`, zachowując strukturę zgodną z parserem PDF:
+    - per-seria: `jumps` posortowane [T1, T2, ...] z wyliczonym `rank` w każdej serii,
+    - łącznie: `total_points` (suma not z serii) oraz ogólny `rank`.
+    """
+    current_label = _normalize_prelim_round_label(round_code, session_type, fallback_index=1)
+
+    merged_by_key: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+    order_keys: List[Tuple[str, ...]] = []
+
+    for row in existing_results or []:
+        if not isinstance(row, dict):
+            continue
+        k = _prelim_row_key(row)
+        row_copy = copy.deepcopy(row)
+        jumps_map: Dict[str, Dict[str, Any]] = {}
+        for j_idx, j in enumerate(row_copy.get("jumps") or [], start=1):
+            if not isinstance(j, dict):
+                continue
+            rlbl = _normalize_prelim_round_label(j.get("round"), session_type, fallback_index=j_idx)
+            j_copy = copy.deepcopy(j)
+            j_copy["round"] = rlbl
+            jumps_map[rlbl] = j_copy
+        row_copy["_jumps_map"] = jumps_map
+        merged_by_key[k] = row_copy
+        order_keys.append(k)
+
+    for row in new_results or []:
+        if not isinstance(row, dict):
+            continue
+        k = _prelim_row_key(row)
+        target = merged_by_key.get(k)
+        if target is None:
+            target = {
+                "fis_code": row.get("fis_code"),
+                "name": str(row.get("name") or "").strip(),
+                "country": str(row.get("country") or "").strip().upper(),
+                "bib": _to_int(row.get("bib")),
+                "rank": None,
+                "status": str(row.get("status") or "").strip(),
+                "total_points": None,
+                "competition_points": 0,
+                "jumps": [],
+                "_jumps_map": {},
+            }
+            merged_by_key[k] = target
+            order_keys.append(k)
+        else:
+            if not target.get("fis_code") and row.get("fis_code"):
+                target["fis_code"] = row.get("fis_code")
+            if not target.get("name") and row.get("name"):
+                target["name"] = str(row.get("name") or "").strip()
+            if not target.get("country") and row.get("country"):
+                target["country"] = str(row.get("country") or "").strip().upper()
+            if target.get("bib") is None and row.get("bib") is not None:
+                target["bib"] = _to_int(row.get("bib"))
+
+        jumps_map = target["_jumps_map"]
+        raw_jumps = row.get("jumps") if isinstance(row.get("jumps"), list) else []
+        row_status_up = str(row.get("status") or "").strip().upper()
+        if raw_jumps:
+            for j_idx, j in enumerate(raw_jumps, start=1):
+                if not isinstance(j, dict):
+                    continue
+                rlbl = (
+                    current_label
+                    if len(raw_jumps) == 1
+                    else _normalize_prelim_round_label(j.get("round"), session_type, fallback_index=j_idx)
+                )
+                j_copy = copy.deepcopy(j)
+                j_copy["round"] = rlbl
+                if j_copy.get("points") is None and len(raw_jumps) == 1 and row.get("total_points") is not None:
+                    j_copy["points"] = _to_float(row.get("total_points"))
+                jumps_map[rlbl] = j_copy
+        elif row_status_up in _UNSCORED_FINAL_STATUSES:
+            jumps_map[current_label] = {
+                "round": current_label,
+                "distance": None,
+                "points": None,
+                "rank": None,
+                "status": row_status_up,
+            }
+
+    all_round_labels = sorted(
+        {lbl for item in merged_by_key.values() for lbl in item["_jumps_map"].keys()},
+        key=_prelim_round_sort_key,
+    )
+    if not all_round_labels:
+        all_round_labels = [current_label]
+
+    rows_out: List[Dict[str, Any]] = []
+    for k in order_keys:
+        item = merged_by_key[k]
+        jmap = item.pop("_jumps_map")
+        ordered_jumps: List[Dict[str, Any]] = []
+        for rlbl in all_round_labels:
+            if rlbl in jmap:
+                ordered_jumps.append(jmap[rlbl])
+            else:
+                ordered_jumps.append({
+                    "round": rlbl,
+                    "distance": None,
+                    "points": None,
+                    "rank": None,
+                    "status": "DNS",
+                })
+        item["jumps"] = ordered_jumps
+        rows_out.append(item)
+
+    # 1. Ranking w ramach każdej pojedynczej serii
+    for r_idx in range(len(all_round_labels)):
+        contenders: List[Tuple[int, float, float]] = []
+        for idx, ath in enumerate(rows_out):
+            j = ath["jumps"][r_idx]
+            dist = _to_float(j.get("distance"))
+            pts = _to_float(j.get("points"))
+            if dist is not None and dist > 0:
+                contenders.append((idx, float(pts) if pts is not None else -9999.0, float(dist)))
+        contenders.sort(key=lambda x: (x[1], x[2]), reverse=True)
+        prev_key = None
+        curr_rk = 0
+        for pos, (ath_idx, s_pts, s_dist) in enumerate(contenders, start=1):
+            skey = (round(s_pts, 2), round(s_dist, 2))
+            if skey != prev_key:
+                curr_rk = pos
+                prev_key = skey
+            rows_out[ath_idx]["jumps"][r_idx]["rank"] = curr_rk
+
+    # 2. Sumaryczna nota i ranking ogólny sesji treningowej/próbnej
+    classified: List[Tuple[Dict[str, Any], float, float]] = []
+    unclassified: List[Dict[str, Any]] = []
+    for ath in rows_out:
+        jumps = ath["jumps"]
+        valid_pts = [float(j["points"]) for j in jumps if isinstance(j.get("points"), (int, float))]
+        valid_dists = [float(j["distance"]) for j in jumps if isinstance(j.get("distance"), (int, float)) and float(j["distance"]) > 0]
+        total_pts = round(sum(valid_pts), 1) if valid_pts else None
+        max_dist = max(valid_dists) if valid_dists else None
+
+        ath["total_points"] = total_pts
+        ath["competition_points"] = 0
+
+        if valid_dists:
+            ath["status"] = "Classified"
+            classified.append((ath, total_pts if total_pts is not None else -9999.0, max_dist or 0.0))
+        else:
+            st = next((j.get("status") for j in jumps if j.get("status")), None) or ath.get("status") or "DNS"
+            ath["status"] = str(st).strip().upper() or "DNS"
+            ath["rank"] = None
+            unclassified.append(ath)
+
+    classified.sort(key=lambda x: (x[1], x[2]), reverse=True)
+    prev_tot = None
+    curr_rk = 0
+    sorted_classified: List[Dict[str, Any]] = []
+    for pos, (ath, t_pts, m_dist) in enumerate(classified, start=1):
+        skey = (round(t_pts, 2), round(m_dist, 2))
+        if skey != prev_tot:
+            curr_rk = pos
+            prev_tot = skey
+        ath["rank"] = curr_rk
+        sorted_classified.append(ath)
+
+    return sorted_classified + unclassified
+
+
+async def _has_official_prelim_in_db(
+    db,
+    base_session_doc: Dict[str, Any],
+    target_type: str,
+    target_id: str,
+) -> bool:
+    """
+    Sprawdza, czy dla danej sesji treningowej/próbnej istnieją już oficjalne wyniki PDF
+    (albo załącznik PDF z wynikami na sesji nadrzędnej, albo zapisany dokument w `sessions`
+    niepochodzący z LIVE). Chroni przed tworzeniem duplikatów po publikacji PDF.
+    """
+    if _has_session_prelim_results_pdf(base_session_doc, target_type):
+        return True
+    if db is None:
+        return False
+
+    race_id = str(base_session_doc.get("raceId") or "").strip()
+    place = str(base_session_doc.get("event_place") or "").strip()
+    date_iso = str(base_session_doc.get("date") or "")[:10]
+    cat = str(base_session_doc.get("category_code") or "").strip().upper()
+
+    or_clauses: List[Dict[str, Any]] = [{"_id": target_id}]
+    if race_id:
+        or_clauses.append({"raceId": race_id, "session_type": target_type})
+    if place and date_iso:
+        pl_clause: Dict[str, Any] = {
+            "event_place": {"$regex": f"^{re.escape(place)}$", "$options": "i"},
+            "date": date_iso,
+            "session_type": target_type,
+        }
+        if cat:
+            pl_clause["category_code"] = cat
+        or_clauses.append(pl_clause)
+
+    try:
+        official = await db["sessions"].find_one(
+            {
+                "$or": or_clauses,
+                "results_source": {"$ne": "LIVE"},
+                "results_data.results.0": {"$exists": True},
+            },
+            {"_id": 1},
+        )
+        return official is not None
+    except Exception:
+        return False
+
+
+async def _cleanup_superseded_prelim_docs(
+    db,
+    base_session_doc: Dict[str, Any],
+    target_type: str,
+    target_id: str,
+) -> None:
+    """Usuwa zbędne tymczasowe rekordy LIVE z `live_prelim_sessions` oraz ewentualne stare duplikaty LIVE w `sessions`."""
+    if db is None:
+        return
+    race_id = str(base_session_doc.get("raceId") or "").strip()
+    raw_codex = str(base_session_doc.get("codex") or "").strip()
+    codex = raw_codex or _normalize_codex(base_session_doc.get("codex")) or ""
+    prelim_or: List[Dict[str, Any]] = [{"_id": target_id}]
+    if race_id:
+        prelim_or.append({"raceId": race_id, "session_type": target_type})
+    try:
+        await db[LIVE_PRELIM_COLLECTION].delete_many({"$or": prelim_or})
+    except Exception:
+        pass
+
+    legacy_ids: List[str] = [target_id]
+    if race_id and codex:
+        for r_idx in range(1, 5):
+            legacy_ids.append(f"{race_id}_{codex}_{target_type}_{r_idx}")
+    try:
+        await db["sessions"].delete_many({
+            "_id": {"$in": list(dict.fromkeys(legacy_ids))},
+            "results_source": "LIVE",
+        })
+    except Exception:
+        pass
+
+
 async def _resolve_live_save_target_doc(
     db,
     base_session_doc: Dict[str, Any],
     round_code: Optional[str],
-) -> Tuple[Dict[str, Any], bool]:
+) -> Tuple[Dict[str, Any], bool, str]:
     """
-    Rozwiązuje właściwy dokument docelowy zapisu wyników LIVE:
-    Gdy na tym samym linku/codexie przed konkursem lub kwalifikacjami rozgrywana jest
-    seria próbna (`tr`/`trial`) lub treningowa (`t1`..`t4`), zapisuje wyniki do osobnej sesji
-    `*_TRIAL` / `*_TRAINING[_n]` i nie blokuje głównego konkursu/kwalifikacji!
+    Rozwiązuje właściwy dokument docelowy i kolekcję zapisu wyników LIVE (Opcja B):
+    - `QUA` / `COMPETITION`: zapisywane w `sessions` (na istniejącym dokumencie z kalendarza FIS).
+    - `TRAINING` (`t1`..`t4`) / `TRIAL` (`tr`/`trial`): zapisywane wyłącznie w osobnej kolekcji
+      `live_prelim_sessions` pod jednym kanonicznym `_id` (`{raceId}_{codex}_TRAINING` lub `_TRIAL`),
+      gdzie kolejne serie treningowe (T1, T2...) są scalane w jeden dokument bez tworzenia duplikatów.
     """
     rc_low = str(round_code or "").strip().lower()
     base_type = _normalize_session_type(base_session_doc)
 
-    suffix: Optional[str] = None
     target_type: Optional[str] = None
     title_prefix = ""
 
-    if rc_low in {"tr", "trial"} and base_type != "TRIAL":
-        suffix = "TRIAL"
+    if rc_low in {"tr", "trial"} or base_type == "TRIAL":
         target_type = "TRIAL"
         title_prefix = "Trial Round"
-    elif rc_low in {"t1", "t2", "t3", "t4"} and base_type != "TRAINING":
-        t_num = rc_low[1:]
-        suffix = "TRAINING" if t_num == "1" else f"TRAINING_{t_num}"
+    elif rc_low in {"t1", "t2", "t3", "t4"} or base_type == "TRAINING":
         target_type = "TRAINING"
-        title_prefix = f"Training {t_num}"
+        title_prefix = "Official Training"
 
-    if not suffix or not target_type:
-        return base_session_doc, False
+    if not target_type:
+        return base_session_doc, False, "sessions"
 
+    is_redirected = base_type != target_type
     race_id = str(base_session_doc.get("raceId") or "").strip()
     raw_codex = str(base_session_doc.get("codex") or "").strip()
     codex = raw_codex or _normalize_codex(base_session_doc.get("codex")) or ""
     if race_id and codex:
-        target_id = f"{race_id}_{codex}_{suffix}"
+        target_id = f"{race_id}_{codex}_{target_type}"
     else:
-        target_id = f"{base_session_doc.get('_id')}_{suffix}"
+        base_id_str = str(base_session_doc.get("_id") or "")
+        target_id = base_id_str if base_id_str.upper().endswith(f"_{target_type}") else f"{base_id_str}_{target_type}"
 
     if db is not None:
-        existing = await db["sessions"].find_one({"_id": target_id})
-        if existing:
-            return existing, True
+        try:
+            existing_prelim = await db[LIVE_PRELIM_COLLECTION].find_one({"_id": target_id})
+            if existing_prelim:
+                return existing_prelim, is_redirected, LIVE_PRELIM_COLLECTION
+        except Exception:
+            pass
 
     place = str(base_session_doc.get("event_place") or "").strip()
     derived_date = (
@@ -4575,21 +5013,22 @@ async def _resolve_live_save_target_doc(
         (base_session_doc.get("training_time") if target_type == "TRAINING" else base_session_doc.get("trial_time"))
         or None
     )
+    now_pl = datetime.datetime.now(WARSAW_TZ)
     if not derived_time:
-        now_pl = datetime.datetime.now(WARSAW_TZ)
         base_time_str = str(base_session_doc.get("time") or "").strip()
         m_hhmm = re.match(r"^(\d{1,2}):(\d{2})$", base_time_str)
         if m_hhmm:
             base_mins = int(m_hhmm.group(1)) * 60 + int(m_hhmm.group(2))
-            offset_mins = 60 if target_type == "TRIAL" else (120 if suffix != "TRAINING" else 180)
+            offset_mins = 60 if target_type == "TRIAL" else 120
             adj_mins = max(8 * 60, base_mins - offset_mins)
             if str(derived_date or "")[:10] == now_pl.strftime("%Y-%m-%d"):
                 now_mins = now_pl.hour * 60 + now_pl.minute
-                past_offset = 15 if (target_type == "TRIAL" or suffix != "TRAINING") else 60
-                adj_mins = min(adj_mins, max(8 * 60, now_mins - past_offset))
+                adj_mins = min(adj_mins, max(8 * 60, now_mins - 15))
             derived_time = f"{adj_mins // 60:02d}:{adj_mins % 60:02d}"
         else:
-            derived_time = "11:00" if target_type == "TRAINING" else "14:00"
+            derived_time = now_pl.strftime("%H:%M") if str(derived_date or "")[:10] == now_pl.strftime("%Y-%m-%d") else (
+                "11:00" if target_type == "TRAINING" else "14:00"
+            )
 
     target_doc: Dict[str, Any] = {
         "_id": target_id,
@@ -4611,7 +5050,7 @@ async def _resolve_live_save_target_doc(
         "hillType": base_session_doc.get("hillType"),
         "results_data": {"results": []},
     }
-    return target_doc, True
+    return target_doc, is_redirected, LIVE_PRELIM_COLLECTION
 
 
 async def persist_live_session_provisional(
@@ -4621,9 +5060,10 @@ async def persist_live_session_provisional(
     force_finish: bool = False,
 ) -> Dict[str, Any]:
     """
-    Zapisuje ukończony snapshot LIVE do kolekcji `sessions` jako PROVISIONAL (results_source='LIVE')
-    po przejściu Validation Gate. Nigdy nie zapisuje niepełnych wyników (chyba że admin jawnie
-    kliknie 'Zakończ sesję' z `force_finish=True`) ani nie nadpisuje sesji OFFICIAL.
+    Zapisuje ukończony snapshot LIVE jako PROVISIONAL (results_source='LIVE'):
+    - Dla `QUA` / `COMPETITION`: zapisuje na istniejącym dokumencie w `sessions` po przejściu Validation Gate.
+    - Dla `TRAINING` / `TRIAL`: zapisuje wyłącznie w osobnej kolekcji `live_prelim_sessions`
+      (scalając T1/T2 w jeden dokument) i pomija zapis, jeśli oficjalny PDF już istnieje w `sessions`.
     """
     if db is None or not isinstance(session_doc, dict) or not session_doc.get("_id"):
         return {"status": "skipped_invalid_args", "saved": False, "quarantined": False}
@@ -4637,24 +5077,34 @@ async def persist_live_session_provisional(
     from app.services.scrapers.data_validation import validate_session_payload
     from app.services.scrapers.results_job_manager import generate_full_checksum
 
-    resolved_target, is_redirected = await _resolve_live_save_target_doc(
+    resolved_target, is_redirected, target_collection = await _resolve_live_save_target_doc(
         db, session_doc, snapshot.get("round_code")
     )
     target_id = resolved_target["_id"]
-    existing_doc = resolved_target if is_redirected else (await db["sessions"].find_one({"_id": target_id}) or resolved_target)
+    is_prelim = target_collection == LIVE_PRELIM_COLLECTION
+
+    if is_prelim:
+        prelim_type = _normalize_session_type(resolved_target) or "TRAINING"
+        if await _has_official_prelim_in_db(db, session_doc, prelim_type, str(target_id)):
+            await _cleanup_superseded_prelim_docs(db, session_doc, prelim_type, str(target_id))
+            return {"status": "skipped_official", "saved": False, "quarantined": False, "session_id": str(target_id)}
+        existing_doc = resolved_target
+    else:
+        existing_doc = await db["sessions"].find_one({"_id": target_id}) or resolved_target
 
     existing_results = (existing_doc.get("results_data") or {}).get("results")
     has_existing_results = isinstance(existing_results, list) and len(existing_results) > 0
     existing_status = str(existing_doc.get("results_status") or "").strip().upper()
     existing_source = str(existing_doc.get("results_source") or "").strip().upper()
 
-    # Nigdy nie nadpisuj sesji OFFICIAL (ani historycznych dokumentów z wynikami bez results_status)
-    if existing_status == "OFFICIAL" or (not existing_status and has_existing_results):
-        return {"status": "skipped_official", "saved": False, "quarantined": False, "session_id": str(target_id)}
+    if not is_prelim:
+        # Nigdy nie nadpisuj sesji OFFICIAL (ani historycznych dokumentów z wynikami bez results_status)
+        if existing_status == "OFFICIAL" or (not existing_status and has_existing_results):
+            return {"status": "skipped_official", "saved": False, "quarantined": False, "session_id": str(target_id)}
 
-    # Nie nadpisuj sesji PROVISIONAL, która nie pochodzi z LIVE
-    if existing_status == "PROVISIONAL" and existing_source != "LIVE":
-        return {"status": "skipped_non_live_provisional", "saved": False, "quarantined": False, "session_id": str(target_id)}
+        # Nie nadpisuj sesji PROVISIONAL, która nie pochodzi z LIVE
+        if existing_status == "PROVISIONAL" and existing_source != "LIVE":
+            return {"status": "skipped_non_live_provisional", "saved": False, "quarantined": False, "session_id": str(target_id)}
 
     converted_results = _convert_live_entries_to_session_results(
         snapshot.get("entries") or [],
@@ -4663,6 +5113,14 @@ async def persist_live_session_provisional(
     )
     if not converted_results:
         return {"status": "skipped_empty", "saved": False, "quarantined": False}
+
+    if is_prelim:
+        converted_results = _merge_prelim_round_results(
+            existing_results if has_existing_results else [],
+            converted_results,
+            session_type=_normalize_session_type(existing_doc) or "TRAINING",
+            round_code=snapshot.get("round_code"),
+        )
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     candidate_doc = copy.deepcopy(existing_doc)
@@ -4692,7 +5150,7 @@ async def persist_live_session_provisional(
         generate_full_checksum(existing_doc) if has_existing_results else None
     )
     if existing_status == "PROVISIONAL" and existing_source == "LIVE" and existing_checksum == new_checksum:
-        await db["sessions"].update_one(
+        await db[target_collection].update_one(
             {"_id": target_id},
             {"$set": {"last_checked": now_utc}},
         )
@@ -4700,6 +5158,19 @@ async def persist_live_session_provisional(
 
     is_valid, anomaly_flags = validate_session_payload(candidate_doc, existing_doc)
     if not is_valid and not force_finish:
+        if is_prelim:
+            logger.warning(
+                "[Validation Gate][LIVE prelim] Pominięto zapis tymczasowy %s z powodu anomalii: %s",
+                target_id,
+                anomaly_flags,
+            )
+            return {
+                "status": "quarantined",
+                "saved": False,
+                "quarantined": True,
+                "anomaly_flags": anomaly_flags,
+                "session_id": str(target_id),
+            }
         review_doc = dict(candidate_doc)
         review_doc["review_reason"] = "ANOMALY"
         review_doc["anomaly_flags"] = anomaly_flags
@@ -4724,10 +5195,11 @@ async def persist_live_session_provisional(
         }
 
     is_first_save = not has_existing_results
-    await db["sessions"].replace_one({"_id": target_id}, candidate_doc, upsert=True)
-    await db["sessions_review"].delete_one({"_id": target_id})
+    await db[target_collection].replace_one({"_id": target_id}, candidate_doc, upsert=True)
+    if not is_prelim:
+        await db["sessions_review"].delete_one({"_id": target_id})
 
-    is_competition = _normalize_session_type(candidate_doc) == "COMPETITION"
+    is_competition = (not is_prelim) and (_normalize_session_type(candidate_doc) == "COMPETITION")
     if is_first_save and is_competition:
         await notify_season_started_for_session(db, candidate_doc)
         label = f"{candidate_doc.get('event_place') or ''} ({candidate_doc.get('date') or ''})".strip()
@@ -4736,8 +5208,9 @@ async def persist_live_session_provisional(
     clear_cache("medium")
 
     logger.info(
-        "[LIVE] Zapisano ukończoną sesję %s jako PROVISIONAL (entries=%d, first_save=%s).",
+        "[LIVE] Zapisano ukończoną sesję %s w kolekcji `%s` jako PROVISIONAL (entries=%d, first_save=%s).",
         target_id,
+        target_collection,
         len(converted_results),
         is_first_save,
     )
@@ -4747,6 +5220,7 @@ async def persist_live_session_provisional(
         "quarantined": False,
         "is_first_save": is_first_save,
         "session_id": str(target_id),
+        "collection": target_collection,
         "checksum": new_checksum,
     }
 
@@ -4759,10 +5233,10 @@ async def finish_live_session_manually(
 ) -> Dict[str, Any]:
     """
     Ręczne zakończenie bieżącej sesji LIVE przez administratora:
-    - Jeśli sesja nie ma jeszcze wyników w bazie -> zapisuje wyniki z LIVE (bez etykiety PROVISIONAL).
-    - Jeśli sesja ma już wyniki -> NIE nadpisuje ich.
-    - Zawsze oznacza `live_finished_at`, dzięki czemu widok LIVE natychmiast przechodzi w tryb
-      oczekiwania na następną sesję z kalendarza FIS.
+    - Dla `TRAINING`/`TRIAL`: zapisuje wyniki wyłącznie do osobnej kolekcji `live_prelim_sessions`
+      (o ile nie ma już oficjalnego PDF w `sessions`), bez ingerencji w `sessions`.
+    - Dla `QUA`/`COMPETITION`: zapisuje wyniki na istniejącym dokumencie w `sessions`, jeśli ich jeszcze nie ma.
+    - Nie nadpisuje istniejących wyników i czyści cache LIVE.
     """
     norm_cat = _normalize_live_category(category)
     selection = await find_active_or_next_live_session(
@@ -4786,15 +5260,25 @@ async def finish_live_session_manually(
         category=norm_cat,
         enforce_session_gate=False,
     )
-    resolved_target, is_redirected = await _resolve_live_save_target_doc(
+    resolved_target, is_redirected, target_collection = await _resolve_live_save_target_doc(
         db, base_doc, snapshot.get("round_code")
     )
     target_id = resolved_target["_id"]
+    is_prelim = target_collection == LIVE_PRELIM_COLLECTION
     existing_doc = resolved_target
+
+    if is_prelim:
+        prelim_type = _normalize_session_type(resolved_target) or "TRAINING"
+        if await _has_official_prelim_in_db(db, base_doc, prelim_type, str(target_id)):
+            await _cleanup_superseded_prelim_docs(db, base_doc, prelim_type, str(target_id))
+            _get_live_cache().clear()
+            _clear_live_status_cache_hook()
+            return {"status": "skipped_already_exists", "saved": False, "session_id": str(target_id)}
+
     existing_results = (existing_doc.get("results_data") or {}).get("results")
     has_existing_results = isinstance(existing_results, list) and len(existing_results) > 0
 
-    if has_existing_results:
+    if not is_prelim and has_existing_results:
         # Nie nadpisuj istniejących wyników — wyłącznie zakończ śledzenie LIVE tej sesji
         if not is_redirected:
             await db["sessions"].update_one(
@@ -4824,6 +5308,13 @@ async def finish_live_session_manually(
     from app.services.scrapers.results_job_manager import generate_full_checksum
 
     if converted_results:
+        if is_prelim:
+            converted_results = _merge_prelim_round_results(
+                existing_results if has_existing_results else [],
+                converted_results,
+                session_type=_normalize_session_type(existing_doc) or "TRAINING",
+                round_code=snapshot.get("round_code"),
+            )
         candidate_doc = copy.deepcopy(existing_doc)
         existing_results_data = candidate_doc.get("results_data")
         results_data = dict(existing_results_data) if isinstance(existing_results_data, dict) else {}
@@ -4831,8 +5322,11 @@ async def finish_live_session_manually(
         results_data["is_cancelled"] = False
         candidate_doc["results_data"] = results_data
         candidate_doc["is_cancelled"] = False
-        # Usuwamy PROVISIONAL — czyste wyniki wstępnie zapisane z LIVE; oficjalny scrapper zaktualizuje później jeśli przyjdą nowe
-        candidate_doc.pop("results_status", None)
+        if is_prelim:
+            candidate_doc["results_status"] = "PROVISIONAL"
+        else:
+            # Usuwamy PROVISIONAL — czyste wyniki wstępnie zapisane z LIVE; oficjalny scrapper zaktualizuje później jeśli przyjdą nowe
+            candidate_doc.pop("results_status", None)
         candidate_doc["results_source"] = "LIVE"
         candidate_doc["live_finished_at"] = now_utc
         candidate_doc["results_first_seen_at"] = existing_doc.get("results_first_seen_at") or now_utc
@@ -4841,17 +5335,18 @@ async def finish_live_session_manually(
         candidate_doc["scrape_status"] = "OK"
         candidate_doc["checksum"] = generate_full_checksum(candidate_doc)
 
-        await db["sessions"].replace_one({"_id": target_id}, candidate_doc, upsert=True)
-        await db["sessions_review"].delete_one({"_id": target_id})
+        await db[target_collection].replace_one({"_id": target_id}, candidate_doc, upsert=True)
+        if not is_prelim:
+            await db["sessions_review"].delete_one({"_id": target_id})
 
-        if _normalize_session_type(candidate_doc) == "COMPETITION":
+        if (not is_prelim) and _normalize_session_type(candidate_doc) == "COMPETITION":
             await notify_season_started_for_session(db, candidate_doc)
             label = f"{candidate_doc.get('event_place') or ''} ({candidate_doc.get('date') or ''})".strip()
             await mark_model_needs_retrain(db, session_label=label)
         saved = True
         status_str = "saved_live"
     else:
-        if not is_redirected:
+        if not is_redirected and not is_prelim:
             await db["sessions"].update_one(
                 {"_id": target_id},
                 {"$set": {"live_finished_at": now_utc, "last_checked": now_utc}},
@@ -4859,7 +5354,7 @@ async def finish_live_session_manually(
         saved = False
         status_str = "finished_no_results"
 
-    if not is_redirected:
+    if not is_redirected and not is_prelim:
         codex_val = _normalize_codex(snapshot.get("codex") or base_doc.get("codex"))
         if codex_val:
             _R1_ENTRIES_CACHE.pop(codex_val, None)
@@ -4867,4 +5362,10 @@ async def finish_live_session_manually(
     clear_cache("medium")
     _get_live_cache().clear()
     _clear_live_status_cache_hook()
-    return {"status": status_str, "saved": saved, "session_id": str(target_id), "redirected": is_redirected}
+    return {
+        "status": status_str,
+        "saved": saved,
+        "session_id": str(target_id),
+        "redirected": is_redirected,
+        "collection": target_collection,
+    }

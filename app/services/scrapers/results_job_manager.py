@@ -17,6 +17,7 @@ from app.services.prediction.retrain_state import mark_model_needs_retrain
 from app.services.scrapers.data_validation import validate_session_payload
 from app.services.scrapers.event_scraper import is_session_in_future_warsaw
 from app.services.scrapers.generate_results import process_single_race, run_scraper_pipeline
+from app.services.scrapers.schedule_window import TRAINING_SESSION_ID_SUFFIX_REGEX
 from app.services.weather.weather_service import get_weather_service
 from app.services.scrapers.sync_coordinator import run_in_scraper_executor
 
@@ -34,6 +35,7 @@ CHECKSUM_IGNORED_KEYS = {
     "scrape_error_at",
     "event_id",
     "auto_refresh_exhausted",
+    "live_finished_at",
     "trainings_processed",
     "processed_training_urls",
     "trainings_retry_count",
@@ -478,7 +480,7 @@ async def save_scraped_events_to_db(
             if not existing_session and race_id:
                 existing_session = await sessions_col.find_one({
                     "raceId": str(race_id),
-                    "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                    "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
                 })
             if not existing_session and session.get("date") and session.get("session_type"):
                 existing_session = await sessions_col.find_one({
@@ -488,7 +490,7 @@ async def save_scraped_events_to_db(
                     "category_code": category,
                     "gender": session.get("gender"),
                     "title": session.get("title"),
-                    "_id": {"$not": {"$regex": "_(TRAINING|TRIAL)$", "$options": "i"}},
+                    "_id": {"$not": {"$regex": TRAINING_SESSION_ID_SUFFIX_REGEX, "$options": "i"}},
                 })
             target_id = existing_session["_id"] if existing_session else session_composite_id
 

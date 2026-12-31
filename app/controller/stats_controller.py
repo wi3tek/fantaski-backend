@@ -63,6 +63,8 @@ router = APIRouter(
     tags=["Stats"],
 )
 
+LIVE_PRELIM_COLLECTION = "live_prelim_sessions"
+
 
 # --- MODELE ---
 class SessionSearchFilter(BaseModel):
@@ -119,10 +121,68 @@ async def get_standings(
 
 
 # --- NOWE ENDPOINTY BAZY SESJI ---
+def _build_official_prelim_coverage(docs: list[dict]) -> tuple[set[str], set[tuple[str, str]], set[tuple[str, str, str]]]:
+    """Buduje indeks oficjalnych sesji TRAINING/TRIAL z wynikami w `sessions`, aby nie dublować wpisów z `live_prelim_sessions`."""
+    official_ids: set[str] = set()
+    official_race_types: set[tuple[str, str]] = set()
+    official_place_date_types: set[tuple[str, str, str]] = set()
+    for d in docs or []:
+        if not isinstance(d, dict):
+            continue
+        res = (d.get("results_data") or {}).get("results")
+        has_res = bool(d.get("has_results") or (isinstance(res, list) and len(res) > 0))
+        if not has_res:
+            continue
+        sid = str(d.get("_id") or "").strip()
+        st = str(d.get("session_type") or "").strip().upper()
+        if st not in {"TRAINING", "TRIAL"}:
+            if re.search(r"_TRIAL(?:_\d+)?$", sid, re.IGNORECASE):
+                st = "TRIAL"
+            elif re.search(r"_TRAINING(?:_\d+)?$", sid, re.IGNORECASE):
+                st = "TRAINING"
+            else:
+                continue
+        if sid:
+            official_ids.add(sid)
+        rid = str(d.get("raceId") or "").strip()
+        if rid:
+            official_race_types.add((rid, st))
+        pl = str(d.get("event_place") or "").strip().lower()
+        dt = str(d.get("date") or "")[:10]
+        if pl and dt:
+            official_place_date_types.add((pl, dt, st))
+    return official_ids, official_race_types, official_place_date_types
+
+
+def _is_prelim_covered_by_official(
+    doc: dict,
+    official_ids: set[str],
+    official_race_types: set[tuple[str, str]],
+    official_place_date_types: set[tuple[str, str, str]],
+) -> bool:
+    sid = str(doc.get("_id") or "").strip()
+    st = str(doc.get("session_type") or "").strip().upper()
+    if st not in {"TRAINING", "TRIAL"}:
+        if re.search(r"_TRIAL(?:_\d+)?$", sid, re.IGNORECASE):
+            st = "TRIAL"
+        elif re.search(r"_TRAINING(?:_\d+)?$", sid, re.IGNORECASE):
+            st = "TRAINING"
+    if sid and sid in official_ids:
+        return True
+    rid = str(doc.get("raceId") or "").strip()
+    if rid and st and (rid, st) in official_race_types:
+        return True
+    pl = str(doc.get("event_place") or "").strip().lower()
+    dt = str(doc.get("date") or "")[:10]
+    if pl and dt and st and (pl, dt, st) in official_place_date_types:
+        return True
+    return False
+
+
 def _dedup_session_key(doc: dict) -> tuple:
     sid = str(doc.get("_id") or "")
     s_type = str(doc.get("session_type") or "").upper()
-    if sid.endswith("_TRAINING") or sid.endswith("_TRIAL") or s_type in {"TRAINING", "TRIAL"}:
+    if re.search(TRAINING_SESSION_ID_SUFFIX_REGEX, sid, re.IGNORECASE) or s_type in {"TRAINING", "TRIAL"}:
         return ("PDF", str(doc.get("raceId") or sid), str(doc.get("date") or "")[:10], s_type, str(doc.get("title") or ""))
     race_id = str(doc.get("raceId") or "").strip()
     if race_id:
@@ -317,6 +377,66 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         ]
     raw_sessions = await db["sessions"].aggregate(pipeline).to_list(length=fetch_limit)
 
+    # Fallback do osobnej kolekcji tymczasowych treningów/serii próbnych z LIVE (do czasu publikacji PDF w `sessions`)
+    filter_st_up = str(filters.session_type or "").strip().upper()
+    if filters.skip == 0 and (not filter_st_up or filter_st_up in {"TRAINING", "TRIAL"}):
+        prelim_match = {**query, "results_data.results.0": {"$exists": True}}
+        prelim_pipeline = [
+            {"$match": prelim_match},
+            {"$sort": {"date": -1, "time": -1, "_id": -1}},
+            {"$limit": 30},
+            {"$project": projection},
+        ]
+        try:
+            prelim_docs = await db[LIVE_PRELIM_COLLECTION].aggregate(prelim_pipeline).to_list(length=30)
+        except Exception:
+            prelim_docs = []
+        if prelim_docs:
+            extra_official_docs: list[dict] = []
+            prelim_race_ids = list({str(d.get("raceId")).strip() for d in prelim_docs if d.get("raceId")})
+            if prelim_race_ids:
+                extra_official_docs = await db["sessions"].find(
+                    {
+                        "raceId": {"$in": prelim_race_ids},
+                        "session_type": {"$in": ["TRAINING", "TRIAL"]},
+                        "results_data.results.0": {"$exists": True},
+                    },
+                    {"_id": 1, "raceId": 1, "session_type": 1, "event_place": 1, "date": 1, "results_data.results": {"$slice": 1}},
+                ).to_list(length=50)
+            off_ids, off_race_types, off_place_dates = _build_official_prelim_coverage(
+                raw_sessions + extra_official_docs
+            )
+            unmatched_prelim = [
+                pd for pd in prelim_docs
+                if not _is_prelim_covered_by_official(pd, off_ids, off_race_types, off_place_dates)
+            ]
+            if unmatched_prelim:
+                raw_sessions = raw_sessions + unmatched_prelim
+                if has_explicit_date_filter:
+                    raw_sessions.sort(
+                        key=lambda s: (str(s.get("date") or ""), str(s.get("time") or ""), str(s.get("_id") or "")),
+                        reverse=True,
+                    )
+                else:
+                    def _session_bucket_val(s: dict) -> int:
+                        d_iso = str(s.get("date") or "")[:10]
+                        if near_min <= d_iso <= near_max:
+                            return 2
+                        res_prev = (s.get("results_data") or {}).get("results")
+                        if d_iso < near_min and isinstance(res_prev, list) and len(res_prev) > 0:
+                            return 1
+                        return 0
+
+                    raw_sessions.sort(
+                        key=lambda s: (
+                            _session_bucket_val(s),
+                            str(s.get("date") or ""),
+                            str(s.get("time") or ""),
+                            str(s.get("_id") or ""),
+                        ),
+                        reverse=True,
+                    )
+
     deduped: dict = {}
     ordered_keys = []
     loaded_qua_event_ids: set[str] = set()
@@ -445,6 +565,8 @@ async def get_session_details(request: Request, session_id: str):
 
     db = request.app.database
     session = await db["sessions"].find_one({"_id": session_id})
+    if not session:
+        session = await db[LIVE_PRELIM_COLLECTION].find_one({"_id": session_id})
 
     if not session:
         raise HTTPException(status_code=404, detail="Nie znaleziono sesji")
@@ -880,10 +1002,12 @@ def _dedup_weekend_docs(docs: list[dict]) -> list[dict]:
             deduped[dkey] = doc
         else:
             prev_has = bool((prev.get("results_data") or {}).get("results"))
+            prev_non_live = 0 if str(prev.get("results_source") or "").upper() == "LIVE" else 1
+            curr_non_live = 0 if str(doc.get("results_source") or "").upper() == "LIVE" else 1
             prev_off = 1 if str(prev.get("results_status") or "").upper() == "OFFICIAL" else 0
             curr_off = 1 if str(doc.get("results_status") or "").upper() == "OFFICIAL" else 0
-            prev_score = (1 if prev_has else 0, prev_off, str(prev.get("last_checked") or ""))
-            curr_score = (1 if has_res else 0, curr_off, str(doc.get("last_checked") or ""))
+            prev_score = (1 if prev_has else 0, prev_non_live, prev_off, str(prev.get("last_checked") or ""))
+            curr_score = (1 if has_res else 0, curr_non_live, curr_off, str(doc.get("last_checked") or ""))
             if curr_score > prev_score:
                 deduped[dkey] = doc
     return list(deduped.values())
@@ -1012,10 +1136,30 @@ async def _build_weekend_summary_payload(
             ]
         }
         extra_training_docs = await db["sessions"].find(tr_query, proj).to_list(length=100)
+        try:
+            prelim_training_docs = await db[LIVE_PRELIM_COLLECTION].find(tr_query, proj).to_list(length=50)
+        except Exception:
+            prelim_training_docs = []
+    else:
+        prelim_training_docs = []
 
     all_docs_by_id: dict[str, dict] = {}
     for d in primary_docs + extra_training_docs:
         all_docs_by_id[str(d["_id"])] = d
+
+    if prelim_training_docs:
+        off_ids, off_race_types, off_place_dates = _build_official_prelim_coverage(
+            list(all_docs_by_id.values())
+        )
+        for pd in prelim_training_docs:
+            pid = str(pd.get("_id") or "")
+            if not pid or pid in all_docs_by_id:
+                continue
+            if not (pd.get("results_data") or {}).get("results"):
+                continue
+            if _is_prelim_covered_by_official(pd, off_ids, off_race_types, off_place_dates):
+                continue
+            all_docs_by_id[pid] = pd
 
     deduped_docs = _dedup_weekend_docs(list(all_docs_by_id.values()))
     deduped_docs.sort(key=_session_sort_key)
@@ -2681,4 +2825,3 @@ async def get_stats_dashboard(
     payload = await build_dashboard_payload(db, dictionaries)
     set_cached_value("short", cache_key, payload)
     return payload
-
