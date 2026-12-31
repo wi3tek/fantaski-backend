@@ -3467,22 +3467,30 @@ async def _maybe_auto_finalize_completed_live_session(
     session_doc: Optional[Dict[str, Any]],
     snapshot: Optional[Dict[str, Any]],
     codex_override: Optional[str] = None,
-) -> bool:
+) -> Optional[str]:
     """
-    Automatycznie zamyka i zapisuje sesję LIVE w tle, gdy FIS jawnie oznaczył zawody jako
-    zakończone (np. `Competition completed` / `Official`), aby widok LIVE nie wisiał jako LIVE po finale.
+    Automatycznie zamyka i zapisuje sesję LIVE jako PROVISIONAL, gdy FIS oznaczył zawody jako
+    zakończone (np. `Competition completed` / `Official`), dzięki czemu w zakładce Sesje od razu
+    pojawiają się wstępne wyniki do czasu ich oficjalnej aktualizacji.
+    Zwraca zapisane `session_id` (lub None, gdy nie wykonano zapisu).
     """
     if db is None or not session_doc or codex_override or not isinstance(snapshot, dict):
-        return False
+        return None
     state_up = str(snapshot.get("state") or "").strip().upper()
+    rc_low = str(snapshot.get("round_code") or "").strip().lower()
     lbl_low = str(snapshot.get("status_label") or "").strip().lower()
-    explicit_done = state_up == "FINISHED" or any(tok in lbl_low for tok in _COMPLETED_ONLY_TOKENS)
+    explicit_done = (
+        state_up == "FINISHED"
+        or rc_low in {"official", "final"}
+        or any(tok in lbl_low for tok in _COMPLETED_ONLY_TOKENS)
+        or _has_explicit_completion_message(snapshot.get("messages"))
+    )
     if not explicit_done or not is_live_session_complete(snapshot):
-        return False
+        return None
 
     sid = str(session_doc.get("_id") or "").strip()
     if not sid or sid in _AUTO_FINALIZE_IN_FLIGHT:
-        return False
+        return None
 
     _AUTO_FINALIZE_IN_FLIGHT.add(sid)
     try:
@@ -3493,12 +3501,12 @@ async def _maybe_auto_finalize_completed_live_session(
                 _R1_ENTRIES_CACHE.pop(codex_val, None)
             _get_live_cache().clear()
             _LIVE_STATUS_CACHE.clear()
-            return True
+            return str(res.get("session_id") or sid)
     except Exception as exc:
         logger.warning("Auto-finalize LIVE sesji %s nie powiódł się: %s", sid, type(exc).__name__)
     finally:
         _AUTO_FINALIZE_IN_FLIGHT.discard(sid)
-    return False
+    return None
 
 
 def _is_probe_worthy_snapshot(snapshot: Optional[Dict[str, Any]]) -> bool:
@@ -3540,15 +3548,205 @@ async def _get_or_fetch_cached_snapshot(
         return snap
 
 
+def _get_session_exact_start_dt(
+    session_doc: Optional[Dict[str, Any]],
+    summary: Optional[Dict[str, Any]] = None,
+) -> Optional[datetime.datetime]:
+    """
+    Wyznacza dokładną godzinę startu sesji (godzina 0 w strefie Europe/Warsaw).
+    Gdy godzina nie jest jeszcze podana w bazie/harmonogramie, zwraca początek dnia wyłącznie
+    dla dat ściśle przyszłych (nie przyjmuje sztucznie 12:00 w dniu zawodów).
+    """
+    if not session_doc and not summary:
+        return None
+    date_str = str((session_doc or {}).get("date") or (summary or {}).get("date") or "").strip()[:10]
+    time_str = str((session_doc or {}).get("time") or (summary or {}).get("time") or "").strip()
+    if not date_str:
+        return None
+    if not re.match(r"^\d{1,2}:\d{2}", time_str):
+        try:
+            s_date = datetime.date.fromisoformat(date_str)
+        except ValueError:
+            return None
+        today_pl = datetime.datetime.now(WARSAW_TZ).date()
+        if s_date > today_pl:
+            return datetime.datetime.combine(s_date, datetime.time(0, 0), tzinfo=WARSAW_TZ)
+        return None
+    return parse_session_start_dt({"date": date_str, "time": time_str})
+
+
+def _extract_latest_message_text(messages: Any) -> str:
+    if not isinstance(messages, list) or not messages:
+        return ""
+    for msg in reversed(messages):
+        if isinstance(msg, dict):
+            txt = str(_first_of(msg, "text", "message", "msg", "title", "body") or "").strip()
+        else:
+            txt = str(msg or "").strip()
+        if txt:
+            return txt
+    return ""
+
+
+def _snapshot_matches_session_type(
+    session_doc: Optional[Dict[str, Any]],
+    snapshot: Optional[Dict[str, Any]],
+) -> bool:
+    """
+    Weryfikuje, czy runda aktualnie nadawana pod wspólnym `codex` FIS odpowiada typowi
+    otwartej konkretnej sesji (np. blokuje wyświetlanie zakończonego lub opóźnionego Treningu 2
+    na podstronie Kwalifikacji oraz Serii próbnej na podstronie Konkursu).
+    """
+    if not session_doc or not isinstance(snapshot, dict):
+        return True
+    stype = _normalize_session_type(session_doc)
+    if not stype:
+        return True
+
+    rc_low = str(snapshot.get("round_code") or "").strip().lower()
+    lbl_low = str(snapshot.get("status_label") or "").strip().lower()
+    msg_low = _extract_latest_message_text(snapshot.get("messages")).lower() if (not rc_low and not lbl_low) else ""
+    text_signal = lbl_low or msg_low
+
+    is_feed_training = (
+        rc_low in {"t1", "t2", "t3", "t4"}
+        or rc_low.startswith("train")
+        or (
+            "training" in text_signal
+            and "qualif" not in text_signal
+            and "competition" not in text_signal
+            and "trial" not in text_signal
+        )
+    )
+    is_feed_trial = (
+        rc_low in {"tr", "trial"}
+        or (
+            "trial" in text_signal
+            and "qualif" not in text_signal
+            and "competition" not in text_signal
+        )
+    )
+    is_feed_qua = (
+        rc_low in {"q", "q1", "qua", "qualification"}
+        or (
+            "qualif" in text_signal
+            and "training" not in text_signal
+            and "trial" not in text_signal
+        )
+    )
+    is_feed_comp = (
+        rc_low in {"r1", "r2", "r3", "r4", "1", "2", "3", "4"}
+        or (
+            "competition" in text_signal
+            and "qualif" not in text_signal
+            and "training" not in text_signal
+            and "trial" not in text_signal
+        )
+    )
+
+    if stype in {"QUA", "QUALIFICATION"}:
+        return not (is_feed_training or is_feed_trial or is_feed_comp)
+    if stype == "COMPETITION":
+        return not (is_feed_training or is_feed_trial or is_feed_qua)
+    if stype == "TRIAL":
+        return not (is_feed_training or is_feed_qua or is_feed_comp)
+    if stype == "TRAINING":
+        return not (is_feed_trial or is_feed_qua or is_feed_comp)
+    return True
+
+
+def _build_embedded_waiting_snapshot(
+    *,
+    selected_session: Dict[str, Any],
+    codex: Optional[str],
+    norm_cat: str,
+    available_sessions: List[Dict[str, Any]],
+    summary: Optional[Dict[str, Any]],
+    state: str = "STARTING_SOON",
+    reason: str = "Nie można zakończyć sesji przed jej rozpoczęciem.",
+) -> Dict[str, Any]:
+    waiting = _empty_snapshot(
+        enabled=True,
+        session_doc=selected_session,
+        codex=codex,
+        state=state,
+        source_used="none",
+    )
+    waiting["category"] = norm_cat
+    waiting["available_sessions"] = available_sessions
+    waiting["session_summary"] = summary
+    waiting["has_session_jumps"] = False
+    waiting["can_finish"] = False
+    waiting["finish_block_reason"] = reason
+    return waiting
+
+
+async def _finalize_snapshot_response(
+    db,
+    raw_snapshot: Dict[str, Any],
+    *,
+    selected_session: Optional[Dict[str, Any]],
+    codex: str,
+    norm_cat: str,
+    available_sessions: List[Dict[str, Any]],
+    codex_override: Optional[str],
+    enforce_gate: bool,
+) -> Dict[str, Any]:
+    out = _attach_session_context(raw_snapshot, selected_session, codex)
+    out["category"] = norm_cat
+    out["available_sessions"] = available_sessions
+
+    if enforce_gate and selected_session is not None and not _snapshot_matches_session_type(selected_session, out):
+        summary = await _resolve_session_display_summary(db, selected_session, round_code=None)
+        summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
+        return _build_embedded_waiting_snapshot(
+            selected_session=selected_session,
+            codex=codex,
+            norm_cat=norm_cat,
+            available_sessions=available_sessions,
+            summary=summary,
+            state="STARTING_SOON",
+            reason="Oczekiwanie na rozpoczęcie właściwej sesji na feedzie LIVE.",
+        )
+
+    summary = await _resolve_session_display_summary(
+        db, selected_session, round_code=out.get("round_code")
+    )
+    summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
+    out["session_summary"] = summary
+
+    if not codex_override and selected_session is not None:
+        saved_sid = await _maybe_auto_finalize_completed_live_session(
+            db, selected_session, out, codex_override=codex_override
+        )
+        if (
+            saved_sid
+            and saved_sid == str(selected_session.get("_id") or "")
+            and isinstance(out.get("session_summary"), dict)
+        ):
+            out["session_summary"]["has_results"] = True
+            if str(out["session_summary"].get("results_status") or "").strip().upper() != "OFFICIAL":
+                out["session_summary"]["results_status"] = "PROVISIONAL"
+
+    can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
+    out["can_finish"] = can_fin
+    out["finish_block_reason"] = block_msg
+    return out
+
+
 async def get_live_results_snapshot(
     db,
     session_id: Optional[str] = None,
     codex_override: Optional[str] = None,
     category: str = "WC",
+    enforce_session_gate: bool = True,
 ) -> Dict[str, Any]:
     """
     Zwraca znormalizowany snapshot wyników LIVE z prywatnego proxy (primary JSON -> fallback XML/HTML).
     Nigdy nie zwraca źródłowych URL-i. Chroni źródło przez TTLCache + single-flight asyncio.Lock per kategoria + codex.
+    Dla wywołań z konkretnym `session_id` (panel konkretnej sesji w /sessions/:id) egzekwuje:
+    - godzinę 0 (start sesji w Europe/Warsaw — wcześniej zwraca wyłącznie stan oczekiwania/odliczania),
+    - zgodność typu rundy z FIS z typem tej sesji (blokuje przeciekanie np. Treningu do Kwalifikacji).
     """
     norm_cat = _normalize_live_category(category)
     if not settings.LIVE_ENABLED:
@@ -3606,6 +3804,44 @@ async def get_live_results_snapshot(
 
     available_sessions = await _fetch_event_sessions_for_live(db, selected_session)
 
+    enforce_gate = bool(
+        enforce_session_gate
+        and session_id
+        and not codex_override
+        and selected_session is not None
+    )
+
+    if enforce_gate and selected_session is not None:
+        has_saved_results = bool((selected_session.get("results_data") or {}).get("results"))
+        if has_saved_results:
+            summary = await _resolve_session_display_summary(db, selected_session)
+            if isinstance(summary, dict):
+                summary["has_results"] = True
+            return _build_embedded_waiting_snapshot(
+                selected_session=selected_session,
+                codex=codex,
+                norm_cat=norm_cat,
+                available_sessions=available_sessions,
+                summary=summary,
+                state="IDLE",
+                reason="Sesja posiada już zapisane wyniki.",
+            )
+
+        summary = await _resolve_session_display_summary(db, selected_session)
+        if not str((selected_session.get("time") or "")).strip():
+            summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
+        start_dt = _get_session_exact_start_dt(selected_session, summary)
+        if start_dt is not None and datetime.datetime.now(WARSAW_TZ) < start_dt:
+            return _build_embedded_waiting_snapshot(
+                selected_session=selected_session,
+                codex=codex,
+                norm_cat=norm_cat,
+                available_sessions=available_sessions,
+                summary=summary,
+                state="STARTING_SOON",
+                reason="Nie można zakończyć sesji przed jej rozpoczęciem.",
+            )
+
     if not codex:
         ref_doc = selection.get("soft_pre_session") or selection.get("next_session") or selected_session
         empty = _empty_snapshot(
@@ -3629,39 +3865,31 @@ async def get_live_results_snapshot(
     snap_cache_key = _snapshot_cache_key(norm_cat, codex)
     cached = cache.get(snap_cache_key)
     if cached is not None:
-        out = _attach_session_context(cached, selected_session, codex)
-        out["category"] = norm_cat
-        out["available_sessions"] = available_sessions
-        summary = await _resolve_session_display_summary(
-            db, selected_session, round_code=out.get("round_code")
+        return await _finalize_snapshot_response(
+            db,
+            cached,
+            selected_session=selected_session,
+            codex=codex,
+            norm_cat=norm_cat,
+            available_sessions=available_sessions,
+            codex_override=codex_override,
+            enforce_gate=enforce_gate,
         )
-        summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
-        out["session_summary"] = summary
-        can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
-        out["can_finish"] = can_fin
-        out["finish_block_reason"] = block_msg
-        if not session_id and not codex_override:
-            await _maybe_auto_finalize_completed_live_session(db, selected_session, out, codex_override=codex_override)
-        return out
 
     lock = _get_codex_lock(snap_cache_key)
     async with lock:
         cached = cache.get(snap_cache_key)
         if cached is not None:
-            out = _attach_session_context(cached, selected_session, codex)
-            out["category"] = norm_cat
-            out["available_sessions"] = available_sessions
-            summary = await _resolve_session_display_summary(
-                db, selected_session, round_code=out.get("round_code")
+            return await _finalize_snapshot_response(
+                db,
+                cached,
+                selected_session=selected_session,
+                codex=codex,
+                norm_cat=norm_cat,
+                available_sessions=available_sessions,
+                codex_override=codex_override,
+                enforce_gate=enforce_gate,
             )
-            summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
-            out["session_summary"] = summary
-            can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
-            out["can_finish"] = can_fin
-            out["finish_block_reason"] = block_msg
-            if not session_id and not codex_override:
-                await _maybe_auto_finalize_completed_live_session(db, selected_session, out, codex_override=codex_override)
-            return out
         snapshot = await _fetch_live_snapshot_uncached(db, codex, selected_session)
         cache[snap_cache_key] = snapshot
 
@@ -3686,21 +3914,16 @@ async def get_live_results_snapshot(
                     available_sessions = await _fetch_event_sessions_for_live(db, alt_doc)
                     break
 
-        out = copy.deepcopy(snapshot)
-        out = _attach_session_context(out, selected_session, codex)
-        out["category"] = norm_cat
-        out["available_sessions"] = available_sessions
-        summary = await _resolve_session_display_summary(
-            db, selected_session, round_code=out.get("round_code")
+        return await _finalize_snapshot_response(
+            db,
+            snapshot,
+            selected_session=selected_session,
+            codex=codex,
+            norm_cat=norm_cat,
+            available_sessions=available_sessions,
+            codex_override=codex_override,
+            enforce_gate=enforce_gate,
         )
-        summary = await _enrich_summary_with_fis_schedule(summary, selected_session, db=db)
-        out["session_summary"] = summary
-        can_fin, block_msg = evaluate_live_finish_eligibility(out, selected_session)
-        out["can_finish"] = can_fin
-        out["finish_block_reason"] = block_msg
-        if not session_id and not codex_override:
-            await _maybe_auto_finalize_completed_live_session(db, selected_session, out, codex_override=codex_override)
-        return out
 
 
 def _is_source_finished(snapshot: Optional[Dict[str, Any]]) -> bool:
@@ -3869,6 +4092,7 @@ async def _compute_single_category_live_status(db, norm_cat: str) -> Dict[str, A
                 session_id=probe_sid,
                 codex_override=probe_codex,
                 category=norm_cat,
+                enforce_session_gate=False,
             )
             round_code = probe_snapshot.get("round_code")
             confirmed_active = _is_source_confirmed_active(probe_snapshot)
@@ -3877,7 +4101,7 @@ async def _compute_single_category_live_status(db, norm_cat: str) -> Dict[str, A
         _is_source_finished(probe_snapshot)
         and str(round_code or "").strip().lower() in _TRAINING_ROUND_CODES
     )
-    if is_finished_training and probe_session is not None and probe_snapshot is not None:
+    if _is_source_finished(probe_snapshot) and probe_session is not None and probe_snapshot is not None:
         await _maybe_auto_finalize_completed_live_session(db, probe_session, probe_snapshot)
 
     if confirmed_active:
@@ -4426,11 +4650,11 @@ async def persist_live_session_provisional(
 
     # Nigdy nie nadpisuj sesji OFFICIAL (ani historycznych dokumentów z wynikami bez results_status)
     if existing_status == "OFFICIAL" or (not existing_status and has_existing_results):
-        return {"status": "skipped_official", "saved": False, "quarantined": False}
+        return {"status": "skipped_official", "saved": False, "quarantined": False, "session_id": str(target_id)}
 
     # Nie nadpisuj sesji PROVISIONAL, która nie pochodzi z LIVE
     if existing_status == "PROVISIONAL" and existing_source != "LIVE":
-        return {"status": "skipped_non_live_provisional", "saved": False, "quarantined": False}
+        return {"status": "skipped_non_live_provisional", "saved": False, "quarantined": False, "session_id": str(target_id)}
 
     converted_results = _convert_live_entries_to_session_results(
         snapshot.get("entries") or [],
@@ -4560,6 +4784,7 @@ async def finish_live_session_manually(
         session_id=str(base_id),
         codex_override=codex_override,
         category=norm_cat,
+        enforce_session_gate=False,
     )
     resolved_target, is_redirected = await _resolve_live_save_target_doc(
         db, base_doc, snapshot.get("round_code")
