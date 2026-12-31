@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from app.services.scrapers import live_results_service
 from app.services.scrapers.live_results_service import (
     _confront_primary_and_fallback,
+    _enrich_summary_with_fis_schedule,
     _extract_fis_schedule_info,
     _extract_hosts_from_server_list,
     _extract_status_label_from_html,
@@ -1048,6 +1049,37 @@ class LiveResolverTests(unittest.TestCase):
         self.assertEqual(target_t2["_id"], "7914_0331_TRAINING_2")
         self.assertEqual(target_t2["session_type"], "TRAINING")
         self.assertLess(target_t2["time"], "16:30")
+
+    def test_completed_training_sibling_does_not_leak_fake_future_countdown_into_qua(self):
+        today_str = datetime.datetime.now(live_results_service.WARSAW_TZ).strftime("%Y-%m-%d")
+        qua_doc = {
+            "_id": "7914_0331",
+            "event_id": "7914",
+            "event_place": "Garmisch-Partenkirchen",
+            "category_code": "WC",
+            "session_type": "QUA",
+            "gender": "M",
+            "date": today_str,
+            "time": "16:30",
+        }
+        completed_tr_doc = {
+            "_id": "7914_0331_TRAINING_2",
+            "event_id": "7914",
+            "event_place": "Garmisch-Partenkirchen",
+            "category_code": "WC",
+            "session_type": "TRAINING",
+            "gender": "M",
+            "date": today_str,
+            "time": "14:30",
+            "results_status": "PROVISIONAL",
+            "results_source": "LIVE",
+            "results_data": {"results": [{"rank": 1, "name": "PREVC Domen"}]},
+        }
+        db = _FakeDb({"sessions": _FakeCollection([qua_doc, completed_tr_doc])})
+        summary = {"session_type": "QUA", "date": today_str, "time": "16:30", "event_id": "7914"}
+        with patch.object(live_results_service, "_get_fis_event_schedule_info", new=AsyncMock(return_value={})):
+            enriched = asyncio.run(_enrich_summary_with_fis_schedule(summary, qua_doc, db=db))
+        self.assertIsNone(enriched.get("training_time"))
 
 
 if __name__ == "__main__":

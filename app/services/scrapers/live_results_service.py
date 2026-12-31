@@ -968,12 +968,18 @@ async def _enrich_summary_with_fis_schedule(
                         "time": 1,
                         "gender": 1,
                         "title": 1,
+                        "live_finished_at": 1,
+                        "results_status": 1,
+                        "results_source": 1,
+                        "results_data.results": {"$slice": 1},
                     },
                 ).to_list(length=40)
                 target_gender = str(doc.get("gender") or "M").strip().upper()
                 doc_cat = str(doc.get("category_code") or "").strip().upper()
                 tr_times: List[Tuple[str, str]] = []
                 tri_times: List[Tuple[str, str]] = []
+                has_completed_tr_today = False
+                has_completed_tri_today = False
                 for sib in siblings:
                     sib_cat = str(sib.get("category_code") or "").strip().upper()
                     if doc_cat and sib_cat and sib_cat != doc_cat:
@@ -988,11 +994,25 @@ async def _enrich_summary_with_fis_schedule(
                     sib_gender = str(sib.get("gender") or "M").strip().upper()
                     if sib_gender in {"M", "W"} and target_gender in {"M", "W"} and sib_gender != target_gender:
                         continue
-                    sib_time = str(sib.get("time") or "").strip()
                     sib_date = str(sib.get("date") or "")[:10]
+                    sib_type = _normalize_session_type(sib)
+                    sib_res = (sib.get("results_data") or {}).get("results")
+                    sib_finished = (
+                        bool(sib.get("live_finished_at"))
+                        or str(sib.get("results_status") or "").strip().upper() in {"OFFICIAL", "PROVISIONAL"}
+                        or (isinstance(sib_res, list) and len(sib_res) > 0)
+                    )
+                    if sib_finished:
+                        if d_str and sib_date == d_str:
+                            if sib_type in _TRAINING_SESSION_TYPES:
+                                has_completed_tr_today = True
+                            elif sib_type == "TRIAL":
+                                has_completed_tri_today = True
+                        continue
+
+                    sib_time = str(sib.get("time") or "").strip()
                     if not sib_time or not re.match(r"^\d{1,2}:\d{2}$", sib_time):
                         continue
-                    sib_type = _normalize_session_type(sib)
                     if sib_type in _TRAINING_SESSION_TYPES:
                         tr_times.append((sib_date, sib_time))
                     elif sib_type == "TRIAL":
@@ -1004,12 +1024,16 @@ async def _enrich_summary_with_fis_schedule(
                     summary["training_date"] = chosen[0] or d_str or None
                     summary["training_time"] = chosen[1]
                     need_training = False
+                elif has_completed_tr_today:
+                    need_training = False
 
                 if need_trial and tri_times:
                     same_day_tri = [t for t in tri_times if d_str and t[0] == d_str]
                     chosen = sorted(same_day_tri or tri_times)[0]
                     summary["trial_date"] = chosen[0] or d_str or None
                     summary["trial_time"] = chosen[1]
+                    need_trial = False
+                elif has_completed_tri_today:
                     need_trial = False
         except Exception as exc:
             logger.debug("DB sibling schedule lookup error: %s", type(exc).__name__)
@@ -1027,12 +1051,19 @@ async def _enrich_summary_with_fis_schedule(
     )
     if sched.get("main_time") and not str(summary.get("time") or "").strip():
         summary["time"] = sched["main_time"]
-    if sched.get("training_time") and not summary.get("training_time"):
-        summary["training_time"] = sched["training_time"]
-        summary["training_date"] = sched.get("training_date") or d_str or None
-    if sched.get("trial_time") and not summary.get("trial_time"):
-        summary["trial_time"] = sched["trial_time"]
-        summary["trial_date"] = sched.get("trial_date") or d_str or None
+    now_pl = datetime.datetime.now(WARSAW_TZ)
+    if need_training and sched.get("training_time") and not summary.get("training_time"):
+        tr_d = str(sched.get("training_date") or d_str or "")[:10]
+        tr_dt = parse_session_start_dt({"date": tr_d, "time": sched["training_time"]})
+        if tr_dt is None or tr_dt >= now_pl - datetime.timedelta(minutes=15):
+            summary["training_time"] = sched["training_time"]
+            summary["training_date"] = tr_d or None
+    if need_trial and sched.get("trial_time") and not summary.get("trial_time"):
+        tri_d = str(sched.get("trial_date") or d_str or "")[:10]
+        tri_dt = parse_session_start_dt({"date": tri_d, "time": sched["trial_time"]})
+        if tri_dt is None or tri_dt >= now_pl - datetime.timedelta(minutes=15):
+            summary["trial_time"] = sched["trial_time"]
+            summary["trial_date"] = tri_d or None
     return summary
 
 
@@ -4321,12 +4352,17 @@ async def _resolve_live_save_target_doc(
         or None
     )
     if not derived_time:
+        now_pl = datetime.datetime.now(WARSAW_TZ)
         base_time_str = str(base_session_doc.get("time") or "").strip()
         m_hhmm = re.match(r"^(\d{1,2}):(\d{2})$", base_time_str)
         if m_hhmm:
             base_mins = int(m_hhmm.group(1)) * 60 + int(m_hhmm.group(2))
             offset_mins = 60 if target_type == "TRIAL" else (120 if suffix != "TRAINING" else 180)
             adj_mins = max(8 * 60, base_mins - offset_mins)
+            if str(derived_date or "")[:10] == now_pl.strftime("%Y-%m-%d"):
+                now_mins = now_pl.hour * 60 + now_pl.minute
+                past_offset = 15 if (target_type == "TRIAL" or suffix != "TRAINING") else 60
+                adj_mins = min(adj_mins, max(8 * 60, now_mins - past_offset))
             derived_time = f"{adj_mins // 60:02d}:{adj_mins % 60:02d}"
         else:
             derived_time = "11:00" if target_type == "TRAINING" else "14:00"
