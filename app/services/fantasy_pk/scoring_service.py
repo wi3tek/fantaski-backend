@@ -89,14 +89,16 @@ def calculate_club_gameweek_score(
     captain_fis_code: Optional[int],
     active_bonus: Optional[str],
     points_by_fis: Dict[int, int],
+    transfer_penalty: int = 0,
 ) -> Dict[str, Any]:
     """
     Oblicza punkty klubu PK w pojedynczej kolejce (czysta funkcja deterministyczna):
-    - Punktacja 1..30 (brak punktów ujemnych).
+    - Punktacja 1..30 (brak punktów ujemnych za skoki).
     - Auto-zmiany z ławki od lewej do prawej: rezerwowy (>0 pkt) zastępuje podstawowego (0 pkt),
       każdy rezerwowy maksymalnie 1 raz.
     - Bonus FULL_SQUAD: liczy się cała 8-ka (brak auto-zmian).
     - Bonus CAPTAIN: ×2 punkty wybranego skoczka z podstawowego składu.
+    - Kara transferowa (`transfer_penalty`) odejmowana jest od wyniku netto kolejki.
     """
     clean_bonus = str(active_bonus).strip().upper() if active_bonus else None
     if clean_bonus not in PK_ALLOWED_BONUSES:
@@ -112,7 +114,7 @@ def calculate_club_gameweek_score(
 
     if clean_bonus == PK_BONUS_FULL_SQUAD:
         bench_pts_counted = sum(_pts(fc) for fc in bench)
-        final_pts = raw_starters_pts + bench_pts_counted
+        gross_pts = raw_starters_pts + bench_pts_counted
         bonus_applied: Optional[str] = PK_BONUS_FULL_SQUAD
     else:
         zero_starters = [fc for fc in starters if _pts(fc) == 0]
@@ -126,14 +128,19 @@ def calculate_club_gameweek_score(
         if clean_bonus == PK_BONUS_CAPTAIN and captain_fis_code in starters:
             captain_bonus_pts = _pts(captain_fis_code)
 
-        final_pts = raw_starters_pts + auto_subs_pts + captain_bonus_pts
+        gross_pts = raw_starters_pts + auto_subs_pts + captain_bonus_pts
         bonus_applied = clean_bonus if clean_bonus in (PK_BONUS_CAPTAIN, PK_BONUS_WILDCARD) else None
+
+    penalty = max(0, int(transfer_penalty or 0))
+    final_pts = gross_pts - penalty
 
     return {
         "raw_starters_pts": raw_starters_pts,
         "auto_subs": auto_subs,
         "bench_pts_counted": bench_pts_counted,
         "captain_bonus_pts": captain_bonus_pts,
+        "gross_pts": gross_pts,
+        "transfer_penalty": penalty,
         "bonus_applied": bonus_applied,
         "final_pts": final_pts,
     }
@@ -199,11 +206,24 @@ async def ensure_clubs_locked_for_gameweek(db, gw_doc: Dict[str, Any]) -> int:
         if active_bonus not in PK_ALLOWED_BONUSES:
             active_bonus = None
 
+        snap_penalty = (
+            0
+            if active_bonus == PK_BONUS_WILDCARD
+            else max(0, int(club.get("pending_transfer_penalty") or 0))
+        )
+        snap_extra = (
+            0
+            if active_bonus == PK_BONUS_WILDCARD
+            else max(0, int(club.get("pending_extra_transfers") or 0))
+        )
+
         snapshot = {
             "starters": list(club.get("starters") or []),
             "bench": list(club.get("bench") or []),
             "captain_fis_code": club.get("captain_fis_code"),
             "active_bonus": active_bonus,
+            "transfer_penalty": snap_penalty,
+            "extra_transfers": snap_extra,
             "locked_at": now,
         }
 
@@ -215,6 +235,8 @@ async def ensure_clubs_locked_for_gameweek(db, gw_doc: Dict[str, Any]) -> int:
                 snap_field: snapshot,
                 "active_bonus": None,
                 "free_transfers_available": next_free_transfers,
+                "pending_transfer_penalty": 0,
+                "pending_extra_transfers": 0,
                 "updated_at": now,
             }
         }
@@ -273,6 +295,16 @@ async def score_gameweek(db, gw_id: str) -> Dict[str, Any]:
         bench = [fc for fc in (normalize_fis_code(x) for x in (snap.get("bench") or [])) if fc is not None]
         captain_fc = normalize_fis_code(snap.get("captain_fis_code"))
         active_bonus = snap.get("active_bonus")
+        snap_penalty = (
+            0
+            if active_bonus == PK_BONUS_WILDCARD
+            else max(0, int(snap.get("transfer_penalty") or 0))
+        )
+        snap_extra = (
+            0
+            if active_bonus == PK_BONUS_WILDCARD
+            else max(0, int(snap.get("extra_transfers") or 0))
+        )
 
         score_res = calculate_club_gameweek_score(
             starters=starters,
@@ -280,6 +312,7 @@ async def score_gameweek(db, gw_id: str) -> Dict[str, Any]:
             captain_fis_code=captain_fc,
             active_bonus=active_bonus,
             points_by_fis=points_by_fis,
+            transfer_penalty=snap_penalty,
         )
 
         club_id_str = str(club["_id"])
@@ -292,6 +325,11 @@ async def score_gameweek(db, gw_id: str) -> Dict[str, Any]:
                     "gameweek_id": clean_gw_id,
                     "raw_starters_pts": score_res["raw_starters_pts"],
                     "auto_subs": score_res["auto_subs"],
+                    "captain_bonus_pts": score_res["captain_bonus_pts"],
+                    "bench_pts_counted": score_res["bench_pts_counted"],
+                    "gross_pts": score_res["gross_pts"],
+                    "transfer_penalty": score_res["transfer_penalty"],
+                    "extra_transfers": snap_extra,
                     "bonus_applied": score_res["bonus_applied"],
                     "final_pts": score_res["final_pts"],
                     "scored_at": now,

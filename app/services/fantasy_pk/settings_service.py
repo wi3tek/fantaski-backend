@@ -5,8 +5,12 @@ from app.services.fantasy_pk.constants import (
     PK_ALLOWED_BONUSES,
     PK_ALLOWED_MAX_PER_COUNTRY,
     PK_BONUS_LIMITS,
+    PK_BONUS_WILDCARD,
     PK_FREE_TRANSFERS_PER_GW,
     PK_MAX_PER_COUNTRY,
+    PK_TRANSFER_PENALTY_MAX,
+    PK_TRANSFER_PENALTY_MIN,
+    PK_TRANSFER_PENALTY_PTS,
     normalize_fis_code,
     utc_now,
 )
@@ -98,6 +102,16 @@ def _normalize_max_per_country(raw: Any) -> int:
     return PK_MAX_PER_COUNTRY
 
 
+def _normalize_transfer_penalty_pts(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return PK_TRANSFER_PENALTY_PTS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return PK_TRANSFER_PENALTY_PTS
+    return max(PK_TRANSFER_PENALTY_MIN, min(PK_TRANSFER_PENALTY_MAX, val))
+
+
 def compute_next_gw_free_transfers(
     pk_settings: Dict[str, Any],
     remaining_before_lock: int,
@@ -128,12 +142,14 @@ async def get_effective_pk_settings(db) -> Dict[str, Any]:
     deadline_basis = _normalize_deadline_basis(doc.get("deadline_basis") if doc else None)
     deadline_offset_minutes = _normalize_deadline_offset(doc.get("deadline_offset_minutes") if doc else None)
     max_per_country = _normalize_max_per_country(doc.get("max_per_country") if doc else None)
+    transfer_penalty_pts = _normalize_transfer_penalty_pts(doc.get("transfer_penalty_pts") if doc else None)
 
     return {
         "transfer_policy": policy_key,
         "free_transfers_per_gw": int(policy["free_transfers_per_gw"]),
         "max_banked_transfers": int(policy["max_banked_transfers"]),
         "bank_enabled": bool(policy["bank_enabled"]),
+        "transfer_penalty_pts": transfer_penalty_pts,
         "bonus_limits": bonus_limits,
         "deadline_basis": deadline_basis,
         "deadline_offset_minutes": deadline_offset_minutes,
@@ -155,6 +171,7 @@ async def update_pk_settings(
     deadline_basis: Optional[str] = None,
     deadline_offset_minutes: Optional[int] = None,
     max_per_country: Optional[int] = None,
+    transfer_penalty_pts: Optional[int] = None,
     updated_by: str = "",
 ) -> Dict[str, Any]:
     """
@@ -216,6 +233,25 @@ async def update_pk_settings(
     else:
         norm_max_per_country = int(current_settings["max_per_country"])
 
+    if transfer_penalty_pts is not None:
+        if isinstance(transfer_penalty_pts, bool):
+            raise ValueError(
+                f"Nieprawidłowa kara za transfer '{transfer_penalty_pts}'. Dozwolone: {PK_TRANSFER_PENALTY_MIN}–{PK_TRANSFER_PENALTY_MAX}."
+            )
+        try:
+            cand_penalty = int(transfer_penalty_pts)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Nieprawidłowa kara za transfer '{transfer_penalty_pts}'. Dozwolone: {PK_TRANSFER_PENALTY_MIN}–{PK_TRANSFER_PENALTY_MAX}."
+            )
+        if cand_penalty < PK_TRANSFER_PENALTY_MIN or cand_penalty > PK_TRANSFER_PENALTY_MAX:
+            raise ValueError(
+                f"Nieprawidłowa kara za transfer '{transfer_penalty_pts}'. Dozwolone: {PK_TRANSFER_PENALTY_MIN}–{PK_TRANSFER_PENALTY_MAX}."
+            )
+        norm_transfer_penalty_pts = cand_penalty
+    else:
+        norm_transfer_penalty_pts = int(current_settings.get("transfer_penalty_pts", PK_TRANSFER_PENALTY_PTS))
+
     norm_limits = _normalize_bonus_limits(bonus_limits)
     now = utc_now()
 
@@ -224,6 +260,7 @@ async def update_pk_settings(
         {
             "$set": {
                 "transfer_policy": policy_key,
+                "transfer_penalty_pts": norm_transfer_penalty_pts,
                 "bonus_limits": norm_limits,
                 "deadline_basis": norm_deadline_basis,
                 "deadline_offset_minutes": norm_deadline_offset,
@@ -258,6 +295,7 @@ async def update_pk_settings(
             "_id": 1,
             "starters": 1,
             "bench": 1,
+            "active_bonus": 1,
             "free_transfers_available": 1,
             "gw_start_squad_by_gw": 1,
             "gw_free_transfers_start_by_gw": 1,
@@ -272,7 +310,14 @@ async def update_pk_settings(
             new_ft = per_gw
             await db["pk_clubs"].update_one(
                 {"_id": club["_id"]},
-                {"$set": {"free_transfers_available": new_ft, "updated_at": now}},
+                {
+                    "$set": {
+                        "free_transfers_available": new_ft,
+                        "pending_extra_transfers": 0,
+                        "pending_transfer_penalty": 0,
+                        "updated_at": now,
+                    }
+                },
             )
             updated_clubs += 1
             continue
@@ -288,17 +333,31 @@ async def update_pk_settings(
                 base_codes = [fc for fc in (normalize_fis_code(x) for x in baseline_raw) if fc is not None]
                 used_this_gw = len(set(cur_codes) - set(base_codes))
 
+        is_wildcard = str(club.get("active_bonus") or "").strip().upper() == PK_BONUS_WILDCARD
+
         if bank_enabled:
             stored_ft = int(club.get("free_transfers_available", per_gw))
             # Zachowaj ewentualny bank (do nowego limitu), ale daj przynajmniej per_gw - used
             base_budget = max(per_gw, min(max_bank, stored_ft + used_this_gw))
-            new_ft = max(0, min(max_bank, base_budget - used_this_gw))
-            set_fields: Dict[str, Any] = {"free_transfers_available": new_ft, "updated_at": now}
+            new_ft = base_budget if is_wildcard else max(0, min(max_bank, base_budget - used_this_gw))
+            extra_transfers = 0 if is_wildcard else max(0, used_this_gw - base_budget)
+            set_fields: Dict[str, Any] = {
+                "free_transfers_available": new_ft,
+                "pending_extra_transfers": extra_transfers,
+                "pending_transfer_penalty": extra_transfers * norm_transfer_penalty_pts,
+                "updated_at": now,
+            }
             if next_gw_id:
                 set_fields[f"gw_free_transfers_start_by_gw.{next_gw_id}"] = base_budget
         else:
-            new_ft = max(0, per_gw - used_this_gw)
-            set_fields = {"free_transfers_available": new_ft, "updated_at": now}
+            new_ft = per_gw if is_wildcard else max(0, per_gw - used_this_gw)
+            extra_transfers = 0 if is_wildcard else max(0, used_this_gw - per_gw)
+            set_fields = {
+                "free_transfers_available": new_ft,
+                "pending_extra_transfers": extra_transfers,
+                "pending_transfer_penalty": extra_transfers * norm_transfer_penalty_pts,
+                "updated_at": now,
+            }
             if next_gw_id:
                 set_fields[f"gw_free_transfers_start_by_gw.{next_gw_id}"] = per_gw
 

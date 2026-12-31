@@ -27,6 +27,9 @@ from app.services.fantasy_pk.constants import (
     PK_PRICE_STEP,
     PK_SQUAD_SIZE,
     PK_STARTERS_COUNT,
+    PK_TRANSFER_PENALTY_MAX,
+    PK_TRANSFER_PENALTY_MIN,
+    PK_TRANSFER_PENALTY_PTS,
 )
 from app.services.fantasy_pk.gameweek_service import get_pk_gameweeks
 from app.services.fantasy_pk.league_service import (
@@ -98,6 +101,11 @@ class UpdatePkSettingsRequest(BaseModel):
     deadline_basis: Optional[str] = Field(default=None, description="COMPETITION | QUA")
     deadline_offset_minutes: Optional[int] = Field(default=None, description="0 | 15 | 30 | 60")
     max_per_country: Optional[int] = Field(default=None, description="1 | 2 | 3")
+    transfer_penalty_pts: Optional[int] = Field(
+        default=None,
+        ge=PK_TRANSFER_PENALTY_MIN,
+        le=PK_TRANSFER_PENALTY_MAX,
+    )
 
 
 @router.get("/config")
@@ -125,6 +133,7 @@ async def get_fantasy_pk_config(request: Request):
         "free_transfers_per_gw": pk_settings["free_transfers_per_gw"],
         "max_banked_transfers": pk_settings["max_banked_transfers"],
         "bank_enabled": pk_settings["bank_enabled"],
+        "transfer_penalty_pts": int(pk_settings.get("transfer_penalty_pts", PK_TRANSFER_PENALTY_PTS)),
         "available_transfer_policies": pk_settings["available_policies"],
         "deadline_basis": pk_settings["deadline_basis"],
         "deadline_offset_minutes": pk_settings["deadline_offset_minutes"],
@@ -437,6 +446,7 @@ async def admin_update_pk_settings(
             deadline_basis=payload.deadline_basis,
             deadline_offset_minutes=payload.deadline_offset_minutes,
             max_per_country=payload.max_per_country,
+            transfer_penalty_pts=payload.transfer_penalty_pts,
             updated_by=str(admin.get("email") or admin.get("_id") or ""),
         )
     except ValueError as exc:

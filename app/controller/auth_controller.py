@@ -1,3 +1,4 @@
+import re
 from typing import Optional, List
 from fastapi import APIRouter, Request, HTTPException, Depends, status
 from pydantic import BaseModel
@@ -157,7 +158,9 @@ async def update_my_profile(
     if req.picture is not None:
         trimmed_pic = req.picture.strip()
         if trimmed_pic:
-            if len(trimmed_pic) > 500 or not (trimmed_pic.startswith("https://") or trimmed_pic.startswith("http://")):
+            is_http = trimmed_pic.startswith("https://") or trimmed_pic.startswith("http://")
+            is_local_svg = bool(re.match(r"^/avatars/[a-z0-9-]+\.svg$", trimmed_pic))
+            if len(trimmed_pic) > 500 or not (is_http or is_local_svg):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Adres avatara musi zaczynać się od http:// lub https:// (maks. 500 znaków)."

@@ -260,6 +260,87 @@ class Stage2Tests(unittest.TestCase):
         ids = [s["_id"] for s in out]
         self.assertEqual(ids, ["ob_qua"])
 
+    def test_sessions_list_has_ko_only_when_pairs_exist(self):
+        sessions = [
+            # Oberstdorf: no QUA results, no ko_startlist_fis_codes -> has_ko False
+            {
+                "_id": "ob_comp",
+                "event_id": "ev_ob_27",
+                "event_place": "Oberstdorf",
+                "event_country": "GER",
+                "category_code": "WC",
+                "session_type": "COMPETITION",
+                "type": "IND",
+                "season": "2027",
+                "date": "2026-12-29",
+                "results_data": {"results": []},
+            },
+            {
+                "_id": "ob_qua_empty",
+                "event_id": "ev_ob_27",
+                "event_place": "Oberstdorf",
+                "event_country": "GER",
+                "category_code": "WC",
+                "session_type": "QUA",
+                "type": "IND",
+                "season": "2027",
+                "date": "2026-12-28",
+                "results_data": {"results": []},
+            },
+            # Ga-Pa: QUA has results -> has_ko True even when filtered to COMPETITION
+            {
+                "_id": "gp_comp",
+                "event_id": "ev_gp_27",
+                "event_place": "Garmisch-Partenkirchen",
+                "event_country": "GER",
+                "category_code": "WC",
+                "session_type": "COMPETITION",
+                "type": "IND",
+                "season": "2027",
+                "date": "2027-01-01",
+                "results_data": {"results": []},
+            },
+            {
+                "_id": "gp_qua_done",
+                "event_id": "ev_gp_27",
+                "event_place": "Garmisch-Partenkirchen",
+                "event_country": "GER",
+                "category_code": "WC",
+                "session_type": "QUA",
+                "type": "IND",
+                "season": "2027",
+                "date": "2026-12-31",
+                "results_data": {"results": [{"fis_code": 101}]},
+            },
+            # Innsbruck: saved ko_startlist_fis_codes -> has_ko True & field not leaked
+            {
+                "_id": "ib_comp",
+                "event_id": "ev_ib_27",
+                "event_place": "Innsbruck",
+                "event_country": "AUT",
+                "category_code": "WC",
+                "session_type": "COMPETITION",
+                "type": "IND",
+                "season": "2027",
+                "date": "2027-01-04",
+                "ko_startlist_fis_codes": [101, 102],
+                "results_data": {"results": []},
+            },
+        ]
+        db = _FakeDb({"sessions": _FakeCollection(sessions)})
+        req = _make_dummy_request(db)
+        out = asyncio.run(
+            get_sessions_list(
+                req,
+                SessionSearchFilter(session_type="COMPETITION", limit=20, skip=0),
+            )
+        )
+        by_id = {s["_id"]: s for s in out}
+        self.assertFalse(by_id["ob_comp"]["has_ko"])
+        self.assertTrue(by_id["gp_comp"]["has_ko"])
+        self.assertTrue(by_id["ib_comp"]["has_ko"])
+        self.assertNotIn("ko_startlist_fis_codes", by_id["ib_comp"])
+
     def test_season_startlists_newest_first_and_historical_startlist_resolution(self):
         athletes = [
             {"fis_code": 101, "full_name": "Jumper One", "country_code": "AUT", "price": 2.5, "status": "Active", "isDisabled": False},

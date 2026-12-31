@@ -249,6 +249,7 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         "results_source": 1,
         "last_checked": 1,
         "documents": 1,
+        "ko_startlist_fis_codes": 1,
         "results_data.is_cancelled": 1,
         "results_data.results": {"$slice": [{"$ifNull": ["$results_data.results", []]}, 1]},
     }
@@ -318,6 +319,9 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
 
     deduped: dict = {}
     ordered_keys = []
+    loaded_qua_event_ids: set[str] = set()
+    loaded_qua_places_dates: list[tuple[str, datetime.date]] = []
+
     for session in raw_sessions:
         session["_id"] = str(session["_id"])
         res_preview = (session.get("results_data") or {}).get("results")
@@ -328,9 +332,22 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
         session["has_results"] = has_results
         session["awaiting_results"] = (not has_results) and (not eff_canc)
         session["documents_count"] = len(session.get("documents") or [])
-        session["has_ko"] = _is_tcs_ko_session(session)
+        s_type_up = str(session.get("session_type") or "").strip().upper()
+        if has_results and not eff_canc and s_type_up in {"QUA", "QUALIFICATION"}:
+            ev_id_raw = str(session.get("event_id") or "").strip()
+            if ev_id_raw:
+                loaded_qua_event_ids.add(ev_id_raw)
+            p_low = str(session.get("event_place") or "").strip().lower()
+            d_obj = _parse_iso_date_safe(session.get("date"))
+            if p_low and d_obj:
+                loaded_qua_places_dates.append((p_low, d_obj))
+
+        ko_codes = session.get("ko_startlist_fis_codes")
+        session["_has_ko_codes"] = bool(isinstance(ko_codes, list) and len(ko_codes) > 0)
+        session["has_ko"] = False
         session.pop("results_data", None)
         session.pop("documents", None)
+        session.pop("ko_startlist_fis_codes", None)
 
         dkey = _dedup_session_key(session)
         prev = deduped.get(dkey)
@@ -345,6 +362,75 @@ async def get_sessions_list(request: Request, filters: SessionSearchFilter):
                 deduped[dkey] = session
 
     out = [deduped[k] for k in ordered_keys[: filters.limit]]
+
+    def _matches_loaded_qua(sess: dict) -> bool:
+        ev_id_s = str(sess.get("event_id") or "").strip()
+        if ev_id_s and ev_id_s in loaded_qua_event_ids:
+            return True
+        p_low_s = str(sess.get("event_place") or "").strip().lower()
+        d_s = _parse_iso_date_safe(sess.get("date"))
+        if p_low_s and d_s:
+            for qp, qd in loaded_qua_places_dates:
+                if qp == p_low_s and -3 <= (qd - d_s).days <= 2:
+                    return True
+        return False
+
+    need_qua_check: list[dict] = []
+    for session in out:
+        has_ko_codes = bool(session.pop("_has_ko_codes", False))
+        if not _is_tcs_ko_session(session):
+            continue
+        if has_ko_codes or _matches_loaded_qua(session):
+            session["has_ko"] = True
+        else:
+            need_qua_check.append(session)
+
+    if need_qua_check:
+        or_clauses: list[dict] = []
+        seen_ev_ids: set[str] = set()
+        seen_place_ranges: set[tuple[str, str, str]] = set()
+        for session in need_qua_check:
+            ev_id_s = str(session.get("event_id") or "").strip()
+            if ev_id_s and ev_id_s not in seen_ev_ids:
+                seen_ev_ids.add(ev_id_s)
+                or_clauses.append({"event_id": ev_id_s})
+            p_clean = str(session.get("event_place") or "").strip()
+            d_s = _parse_iso_date_safe(session.get("date"))
+            if p_clean and d_s:
+                d_from = (d_s - datetime.timedelta(days=3)).isoformat()
+                d_to = (d_s + datetime.timedelta(days=2)).isoformat()
+                pr_key = (p_clean.lower(), d_from, d_to)
+                if pr_key not in seen_place_ranges:
+                    seen_place_ranges.add(pr_key)
+                    or_clauses.append({
+                        "event_place": {"$regex": f"^{re.escape(p_clean)}$", "$options": "i"},
+                        "category_code": "WC",
+                        "date": {"$gte": d_from, "$lte": d_to},
+                    })
+
+        if or_clauses:
+            qua_docs = await db["sessions"].find(
+                {
+                    "session_type": {"$in": ["QUA", "QUALIFICATION"]},
+                    "is_cancelled": {"$ne": True},
+                    "results_data.results.0": {"$exists": True},
+                    "$or": or_clauses,
+                },
+                {"_id": 1, "event_id": 1, "event_place": 1, "date": 1},
+            ).to_list(length=50)
+            for qd_doc in qua_docs or []:
+                ev_id_q = str(qd_doc.get("event_id") or "").strip()
+                if ev_id_q:
+                    loaded_qua_event_ids.add(ev_id_q)
+                p_low_q = str(qd_doc.get("event_place") or "").strip().lower()
+                d_obj_q = _parse_iso_date_safe(qd_doc.get("date"))
+                if p_low_q and d_obj_q:
+                    loaded_qua_places_dates.append((p_low_q, d_obj_q))
+
+            for session in need_qua_check:
+                if _matches_loaded_qua(session):
+                    session["has_ko"] = True
+
     return out
 
 
