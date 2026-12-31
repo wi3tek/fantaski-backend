@@ -40,6 +40,7 @@ _LIVE_STATUS_CACHE: TTLCache = TTLCache(maxsize=8, ttl=15)
 _R1_ENTRIES_CACHE: TTLCache = TTLCache(maxsize=64, ttl=6 * 3600)
 _ATHLETE_BY_FIS_CACHE: TTLCache = TTLCache(maxsize=2, ttl=6 * 3600)
 _FIS_SCHEDULE_CACHE: TTLCache = TTLCache(maxsize=64, ttl=600)
+_FIS_LIVE_SERVERS_CACHE: TTLCache = TTLCache(maxsize=2, ttl=300)
 _CODEX_LOCKS: Dict[Tuple[int, str], asyncio.Lock] = {}
 
 _LIVE_SUPPORTED_CATEGORIES = ("WC", "COC")
@@ -1095,7 +1096,7 @@ async def find_active_or_next_live_session(
             if stype in _ACTIVE_SESSION_TYPES:
                 win_start = start_dt - datetime.timedelta(minutes=60)
                 win_end = start_dt + datetime.timedelta(hours=3)
-                soft_hours = 7 if start_dt.date() == today_pl else 4
+                soft_hours = 10 if start_dt.date() == today_pl else 4
                 soft_start = start_dt - datetime.timedelta(hours=soft_hours)
 
                 is_finished_live = bool(doc.get("live_finished_at"))
@@ -2041,6 +2042,16 @@ def _parse_fallback_status_xml(xml_text: str) -> Dict[str, Any]:
     raw = str(xml_text or "").strip()
     if not raw or "<!ENTITY" in raw.upper():
         return out
+
+    # Format FIS live.xml: <lt>a:3:{s:5:"runno";a:1:{i:0;i:1;}...s:5:"round";a:1:{i:0;s:2:"T2";}}</lt>
+    m_php_round = re.search(
+        r'"round"\s*;\s*a:\d+:\{[^}]*?"([^"]+)"',
+        raw,
+        re.IGNORECASE,
+    )
+    if m_php_round and not out["round_code"]:
+        out["round_code"] = _normalize_round_code(m_php_round.group(1))
+
     try:
         root = ET.fromstring(raw)
     except ET.ParseError:
@@ -2116,10 +2127,10 @@ def _extract_status_label_from_html(html_text: str) -> Optional[str]:
     if not raw:
         return None
     soup = BeautifulSoup(raw, "html.parser")
-    for sel in (".status", "#status", ".competition-status", ".race-status", "h1", "h2", "h3", "div", "span"):
+    for sel in (".status", "#status", ".competition-status", ".race-status", "h1", "h2", "h3", "div", "span", "p"):
         for el in soup.select(sel):
             txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
-            if not txt or len(txt) > 80:
+            if not txt or len(txt) > 100:
                 continue
             low = txt.lower()
             if any(
@@ -2128,10 +2139,14 @@ def _extract_status_label_from_html(html_text: str) -> Optional[str]:
                     "competition completed",
                     "training completed",
                     "qualification completed",
+                    "trial round completed",
                     "official results",
                     "final results",
                     "cancelled",
                 )
+            ) or (
+                "completed" in low
+                and any(ctx in low for ctx in ("training", "trial", "qualification", "competition", "jump", "round"))
             ):
                 return txt
     return None
@@ -2195,9 +2210,21 @@ def _parse_fallback_html_results(
         gcomp_el = li.select_one("div.col_gcomp, div.col_gate_comp")
         status_el = li.select_one("div.col_status")
 
-        dist_val = _to_float(dist_el.get_text(" ", strip=True) if dist_el else None)
+        pts_raw_txt = pts_el.get_text(" ", strip=True) if pts_el else ""
+        rank_raw_txt = rank_el.get_text(" ", strip=True) if rank_el else ""
+        dist_raw_txt = dist_el.get_text(" ", strip=True) if dist_el else ""
+        status_raw_txt = status_el.get_text(" ", strip=True) if status_el else ""
+
+        detected_text_status = ""
+        for cand_txt in (status_raw_txt, pts_raw_txt, rank_raw_txt, dist_raw_txt):
+            cand_norm = _normalize_entry_status(cand_txt, has_score=False)
+            if cand_norm in _UNSCORED_FINAL_STATUSES:
+                detected_text_status = cand_norm
+                break
+
+        dist_val = _to_float(dist_raw_txt) if not detected_text_status else None
         dpts_val = _to_float(dpts_el.get_text(" ", strip=True) if dpts_el else None)
-        pts_val = _to_float(pts_el.get_text(" ", strip=True) if pts_el else None)
+        pts_val = _to_float(pts_raw_txt) if not detected_text_status else None
         speed_val = _to_float(speed_el.get_text(" ", strip=True) if speed_el else None)
         wind_val = _to_float(wind_el.get_text(" ", strip=True) if wind_el else None)
         wcomp_val = _to_float(wcomp_el.get_text(" ", strip=True) if wcomp_el else None)
@@ -2205,7 +2232,9 @@ def _parse_fallback_html_results(
         gcomp_val = _to_float(gcomp_el.get_text(" ", strip=True) if gcomp_el else None)
 
         jumps: List[Dict[str, Any]] = []
-        if any(v is not None for v in (dist_val, dpts_val, pts_val, speed_val, wind_val, wcomp_val, gate_val, gcomp_val)):
+        if not detected_text_status and any(
+            v is not None for v in (dist_val, dpts_val, pts_val, speed_val, wind_val, wcomp_val, gate_val, gcomp_val)
+        ):
             jumps.append({
                 "round": default_round,
                 "distance": dist_val,
@@ -2219,8 +2248,8 @@ def _parse_fallback_html_results(
                 "gate_comp": gcomp_val,
             })
 
-        status_val = _normalize_entry_status(
-            status_el.get_text(" ", strip=True) if status_el else "",
+        status_val = detected_text_status or _normalize_entry_status(
+            status_raw_txt,
             has_score=(pts_val is not None or dist_val is not None),
         )
         comp_pts = _compute_competition_points(rank, is_competition, is_team, None)
@@ -2277,7 +2306,8 @@ def _parse_fallback_html_results(
             dist_idx = header_map.get("dist")
             speed_idx = header_map.get("speed")
 
-            rk_val = _to_int(texts[rk_idx]) if rk_idx < len(texts) else None
+            rk_raw = texts[rk_idx] if rk_idx < len(texts) else ""
+            rk_val = _to_int(rk_raw)
             bib_val = _to_int(texts[bib_idx]) if bib_idx < len(texts) else None
             name_val = texts[name_idx] if name_idx < len(texts) else ""
             if not name_val or name_val.lower() in {"name", "athlete", "competitor", "bib"}:
@@ -2285,8 +2315,18 @@ def _parse_fallback_html_results(
             nsa_text = texts[nsa_idx].upper() if nsa_idx < len(texts) else ""
             m_nsa = re.search(r"\b([A-Z]{3})\b", nsa_text)
             country_val = m_nsa.group(1) if m_nsa else nsa_text[:3]
-            pts_val = _to_float(texts[pts_idx]) if pts_idx < len(texts) else None
-            dist_val = _to_float(texts[dist_idx]) if (dist_idx is not None and dist_idx < len(texts)) else None
+
+            pts_raw = texts[pts_idx] if pts_idx < len(texts) else ""
+            dist_raw = texts[dist_idx] if (dist_idx is not None and dist_idx < len(texts)) else ""
+            row_final_status = ""
+            for cand_txt in (pts_raw, rk_raw, dist_raw):
+                cand_norm = _normalize_entry_status(cand_txt, has_score=False)
+                if cand_norm in _UNSCORED_FINAL_STATUSES:
+                    row_final_status = cand_norm
+                    break
+
+            pts_val = _to_float(pts_raw) if not row_final_status else None
+            dist_val = _to_float(dist_raw) if (not row_final_status and dist_raw) else None
             speed_val = _to_float(texts[speed_idx]) if (speed_idx is not None and speed_idx < len(texts)) else None
 
             ath = _match_athlete(None, name_val, country_val, by_fis, by_name_country)
@@ -2298,7 +2338,7 @@ def _parse_fallback_html_results(
 
             default_rnd = _to_int(round_code) or round_code or 1
             jumps_list: List[Dict[str, Any]] = []
-            if any(v is not None for v in (dist_val, pts_val, speed_val)):
+            if not row_final_status and any(v is not None for v in (dist_val, pts_val, speed_val)):
                 jumps_list.append({
                     "round": default_rnd,
                     "distance": dist_val,
@@ -2312,7 +2352,7 @@ def _parse_fallback_html_results(
                 })
 
             entries.append({
-                "rank": rk_val,
+                "rank": rk_val if not row_final_status else None,
                 "bib": bib_val,
                 "start_order": tr_idx,
                 "fis_code": fis_code,
@@ -2321,8 +2361,8 @@ def _parse_fallback_html_results(
                 "price": ath.get("price") if ath else None,
                 "jumps": jumps_list,
                 "total_points": pts_val,
-                "competition_points": _compute_competition_points(rk_val, is_competition, is_team, None),
-                "status": "OK" if (pts_val is not None or dist_val is not None) else "",
+                "competition_points": _compute_competition_points(rk_val, is_competition, is_team, None) if not row_final_status else None,
+                "status": row_final_status or ("OK" if (pts_val is not None or dist_val is not None) else ""),
             })
 
     _recompute_live_rankings(
@@ -2359,6 +2399,117 @@ async def _fetch_primary_snapshot(
     return _parse_primary_json(payload, codex, by_fis, by_name_country, session_doc)
 
 
+def _extract_hosts_from_server_list(payload: Any) -> List[str]:
+    hosts: List[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            val = node.strip().rstrip("/")
+            if val.startswith(("https://", "http://")) and val not in hosts:
+                hosts.append(val)
+        elif isinstance(node, dict):
+            for key in ("url", "host", "server", "baseUrl", "base_url", "src"):
+                v = node.get(key)
+                if isinstance(v, str):
+                    _walk(v)
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(payload)
+    return hosts[:3]
+
+
+async def _resolve_fis_live_mobile_bases(
+    client: httpx.AsyncClient,
+    codex: str,
+    sector_lower: str = "jp",
+) -> List[str]:
+    norm_codex = _normalize_codex(codex)
+    if not norm_codex:
+        return []
+    codex_pad4 = f"{int(norm_codex):04d}"
+
+    hosts = _FIS_LIVE_SERVERS_CACHE.get("hosts")
+    if hosts is None:
+        hosts = []
+        try:
+            resp = await client.get(
+                "https://live.fis-ski.com/general/serverList.json",
+                timeout=_FALLBACK_TIMEOUT,
+            )
+            if resp.status_code == 200:
+                hosts = _extract_hosts_from_server_list(resp.json())
+        except Exception as exc:
+            logger.debug("FIS serverList.json fetch error: %s", type(exc).__name__)
+        _FIS_LIVE_SERVERS_CACHE["hosts"] = hosts
+
+    return [f"{h}/{ 'mobile' }/{sector_lower.lower()}-{codex_pad4}" for h in hosts if h]
+
+
+async def _fetch_fis_pda_direct_fragments(
+    client: httpx.AsyncClient,
+    codex: str,
+    sector_lower: str = "jp",
+) -> Tuple[Dict[str, Any], str]:
+    """
+    Pobiera bezpośrednie fragmenty z aktywnego serwera danych FIS (live.xml, round-header.htm,
+    msg-pda.htm, results-pda-99.htm / startlist-pda.htm), których używa results-pda.htm w przeglądarce.
+    """
+    bases = await _resolve_fis_live_mobile_bases(client, codex, sector_lower=sector_lower)
+    status_info: Dict[str, Any] = {
+        "round_code": None,
+        "status_label": None,
+        "messages": [],
+        "event_place": None,
+        "date": None,
+        "time": None,
+    }
+    if not bases:
+        return status_info, ""
+
+    ts = int(time.time())
+    for base in bases:
+        async def _safe_text(rel: str) -> str:
+            try:
+                r = await client.get(f"{base}/{rel}?t={ts}", timeout=_FALLBACK_TIMEOUT)
+                return r.text if r.status_code == 200 else ""
+            except Exception:
+                return ""
+
+        live_xml, round_hdr, msg_htm, results_htm = await asyncio.gather(
+            _safe_text("live.xml"),
+            _safe_text("round-header.htm"),
+            _safe_text("msg-pda.htm"),
+            _safe_text("results-pda-99.htm"),
+        )
+        if not results_htm or "<tr" not in results_htm.lower():
+            startlist_htm = await _safe_text("startlist-pda.htm")
+            if startlist_htm and "<tr" in startlist_htm.lower():
+                results_htm = startlist_htm
+
+        if live_xml:
+            status_info = _parse_fallback_status_xml(live_xml)
+        if round_hdr and not status_info.get("round_code"):
+            status_info["round_code"] = _extract_round_code_from_html(round_hdr)
+        if msg_htm:
+            msg_soup = BeautifulSoup(msg_htm, "html.parser")
+            msg_clean = re.sub(r"\s+", " ", msg_soup.get_text(" ", strip=True)).strip()
+            if msg_clean:
+                if not status_info.get("status_label"):
+                    status_info["status_label"] = _extract_status_label_from_html(msg_htm) or msg_clean[:100]
+                if msg_clean not in status_info["messages"]:
+                    status_info["messages"].append(msg_clean)
+
+        if results_htm or status_info.get("round_code") or status_info.get("status_label"):
+            return status_info, results_htm
+
+    return status_info, ""
+
+
 async def _fetch_fallback_snapshot(
     client: httpx.AsyncClient,
     codex: str,
@@ -2368,8 +2519,6 @@ async def _fetch_fallback_snapshot(
 ) -> Optional[Dict[str, Any]]:
     status_url = _build_url(settings.LIVE_FALLBACK_STATUS_URL_TEMPLATE, codex, sector_lower="jp")
     html_url = _build_url(settings.LIVE_FALLBACK_URL_TEMPLATE, codex, sector_lower="jp")
-    if not status_url and not html_url:
-        return None
 
     status_info: Dict[str, Any] = {
         "round_code": None,
@@ -2381,33 +2530,54 @@ async def _fetch_fallback_snapshot(
     }
     html_text = ""
 
-    async def _get_status() -> None:
-        nonlocal status_info
-        if not status_url:
-            return
-        try:
-            resp = await client.get(status_url, timeout=_FALLBACK_TIMEOUT)
-            if resp.status_code == 200:
-                status_info = _parse_fallback_status_xml(resp.text)
-            else:
-                logger.warning("LIVE fallback status HTTP %s (codex=%s)", resp.status_code, codex)
-        except Exception as exc:
-            logger.warning("LIVE fallback status error %s (codex=%s)", type(exc).__name__, codex)
+    # Jeśli fallback HTML wskazuje bezpośrednio na results-pda.htm (szkielet JS), od razu pobierz czyste dane PDA z FIS serverList
+    is_js_shell_url = bool(html_url and "results-pda.htm" in html_url.lower())
+    if status_url or (html_url and not is_js_shell_url):
+        async def _get_status() -> None:
+            nonlocal status_info
+            if not status_url:
+                return
+            try:
+                resp = await client.get(status_url, timeout=_FALLBACK_TIMEOUT)
+                if resp.status_code == 200:
+                    status_info = _parse_fallback_status_xml(resp.text)
+                else:
+                    logger.warning("LIVE fallback status HTTP %s (codex=%s)", resp.status_code, codex)
+            except Exception as exc:
+                logger.warning("LIVE fallback status error %s (codex=%s)", type(exc).__name__, codex)
 
-    async def _get_html() -> None:
-        nonlocal html_text
-        if not html_url:
-            return
-        try:
-            resp = await client.get(html_url, timeout=_FALLBACK_TIMEOUT)
-            if resp.status_code == 200:
-                html_text = resp.text
-            else:
-                logger.warning("LIVE fallback HTML HTTP %s (codex=%s)", resp.status_code, codex)
-        except Exception as exc:
-            logger.warning("LIVE fallback HTML error %s (codex=%s)", type(exc).__name__, codex)
+        async def _get_html() -> None:
+            nonlocal html_text
+            if not html_url or is_js_shell_url:
+                return
+            try:
+                resp = await client.get(html_url, timeout=_FALLBACK_TIMEOUT)
+                if resp.status_code == 200:
+                    html_text = resp.text
+                else:
+                    logger.warning("LIVE fallback HTML HTTP %s (codex=%s)", resp.status_code, codex)
+            except Exception as exc:
+                logger.warning("LIVE fallback HTML error %s (codex=%s)", type(exc).__name__, codex)
 
-    await asyncio.gather(_get_status(), _get_html())
+        await asyncio.gather(_get_status(), _get_html())
+
+    # Jeśli nie skonfigurowano fallbacku albo nie zwrócił tabeli HTML (np. szkielet JS), użyj bezpośrednich fragmentów FIS PDA
+    if not html_text or ("<tr" not in html_text.lower() and "<li" not in html_text.lower()):
+        if settings.LIVE_ENABLED:
+            fis_status, fis_html = await _fetch_fis_pda_direct_fragments(client, codex, sector_lower="jp")
+            if fis_html or fis_status.get("round_code") or fis_status.get("status_label"):
+                if not status_info.get("round_code") and fis_status.get("round_code"):
+                    status_info["round_code"] = fis_status["round_code"]
+                if fis_status.get("status_label"):
+                    status_info["status_label"] = fis_status["status_label"]
+                for m in fis_status.get("messages") or []:
+                    if m not in status_info["messages"]:
+                        status_info["messages"].append(m)
+                if fis_html:
+                    html_text = fis_html
+
+    if not html_text and not status_info.get("round_code") and not status_info.get("status_label") and not status_info.get("messages"):
+        return None
 
     is_team = bool(session_doc and str(session_doc.get("type") or "").upper() == "TEAM")
     raceinfo = {
@@ -2693,21 +2863,27 @@ def _confront_primary_and_fallback(
         return merged
 
     if fallback.get("state") == "FINISHED" and primary.get("state") != "FINISHED":
+        p_rc = str(primary.get("round_code") or "").strip().lower()
+        f_rc = str(fallback.get("round_code") or "").strip().lower()
+        if f_rc and p_rc and f_rc != p_rc and f_has_jumps:
+            return copy.deepcopy(fallback)
         merged = copy.deepcopy(primary)
         merged["state"] = "FINISHED"
+        merged["current_jumper"] = None
+        merged["next_jumper"] = None
+        if fallback.get("round_code") and not merged.get("round_code"):
+            merged["round_code"] = fallback["round_code"]
         if fallback.get("status_label"):
             merged["status_label"] = fallback["status_label"]
-        if not _is_jumper_on_bar(merged.get("current_jumper")):
-            merged["next_jumper"] = None
-            for entry in merged.get("entries") or []:
-                if (
-                    isinstance(entry, dict)
-                    and not entry.get("eliminated")
-                    and entry.get("total_points") is None
-                    and not entry.get("jumps")
-                    and not str(entry.get("status") or "").strip()
-                ):
-                    entry["status"] = "DNS"
+        for entry in merged.get("entries") or []:
+            if (
+                isinstance(entry, dict)
+                and not entry.get("eliminated")
+                and entry.get("total_points") is None
+                and not entry.get("jumps")
+                and not str(entry.get("status") or "").strip()
+            ):
+                entry["status"] = "DNS"
         return merged
 
     return primary
@@ -2716,18 +2892,10 @@ def _confront_primary_and_fallback(
 async def _fetch_live_snapshot_uncached(db, codex: str, session_doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     by_fis, by_name_country = await _get_athletes_lookup(db)
     async with httpx.AsyncClient(headers=DEFAULT_HEADERS, follow_redirects=True) as client:
-        primary = await _fetch_primary_snapshot(client, codex, by_fis, by_name_country, session_doc)
-        if (
-            primary is not None
-            and (primary.get("entries") or [])
-            and primary.get("has_session_jumps")
-            and (
-                primary.get("state") == "FINISHED"
-                or (primary.get("state") == "LIVE" and primary.get("next_jumper") is not None)
-            )
-        ):
-            return _merge_r1_and_r2_entries(codex, primary, session_doc)
-        fallback = await _fetch_fallback_snapshot(client, codex, by_fis, by_name_country, session_doc)
+        primary, fallback = await asyncio.gather(
+            _fetch_primary_snapshot(client, codex, by_fis, by_name_country, session_doc),
+            _fetch_fallback_snapshot(client, codex, by_fis, by_name_country, session_doc),
+        )
         chosen = _confront_primary_and_fallback(primary, fallback)
         if chosen is not None:
             return _merge_r1_and_r2_entries(codex, chosen, session_doc)
@@ -3016,6 +3184,9 @@ async def get_live_results_snapshot(
         )
         if probe_candidate and probe_codex:
             probe_snap = await _get_or_fetch_cached_snapshot(db, probe_codex, probe_candidate, category=norm_cat)
+            probe_rc_low = str(probe_snap.get("round_code") or "").strip().lower()
+            if _is_source_finished(probe_snap) and probe_rc_low in _TRAINING_ROUND_CODES:
+                await _maybe_auto_finalize_completed_live_session(db, probe_candidate, probe_snap)
             if _is_probe_worthy_snapshot(probe_snap):
                 selected_session = probe_candidate
                 codex = probe_codex
@@ -3037,7 +3208,7 @@ async def get_live_results_snapshot(
                     }
                     prelim_dt = parse_session_start_dt(prelim_doc)
                     now_pl = datetime.datetime.now(WARSAW_TZ)
-                    if prelim_dt and (prelim_dt - datetime.timedelta(minutes=45)) <= now_pl <= (prelim_dt + datetime.timedelta(minutes=90)):
+                    if prelim_dt and (prelim_dt - datetime.timedelta(minutes=45)) <= now_pl <= (prelim_dt + datetime.timedelta(minutes=240)):
                         selected_session = prelim_doc
                         codex = _normalize_codex(sched_info.get("training_codex")) or probe_codex
 
@@ -3314,6 +3485,8 @@ async def _compute_single_category_live_status(db, norm_cat: str) -> Dict[str, A
         _is_source_finished(probe_snapshot)
         and str(round_code or "").strip().lower() in _TRAINING_ROUND_CODES
     )
+    if is_finished_training and probe_session is not None and probe_snapshot is not None:
+        await _maybe_auto_finalize_completed_live_session(db, probe_session, probe_snapshot)
 
     if confirmed_active:
         pulse_level = "strong"
@@ -3502,7 +3675,7 @@ def _has_explicit_completion_message(messages: Any) -> bool:
             continue
         if any(tok in low for tok in _INTERMEDIATE_MESSAGE_TOKENS):
             continue
-        if any(tok in low for tok in ("finished", "ended", "official results", "final results", "competition ended")):
+        if any(tok in low for tok in ("finished", "ended", "completed", "complete", "official results", "final results", "competition ended")):
             return True
     return False
 

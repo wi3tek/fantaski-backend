@@ -7,11 +7,13 @@ from app.services.scrapers import live_results_service
 from app.services.scrapers.live_results_service import (
     _confront_primary_and_fallback,
     _extract_fis_schedule_info,
+    _extract_status_label_from_html,
     _extract_trial_time_from_fis_html,
     _is_competition_context,
     _is_probe_worthy_snapshot,
     _merge_r1_and_r2_entries,
     _parse_fallback_html_results,
+    _parse_fallback_status_xml,
     _parse_primary_json,
     _recompute_live_rankings,
     _resolve_live_save_target_doc,
@@ -727,6 +729,107 @@ class LiveResolverTests(unittest.TestCase):
             called_categories = [call.kwargs.get("target_category") for call in cal_mock.call_args_list]
             self.assertIn("COC", called_categories)
             self.assertIn("WC", called_categories)
+
+    def test_parses_fis_pda_training_completed_with_dns_in_total_pts(self):
+        # Dokładny format obserwowany na live.fis-ski.com/jp-0331/results-pda.htm (T2, DNS w kolumnie Total Pts)
+        xml_raw = '<lt>a:3:{s:5:"runno";a:1:{i:0;i:1;}s:4:"live";a:4:{i:0;i:5;i:1;i:3495;i:2;s:2:"jp";i:3;i:1792;}s:5:"round";a:1:{i:0;s:2:"T2";}}</lt>'
+        xml_info = _parse_fallback_status_xml(xml_raw)
+        self.assertEqual(xml_info["round_code"], "t2")
+
+        msg_htm = '<div class="status"><i>Official Training Jump <b>2</b> completed</i></div>'
+        status_lbl = _extract_status_label_from_html(msg_htm)
+        self.assertEqual(status_lbl, "Official Training Jump 2 completed")
+
+        table_html = """
+        <table>
+          <tr><th>Rk</th><th>Bib</th><th>Name</th><th>NSA</th><th>Dist</th><th>Total Pts</th><th>Diff</th></tr>
+          <tr><td>1</td><td>15</td><td>PREVC Domen</td><td>SLO</td><td>142.0</td><td>94.1</td><td></td></tr>
+          <tr><td>2</td><td>2</td><td>LINDVIK Marius</td><td>NOR</td><td>140.0</td><td>92.1</td><td>-2.0</td></tr>
+          <tr><td></td><td>14</td><td>TOMASIAK Kacper</td><td>POL</td><td></td><td>DNS</td><td></td></tr>
+          <tr><td></td><td>5</td><td>KOBAYASHI Ryoyu</td><td>JPN</td><td></td><td>DNS</td><td></td></tr>
+        </table>
+        """
+        entries = _parse_fallback_html_results(
+            html_text=table_html,
+            by_fis={},
+            by_name_country={},
+            is_competition=False,
+            is_team=False,
+            round_code="t2",
+        )
+        self.assertEqual(len(entries), 4)
+        by_name = {e["name"]: e for e in entries}
+        self.assertEqual(by_name["PREVC Domen"]["rank"], 1)
+        self.assertEqual(by_name["PREVC Domen"]["total_points"], 94.1)
+        self.assertEqual(by_name["TOMASIAK Kacper"]["status"], "DNS")
+        self.assertIsNone(by_name["TOMASIAK Kacper"]["total_points"])
+        self.assertEqual(by_name["KOBAYASHI Ryoyu"]["status"], "DNS")
+
+        snap = {
+            "enabled": True,
+            "state": "FINISHED",
+            "round_code": "t2",
+            "status_label": status_lbl,
+            "entries": entries,
+            "startlist_count": 4,
+            "has_session_jumps": True,
+            "source_used": "fallback",
+        }
+        self.assertTrue(is_live_session_complete(snap))
+        ok, err = evaluate_live_finish_eligibility(snap, {"_id": "gapa_qua", "session_type": "QUA"})
+        self.assertTrue(ok, msg=err)
+
+    def test_auto_saves_completed_training_before_returning_idle_for_qua(self):
+        now_pl = datetime.datetime.now(live_results_service.WARSAW_TZ)
+        qua_dt = now_pl + datetime.timedelta(hours=3)
+        qua_doc = {
+            "_id": "7914_0331",
+            "event_id": "7914",
+            "event_place": "Garmisch-Partenkirchen",
+            "event_country": "GER",
+            "category_code": "WC",
+            "title": "Qualification",
+            "session_type": "QUA",
+            "type": "IND",
+            "date": qua_dt.strftime("%Y-%m-%d"),
+            "time": qua_dt.strftime("%H:%M"),
+            "codex": "0331",
+        }
+        db = _FakeDb({
+            "sessions": _FakeCollection([qua_doc]),
+            "hills": _FakeCollection([]),
+            "athletes": _FakeCollection([]),
+            "system_events": _FakeCollection([]),
+        })
+        live_results_service._LIVE_STATUS_CACHE.clear()
+        live_results_service._get_live_cache().clear()
+
+        finished_t2_snap = {
+            "enabled": True,
+            "state": "FINISHED",
+            "round_code": "t2",
+            "status_label": "Official Training Jump 2 completed",
+            "entries": [
+                {"bib": 15, "name": "PREVC Domen", "country": "SLO", "rank": 1, "total_points": 94.1, "jumps": [{"round": 2, "distance": 142.0, "points": 94.1}]},
+                {"bib": 5, "name": "KOBAYASHI Ryoyu", "country": "JPN", "rank": None, "status": "DNS", "total_points": None, "jumps": []},
+            ],
+            "startlist_count": 2,
+            "has_session_jumps": True,
+            "source_used": "fallback",
+            "messages": [],
+            "raceinfo": {"team": False},
+        }
+
+        with (
+            patch.object(live_results_service.settings, "LIVE_ENABLED", True),
+            patch.object(live_results_service.settings, "LIVE_PRIMARY_URL_TEMPLATE", "https://example.invalid/{codex}"),
+            patch.object(live_results_service, "_fetch_live_snapshot_uncached", new=AsyncMock(return_value=finished_t2_snap)),
+            patch.object(live_results_service, "persist_live_session_provisional", new=AsyncMock(return_value={"saved": True, "status": "saved_provisional"})) as persist_mock,
+            patch.object(live_results_service, "_get_fis_event_schedule_info", new=AsyncMock(return_value={})),
+        ):
+            res = asyncio.run(get_live_results_snapshot(db, category="WC"))
+            self.assertEqual(res["state"], "IDLE")
+            self.assertGreaterEqual(persist_mock.await_count, 1)
 
 
 if __name__ == "__main__":
