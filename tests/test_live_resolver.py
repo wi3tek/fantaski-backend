@@ -399,8 +399,9 @@ class LiveResolverTests(unittest.TestCase):
             "session_type": "COMPETITION",
             "date": "2026-12-29",
         }
-        target, redirected = asyncio.run(_resolve_live_save_target_doc(db, comp_doc, "tr"))
+        target, redirected, target_coll = asyncio.run(_resolve_live_save_target_doc(db, comp_doc, "tr"))
         self.assertTrue(redirected)
+        self.assertEqual(target_coll, live_results_service.LIVE_PRELIM_COLLECTION)
         self.assertEqual(target["_id"], "7830_22_TRIAL")
         self.assertEqual(target["session_type"], "TRIAL")
         self.assertEqual(target["event_id"], "1234")
@@ -1043,10 +1044,11 @@ class LiveResolverTests(unittest.TestCase):
         self.assertTrue(ok2, msg=err2)
 
         # Zapis Treningu 2 przed Treningiem 1 ustawia godzinę wcześniej niż Kwalifikacje (16:30)
-        db = _FakeDb({"sessions": _FakeCollection([qua_doc])})
-        target_t2, redirected = asyncio.run(_resolve_live_save_target_doc(db, qua_doc, "t2"))
+        db = _FakeDb({"sessions": _FakeCollection([qua_doc]), "live_prelim_sessions": _FakeCollection([])})
+        target_t2, redirected, target_coll = asyncio.run(_resolve_live_save_target_doc(db, qua_doc, "t2"))
         self.assertTrue(redirected)
-        self.assertEqual(target_t2["_id"], "7914_0331_TRAINING_2")
+        self.assertEqual(target_coll, live_results_service.LIVE_PRELIM_COLLECTION)
+        self.assertEqual(target_t2["_id"], "7914_0331_TRAINING")
         self.assertEqual(target_t2["session_type"], "TRAINING")
         self.assertLess(target_t2["time"], "16:30")
 
@@ -1080,6 +1082,97 @@ class LiveResolverTests(unittest.TestCase):
         with patch.object(live_results_service, "_get_fis_event_schedule_info", new=AsyncMock(return_value={})):
             enriched = asyncio.run(_enrich_summary_with_fis_schedule(summary, qua_doc, db=db))
         self.assertIsNone(enriched.get("training_time"))
+
+    def test_tcs_ko_round1_winners_5_lucky_losers_and_r2_cancelled_revert(self):
+        comp_doc = {
+            "_id": "7915_0332",
+            "event_id": "7915",
+            "event_place": "Garmisch-Partenkirchen",
+            "category_code": "WC",
+            "session_type": "COMPETITION",
+            "type": "IND",
+            "season": "2027",
+            "date": "2027-01-01",
+            "time": "14:00",
+        }
+        # 25 par (50 skoczków): dla par 1..20 wygrywa wyższy Bib (np. 122.0 vs 110.0),
+        # dla par 21..25 (26..30 vs 25..21 -> nie: pary 21..25 to 46..50 vs 5..1):
+        # wygrywa niższy Bib z wysoką notą (~145.0), a przegrany ma wysoką notę (131.0..135.0 -> 5 Lucky Loserów!),
+        # dodatkowo w parze 20 (bib 45 vs 6) przegrany bib 6 ma 128.0 (6. przegrany -> NIE wchodzi do LL!),
+        # mimo że ma więcej niż zwycięzca pary 1 (bib 26: 122.0)!
+        results = []
+        for pair_no in range(1, 26):
+            high_bib = 25 + pair_no   # 26..50
+            low_bib = 26 - pair_no    # 25..1
+            if pair_no <= 19:
+                pts_high = 122.0 + pair_no * 0.2   # 122.2 .. 125.8 (wygrywa)
+                pts_low = 110.0 + pair_no * 0.2    # 110.2 .. 113.8 (przegrywa)
+            elif pair_no == 20:
+                pts_high = 129.0                   # bib 45 wygrywa parę
+                pts_low = 128.0                    # bib 6 -> 6. przegrany (poza TOP 5 LL, mimo > 122.2!)
+            else:
+                pts_low = 140.0 + (pair_no - 20)   # bib 5..1 wygrywa mocno
+                pts_high = 130.0 + (pair_no - 20)  # bib 46..50 -> 5 Lucky Loserów (131..135)!
+
+            results.append({
+                "rank": 1,
+                "bib": high_bib,
+                "name": f"JUMPER {high_bib}",
+                "nsa": "AUT",
+                "jumps": [{"round": 1, "distance": 130.0, "points": pts_high}],
+                "total": pts_high,
+            })
+            results.append({
+                "rank": 1,
+                "bib": low_bib,
+                "name": f"JUMPER {low_bib}",
+                "nsa": "GER",
+                "jumps": [{"round": 1, "distance": 130.0, "points": pts_low}],
+                "total": pts_low,
+            })
+
+        payload_r1 = {
+            "data": {
+                "status": {"round": "r1", "label": "1st Round"},
+                "results": results,
+            }
+        }
+        parsed_r1 = _parse_primary_json(payload_r1, "0332", {}, {}, comp_doc)
+        self.assertIsNotNone(parsed_r1)
+        self.assertEqual(parsed_r1["ko_mode"], "ACTIVE")
+
+        by_bib = {e["bib"]: e for e in parsed_r1["entries"]}
+        # Bib 26 (122.2) WYGRAŁ swoją parę -> jest w Top 30 mimo że miał mniej pkt niż bib 6 (128.0)!
+        self.assertEqual(by_bib[26]["ko_status"], "WON")
+        self.assertTrue(by_bib[26]["ko_guaranteed"])
+        self.assertLessEqual(by_bib[26]["rank"], 30)
+
+        # Bib 46..50 to 5 Lucky Loserów (LL5..LL1) -> również w Top 30 i ko_guaranteed=True (koniec serii)
+        for ll_rank, bib_id in enumerate([50, 49, 48, 47, 46], start=1):
+            self.assertEqual(by_bib[bib_id]["ko_status"], "LL")
+            self.assertEqual(by_bib[bib_id]["ko_ll_rank"], ll_rank)
+            self.assertTrue(by_bib[bib_id]["ko_guaranteed"])
+            self.assertLessEqual(by_bib[bib_id]["rank"], 30)
+
+        # Bib 6 (128.0) jest 6. przegranym -> LOST i 31. miejsce!
+        self.assertEqual(by_bib[6]["ko_status"], "LOST")
+        self.assertFalse(by_bib[6]["ko_guaranteed"])
+        self.assertEqual(by_bib[6]["rank"], 31)
+
+        # Gdy 2. seria zostaje odwołana (konkurs jednoseryjny oficjalny), ranking koryguje się czysto po notach!
+        payload_cancelled = {
+            "data": {
+                "status": {"round": "official", "label": "Official Results (2nd round cancelled)"},
+                "results": results,
+            }
+        }
+        parsed_cancelled = _parse_primary_json(payload_cancelled, "0332", {}, {}, comp_doc)
+        self.assertIsNotNone(parsed_cancelled)
+        self.assertEqual(parsed_cancelled["ko_mode"], "CANCELLED_R2_BY_NOTES")
+        by_bib_c = {e["bib"]: e for e in parsed_cancelled["entries"]}
+        # Po odwołaniu 2. serii bib 6 (128.0) wraca przed bib 26 (122.2) wg czystej noty!
+        self.assertLess(by_bib_c[6]["rank"], by_bib_c[26]["rank"])
+        self.assertIsNone(by_bib_c[6].get("ko_status"))
 
 
 if __name__ == "__main__":

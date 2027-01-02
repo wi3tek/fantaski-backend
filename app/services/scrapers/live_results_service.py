@@ -1567,6 +1567,252 @@ def _canonical_tcs_ko_slot(bib: int) -> int:
     return 2 * (26 - bib)
 
 
+def _is_tcs_ko_competition_context(
+    session_doc: Optional[Dict[str, Any]],
+    *,
+    is_competition: bool,
+    is_team: bool,
+    round_code: Optional[str],
+) -> bool:
+    if not is_competition or is_team or not session_doc:
+        return False
+    rc_low = str(round_code or "").strip().lower()
+    if rc_low in _TRAINING_ROUND_CODES or rc_low in {"q", "q1", "qua", "qualification"}:
+        return False
+    cat = str(session_doc.get("category_code") or "WC").strip().upper()
+    if cat not in {"", "WC"}:
+        return False
+    stype = _normalize_session_type(session_doc)
+    if stype in (_TRAINING_SESSION_TYPES | {"QUA", "QUALIFICATION"}):
+        return False
+    t_tag, _ = detect_tournament_info(
+        session_doc.get("event_place"),
+        session_doc.get("date"),
+        cat or "WC",
+        session_doc.get("season"),
+    )
+    return t_tag == "TCS"
+
+
+def _is_tcs_ko_round2_cancelled(
+    *,
+    entries: List[Dict[str, Any]],
+    round_code: Optional[str],
+    status_label: Optional[str] = None,
+    messages: Any = None,
+    state: Optional[str] = None,
+) -> bool:
+    """Wykrywa odwołanie 2. serii w konkursie KO (konkurs zakończony jako jednoseryjny)."""
+    texts: List[str] = []
+    if status_label:
+        texts.append(str(status_label).lower())
+    if isinstance(messages, list):
+        for m in messages:
+            if isinstance(m, dict):
+                texts.append(str(_first_of(m, "text", "message", "msg", "title", "body") or "").lower())
+            else:
+                texts.append(str(m or "").lower())
+    joined = " | ".join(texts)
+
+    if any(tok in joined for tok in ("2nd round cancel", "second round cancel", "final round cancel", "round 2 cancel", "after 1st round", "one round only")):
+        return True
+
+    max_jumps = max(
+        (len([j for j in (e.get("jumps") or []) if isinstance(j, dict) and (j.get("distance") is not None or j.get("points") is not None)])
+         for e in entries if isinstance(e, dict)),
+        default=0,
+    )
+    if max_jumps >= 2:
+        return False
+
+    rc_low = str(round_code or "").strip().lower()
+    st_up = str(state or "").strip().upper()
+    if max_jumps == 1 and (
+        rc_low in {"official", "final"}
+        or "official results" in joined
+        or "final results" in joined
+        or "competition completed" in joined
+        or "competition ended" in joined
+        or (st_up == "FINISHED" and rc_low not in {"r1", "1"} and "1st round" not in joined and "first round" not in joined)
+    ):
+        return True
+    return False
+
+
+def _evaluate_tcs_ko_round1(
+    entries: List[Dict[str, Any]],
+    *,
+    is_r2_context: bool = False,
+) -> Dict[str, Any]:
+    """
+    Oblicza wyniki pojedynków KO 1. serii (25 zwycięzców par + 5 Lucky Losers)
+    wg zasad FIS TCS (remis w parze -> obaj przechodzą, remis o 5. LL -> niższy Bib / lepsza QUA).
+    Zwraca status KO na każdym wpisie oraz metadane o pewnym awansie (`ko_guaranteed`).
+    """
+    ko_entries = [
+        e for e in entries
+        if isinstance(e, dict) and isinstance(_to_int(e.get("bib")), int) and 1 <= int(e["bib"]) <= 50
+    ]
+    for e in entries:
+        if isinstance(e, dict):
+            e.pop("ko_active", None)
+            e.pop("ko_pair", None)
+            e.pop("ko_status", None)
+            e.pop("ko_ll_rank", None)
+            e.pop("ko_guaranteed", None)
+            e.pop("ko_opponent_bib", None)
+
+    if len(ko_entries) < 26:
+        return {"active": False, "qualifiers_keys": set()}
+
+    def _r1_score_for_ko(entry: Dict[str, Any]) -> Tuple[Optional[float], bool]:
+        st_up = str(entry.get("status") or "").strip().upper()
+        jumps = entry.get("jumps") if isinstance(entry.get("jumps"), list) else []
+        r1_pts = _to_float(jumps[0].get("points")) if jumps and isinstance(jumps[0], dict) else None
+        if r1_pts is None and not is_r2_context:
+            r1_pts = _to_float(entry.get("total_points"))
+        if st_up in _UNSCORED_FINAL_STATUSES and r1_pts is None:
+            return None, True
+        if not is_r2_context and st_up in _UNSCORED_FINAL_STATUSES:
+            return None, True
+        if r1_pts is not None:
+            return round(float(r1_pts), 2), False
+        return None, False
+
+    pairs: Dict[int, List[Dict[str, Any]]] = {}
+    for e in ko_entries:
+        bb = int(e["bib"])
+        pair_no = bb - 25 if bb >= 26 else 26 - bb
+        opp_bib = 51 - bb
+        e["ko_active"] = True
+        e["ko_pair"] = pair_no
+        e["ko_opponent_bib"] = opp_bib
+        pairs.setdefault(pair_no, []).append(e)
+
+    expected_winners = 0
+    decided_losers: List[Tuple[float, int, Dict[str, Any]]] = []
+    undecided_pair_scores: List[Optional[float]] = []
+
+    for pair_no, members in pairs.items():
+        if len(members) == 1:
+            m0 = members[0]
+            s0, dsq0 = _r1_score_for_ko(m0)
+            if s0 is not None:
+                m0["ko_status"] = "WON"
+                m0["ko_guaranteed"] = True
+                expected_winners += 1
+            elif dsq0:
+                m0["ko_status"] = "LOST"
+                m0["ko_guaranteed"] = False
+            else:
+                m0["ko_status"] = "PENDING"
+                m0["ko_guaranteed"] = False
+                expected_winners += 1
+                undecided_pair_scores.append(None)
+            continue
+
+        members.sort(key=lambda x: -int(x["bib"]))  # wyższy Bib (26..50) skacze pierwszy
+        a, b = members[0], members[1]
+        sa, dsq_a = _r1_score_for_ko(a)
+        sb, dsq_b = _r1_score_for_ko(b)
+        a_done = (sa is not None) or dsq_a
+        b_done = (sb is not None) or dsq_b
+
+        if a_done and b_done:
+            if dsq_a and dsq_b:
+                a["ko_status"] = "LOST"
+                b["ko_status"] = "LOST"
+                a["ko_guaranteed"] = False
+                b["ko_guaranteed"] = False
+            elif dsq_a and sb is not None:
+                b["ko_status"] = "WON"
+                b["ko_guaranteed"] = True
+                a["ko_status"] = "LOST"
+                a["ko_guaranteed"] = False
+                expected_winners += 1
+            elif dsq_b and sa is not None:
+                a["ko_status"] = "WON"
+                a["ko_guaranteed"] = True
+                b["ko_status"] = "LOST"
+                b["ko_guaranteed"] = False
+                expected_winners += 1
+            elif sa is not None and sb is not None:
+                if abs(sa - sb) <= 1e-6:
+                    # Remis w parze KO -> obaj skoczkowie awansują!
+                    a["ko_status"] = "WON"
+                    b["ko_status"] = "WON"
+                    a["ko_guaranteed"] = True
+                    b["ko_guaranteed"] = True
+                    expected_winners += 2
+                elif sa > sb:
+                    a["ko_status"] = "WON"
+                    a["ko_guaranteed"] = True
+                    b["ko_status"] = "LOST"
+                    b["ko_guaranteed"] = False
+                    expected_winners += 1
+                    decided_losers.append((sb, int(b["bib"]), b))
+                else:
+                    b["ko_status"] = "WON"
+                    b["ko_guaranteed"] = True
+                    a["ko_status"] = "LOST"
+                    a["ko_guaranteed"] = False
+                    expected_winners += 1
+                    decided_losers.append((sa, int(a["bib"]), a))
+        else:
+            expected_winners += 1
+            if sa is not None and not dsq_a:
+                a["ko_status"] = "PENDING"
+                a["ko_guaranteed"] = False
+                undecided_pair_scores.append(sa)
+            elif sb is not None and not dsq_b:
+                b["ko_status"] = "PENDING"
+                b["ko_guaranteed"] = False
+                undecided_pair_scores.append(sb)
+            else:
+                if dsq_a:
+                    a["ko_status"] = "LOST"
+                    a["ko_guaranteed"] = False
+                    # b bez straty z a nadal przejdzie, chyba że też dostanie DSQ/DNS
+                elif dsq_b:
+                    b["ko_status"] = "LOST"
+                    b["ko_guaranteed"] = False
+                else:
+                    a["ko_status"] = "PENDING"
+                    b["ko_status"] = "PENDING"
+                    a["ko_guaranteed"] = False
+                    b["ko_guaranteed"] = False
+                    undecided_pair_scores.append(None)
+
+    ll_slots = max(0, 30 - expected_winners)
+    decided_losers.sort(key=lambda item: (-item[0], item[1]))  # wyższa nota, potem niższy Bib (= wyższa pozycja QUA)
+    qualifiers_keys: set = set()
+
+    for e in ko_entries:
+        if e.get("ko_status") == "WON":
+            qualifiers_keys.add(_entry_identity_keys(e))
+
+    for ll_idx, (l_score, l_bib, l_entry) in enumerate(decided_losers, start=1):
+        l_entry["ko_ll_rank"] = None
+        l_entry["ko_guaranteed"] = False
+        if ll_idx <= ll_slots:
+            l_entry["ko_status"] = "LL"
+            l_entry["ko_ll_rank"] = ll_idx
+            qualifiers_keys.add(_entry_identity_keys(l_entry))
+
+            # Matematycznie pewny LL: ile par nierozstrzygniętych może jeszcze dać przegranego wyższego niż l_score?
+            better_decided = ll_idx - 1
+            capable_undecided = 0
+            for known_s in undecided_pair_scores:
+                # Jeśli w niepełnej parze jedyny oddany skok jest już niższy niż l_score,
+                # to przegrany z tej pary NIE pobije l_score!
+                if known_s is None or known_s >= l_score - 1e-6:
+                    capable_undecided += 1
+            if (better_decided + capable_undecided) < ll_slots:
+                l_entry["ko_guaranteed"] = True
+
+    return {"active": True, "qualifiers_keys": qualifiers_keys}
+
+
 def _build_start_order_maps(
     startlist_jumpers: List[Dict[str, Any]],
     session_doc: Optional[Dict[str, Any]],
@@ -1631,17 +1877,49 @@ def _recompute_live_rankings(
     discipline: Optional[str],
     round_code: Optional[str],
     r1_cache_entries: Optional[List[Dict[str, Any]]] = None,
-) -> None:
+    session_doc: Optional[Dict[str, Any]] = None,
+    status_label: Optional[str] = None,
+    messages: Any = None,
+    state: Optional[str] = None,
+) -> Optional[str]:
     """
     Deterministycznie przelicza klasyfikację (1, 2, 2, 4) na podstawie `total_points`,
     eliminując zamrożone pozycje z momentu oddania skoku, wylicza `r1_rank` oraz `rank_change`
-    (awans/spadek względem 1. serii), `competition_points` i `diff_points`.
+    (awans/spadek względem 1. serii), `competition_points`, `diff_points` oraz status par KO/LL w TCS.
     """
     if not entries:
-        return
+        return None
 
     rc_low = str(round_code or "").strip().lower()
     is_r2_context = rc_low in {"r2", "2", "official", "final"}
+    is_tcs_ko = _is_tcs_ko_competition_context(
+        session_doc,
+        is_competition=is_competition,
+        is_team=is_team,
+        round_code=round_code,
+    )
+    ko_r2_cancelled = False
+    if is_tcs_ko:
+        ko_r2_cancelled = _is_tcs_ko_round2_cancelled(
+            entries=entries,
+            round_code=round_code,
+            status_label=status_label,
+            messages=messages,
+            state=state,
+        )
+
+    ko_eval = {"active": False, "qualifiers_keys": set()}
+    if is_tcs_ko and not ko_r2_cancelled:
+        ko_eval = _evaluate_tcs_ko_round1(entries, is_r2_context=is_r2_context)
+    else:
+        for e in entries:
+            if isinstance(e, dict):
+                e.pop("ko_active", None)
+                e.pop("ko_pair", None)
+                e.pop("ko_status", None)
+                e.pop("ko_ll_rank", None)
+                e.pop("ko_guaranteed", None)
+                e.pop("ko_opponent_bib", None)
 
     r1_score_rows: List[Tuple[float, int, Dict[str, Any]]] = []
     r1_cache_pts_by_fis: Dict[str, float] = {}
@@ -1680,13 +1958,25 @@ def _recompute_live_rankings(
             r1_score_rows.append((round(float(r1_pts), 2), _to_int(entry.get("bib")) or 9999, entry))
 
     if r1_score_rows:
-        r1_score_rows.sort(key=lambda item: (-item[0], item[1]))
+        if ko_eval["active"]:
+            # W systemie KO najpierw awansujący (WON + LL + PENDING), potem pozostali przegrani
+            ko_q_rows = [row for row in r1_score_rows if row[2].get("ko_status") in {"WON", "LL", "PENDING"}]
+            ko_l_rows = [row for row in r1_score_rows if row[2].get("ko_status") not in {"WON", "LL", "PENDING"}]
+            ko_q_rows.sort(key=lambda item: (-item[0], item[1]))
+            ko_l_rows.sort(key=lambda item: (-item[0], item[1]))
+            ordered_r1 = ko_q_rows + ko_l_rows
+        else:
+            r1_score_rows.sort(key=lambda item: (-item[0], item[1]))
+            ordered_r1 = r1_score_rows
         prev_r1: Optional[float] = None
         cur_r1_rk = 0
-        for idx, (pts_v, _, entry) in enumerate(r1_score_rows, start=1):
-            if prev_r1 is None or abs(pts_v - prev_r1) > 1e-6:
+        prev_group_flag: Optional[bool] = None
+        for idx, (pts_v, _, entry) in enumerate(ordered_r1, start=1):
+            cur_group_flag = (entry.get("ko_status") in {"WON", "LL", "PENDING"}) if ko_eval["active"] else None
+            if prev_r1 is None or abs(pts_v - prev_r1) > 1e-6 or cur_group_flag != prev_group_flag:
                 cur_r1_rk = idx
                 prev_r1 = pts_v
+                prev_group_flag = cur_group_flag
             entry["r1_rank"] = cur_r1_rk
     else:
         for entry in entries:
@@ -1695,6 +1985,7 @@ def _recompute_live_rankings(
 
     if (
         is_r2_context
+        and not ko_r2_cancelled
         and not is_team
         and len(entries) > 35
         and not any(bool(e.get("eliminated")) for e in entries if isinstance(e, dict))
@@ -1704,11 +1995,16 @@ def _recompute_live_rankings(
             if not isinstance(entry, dict):
                 continue
             j_cnt = len(entry.get("jumps") or [])
-            r1_rk = entry.get("r1_rank")
-            if j_cnt < 2 and isinstance(r1_rk, int) and r1_rk > 30:
-                entry["eliminated"] = True
+            if ko_eval["active"]:
+                if j_cnt < 2 and entry.get("ko_status") not in {"WON", "LL"}:
+                    entry["eliminated"] = True
+            else:
+                r1_rk = entry.get("r1_rank")
+                if j_cnt < 2 and isinstance(r1_rk, int) and r1_rk > 30:
+                    entry["eliminated"] = True
 
     scored_active: List[Dict[str, Any]] = []
+    scored_ko_lost: List[Dict[str, Any]] = []
     scored_elim: List[Dict[str, Any]] = []
     for entry in entries:
         if not isinstance(entry, dict):
@@ -1719,6 +2015,8 @@ def _recompute_live_rankings(
             entry["total_points"] = tp
             if entry.get("eliminated"):
                 scored_elim.append(entry)
+            elif ko_eval["active"] and not is_r2_context and entry.get("ko_status") == "LOST":
+                scored_ko_lost.append(entry)
             else:
                 scored_active.append(entry)
         else:
@@ -1729,10 +2027,12 @@ def _recompute_live_rankings(
 
     if scored_active:
         _assign_competition_ranks(scored_active, start_offset=0)
+    if scored_ko_lost:
+        _assign_competition_ranks(scored_ko_lost, start_offset=len(scored_active))
     if scored_elim:
-        _assign_competition_ranks(scored_elim, start_offset=len(scored_active))
+        _assign_competition_ranks(scored_elim, start_offset=len(scored_active) + len(scored_ko_lost))
 
-    for entry in scored_active:
+    for entry in (scored_active + scored_ko_lost):
         entry["competition_points"] = _compute_competition_points(
             entry.get("rank"), is_competition, is_team, discipline
         )
@@ -1747,7 +2047,7 @@ def _recompute_live_rankings(
         entry["rank_change"] = None
 
     leader_pts: Optional[float] = None
-    for entry in (scored_active or scored_elim):
+    for entry in (scored_active or scored_ko_lost or scored_elim):
         tp = entry.get("total_points")
         if isinstance(tp, (int, float)):
             if leader_pts is None or float(tp) > leader_pts:
@@ -1762,6 +2062,12 @@ def _recompute_live_rankings(
                 entry["diff_points"] = round(float(tp) - leader_pts, 2)
             else:
                 entry["diff_points"] = None
+
+    if is_tcs_ko and ko_r2_cancelled:
+        return "CANCELLED_R2_BY_NOTES"
+    if ko_eval["active"]:
+        return "ACTIVE"
+    return None
 
 
 def _sort_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2061,12 +2367,15 @@ def _parse_primary_json(
         })
 
     entries = _sort_entries(entries)
-    _recompute_live_rankings(
+    ko_mode_val = _recompute_live_rankings(
         entries,
         is_competition=is_competition,
         is_team=is_team,
         discipline=raceinfo.get("discipline"),
         round_code=round_code,
+        session_doc=session_doc,
+        status_label=status_label,
+        messages=messages,
     )
     entries = _sort_entries(entries)
 
@@ -2179,6 +2488,7 @@ def _parse_primary_json(
         "next_jumper": next_jumper,
         "start_light": start_light,
         "has_session_jumps": has_session_jumps,
+        "ko_mode": ko_mode_val,
         "to_beat": to_beat,
         "startlist_count": len(startlist_jumpers),
         "raceinfo": raceinfo,
@@ -3081,14 +3391,19 @@ def _attach_session_context(snapshot: Dict[str, Any], session_doc: Optional[Dict
         is_comp = _is_competition_context(session_doc, out.get("round_code"), raceinfo)
         is_team = bool(raceinfo.get("team") or str(session_doc.get("type") or "").upper() == "TEAM")
         disc = raceinfo.get("discipline")
-        _recompute_live_rankings(
+        ko_mode_val = _recompute_live_rankings(
             out.get("entries") or [],
             is_competition=is_comp,
             is_team=is_team,
             discipline=disc,
             round_code=out.get("round_code"),
             r1_cache_entries=_R1_ENTRIES_CACHE.get(out["codex"]) if out.get("codex") else None,
+            session_doc=session_doc,
+            status_label=out.get("status_label"),
+            messages=out.get("messages"),
+            state=out.get("state"),
         )
+        out["ko_mode"] = ko_mode_val
         out["entries"] = _sort_entries(out.get("entries") or [])
     return out
 
@@ -3209,14 +3524,19 @@ def _merge_r1_and_r2_entries(
         raceinfo = snapshot.get("raceinfo") or {}
         is_comp = _is_competition_context(session_doc, snapshot.get("round_code"), raceinfo)
         is_team = bool(raceinfo.get("team") or (session_doc and str(session_doc.get("type") or "").upper() == "TEAM"))
-        _recompute_live_rankings(
+        ko_mode_val = _recompute_live_rankings(
             snapshot["entries"],
             is_competition=is_comp,
             is_team=is_team,
             discipline=raceinfo.get("discipline"),
             round_code=snapshot.get("round_code"),
             r1_cache_entries=r1_entries,
+            session_doc=session_doc,
+            status_label=snapshot.get("status_label"),
+            messages=snapshot.get("messages"),
+            state=snapshot.get("state"),
         )
+        snapshot["ko_mode"] = ko_mode_val
         snapshot["entries"] = _sort_entries(snapshot["entries"])
         snapshot["startlist_count"] = max(int(snapshot.get("startlist_count") or 0), len(snapshot["entries"]))
     return snapshot
